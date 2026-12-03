@@ -17,6 +17,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -34,21 +35,37 @@ class TransferService : Service() {
     private val COMPLETED_NOTIFICATION_ID = 1003
     private val CHANNEL_ID = "transfer_channel"
 
+    // Latest start request; stopSelfResult(latestStartId) only stops the service when no newer
+    // transfer was queued, so a new batch can never be cut off by an old "finished" event.
+    private var latestStartId = 0
+    // True once the service has decided to stop. After that it must never post the ongoing
+    // progress notification again, otherwise an orphan "Uploading x/y (99%)" stays in the shade.
+    @Volatile
+    private var isStopping = false
+    private var summaryShown = false
+    // Whether this instance has seen a running transfer at all / since the latest start request.
+    // Transfers are registered a moment after the service is started (encryption, splitting),
+    // so an empty list right after a start must not stop the service immediately.
+    private var sawActiveEver = false
+    private var sawActiveSinceStart = false
+    private var lastForegroundNotification: android.app.Notification? = null
+
     companion object {
         const val ACTION_CANCEL_TRANSFER = "com.awd.teledrive.ACTION_CANCEL_TRANSFER"
         const val ACTION_CANCEL_ALL = "com.awd.teledrive.ACTION_CANCEL_ALL"
         const val EXTRA_UNIQUE_ID = "extra_unique_id"
+        private const val START_GRACE_MS = 15_000L
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         when (intent?.action) {
             ACTION_CANCEL_TRANSFER -> {
                 val uniqueId = intent.getStringExtra(EXTRA_UNIQUE_ID)
                 if (uniqueId != null) {
                     if (uniqueId.startsWith("sync_")) {
                         transferRepository.cancelAllTransfers(notifyExternal = true)
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
+                        shutDown()
                     } else {
                         transferRepository.cancelTransfer(uniqueId)
                     }
@@ -56,11 +73,48 @@ class TransferService : Service() {
             }
             ACTION_CANCEL_ALL -> {
                 transferRepository.cancelAllTransfers(notifyExternal = true)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                shutDown()
+            }
+            null -> {
+                // A new transfer was queued via startForegroundService(). Re-assert foreground
+                // so Android's "must call startForeground" rule is always met, even when the
+                // service instance was already running.
+                if (!isStopping) {
+                    sawActiveSinceStart = false
+                    val notification = lastForegroundNotification
+                        ?: createNotification(getString(R.string.preparing), 0f, true)
+                    try {
+                        startForegroundCompat(notification)
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }
-        return super.onStartCommand(intent, flags, startId)
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundCompat(notification: android.app.Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        lastForegroundNotification = notification
+    }
+
+    private fun shutDown() {
+        isStopping = true
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        isStopping = true
+        serviceScope.cancel()
+        // Make sure the ongoing progress notification never outlives the service.
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
+        super.onDestroy()
     }
 
     override fun onCreate() {
@@ -72,15 +126,12 @@ class TransferService : Service() {
         notificationManager.cancel(COMPLETED_NOTIFICATION_ID)
 
         val notification = createNotification(getString(R.string.preparing), 0f, true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        startForegroundCompat(notification)
 
         serviceScope.launch {
             delay(400)
             transferRepository.transfers.collectLatest { transfers ->
+                if (isStopping) return@collectLatest
                 val allValues = transfers.values.toList()
                 val transferring = allValues.filter {
                     it.status != TransferRepository.Status.COMPLETED &&
@@ -92,7 +143,7 @@ class TransferService : Service() {
                 val completed = allValues.filter { it.status == TransferRepository.Status.COMPLETED }
 
                 if (transferring.isEmpty()) {
-                    if (completed.isNotEmpty()) {
+                    if (!summaryShown && sawActiveEver && completed.isNotEmpty()) {
                         val completedUploads = completed.filter { !it.isDownload }
                         val completedDownloads = completed.filter { it.isDownload }
 
@@ -114,20 +165,25 @@ class TransferService : Service() {
                             else -> getString(R.string.all_transfers_completed)
                         }
 
-                        // Briefly show 100% on the ongoing notification before detaching foreground
-                        val fullProgressNotification = createNotification(summaryText, 1f, false)
-                        notificationManager.notify(NOTIFICATION_ID, fullProgressNotification)
-                        delay(250)
-
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        // Post persistent summary notification with a separate ID so stopForeground never removes it
+                        // Post the summary with a separate ID so removing the progress notification never removes it
                         val completedNotification = createCompletedSummaryNotification(summaryText)
                         notificationManager.notify(COMPLETED_NOTIFICATION_ID, completedNotification)
-                    } else {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        summaryShown = true
                     }
-                    stopSelf()
+                    if (!sawActiveSinceStart) {
+                        // A transfer was just requested but is not registered yet (still preparing).
+                        // Wait; a new emission cancels this wait through collectLatest.
+                        delay(START_GRACE_MS)
+                    }
+                    finishIfIdle(notificationManager)
                 } else {
+                    sawActiveEver = true
+                    sawActiveSinceStart = true
+                    if (summaryShown) {
+                        // A new batch started on the same service instance: hide the old summary.
+                        summaryShown = false
+                        notificationManager.cancel(COMPLETED_NOTIFICATION_ID)
+                    }
                     val activeUploads = transferring.filter { !it.isDownload }
                     val activeDownloads = transferring.filter { it.isDownload }
 
@@ -188,9 +244,28 @@ class TransferService : Service() {
                         createNotification("$text ($percentage%)", progress, true, null, true)
                     }
 
-                    notificationManager.notify(NOTIFICATION_ID, notification)
+                    if (!isStopping) {
+                        lastForegroundNotification = notification
+                        notificationManager.notify(NOTIFICATION_ID, notification)
+                    }
                 }
             }
+        }
+    }
+
+    private suspend fun finishIfIdle(notificationManager: NotificationManager) {
+        while (!isStopping) {
+            // Only stop when no newer start request arrived; otherwise keep running for the new batch.
+            if (stopSelfResult(latestStartId)) {
+                isStopping = true
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                notificationManager.cancel(NOTIFICATION_ID)
+                return
+            }
+            val waiting = createNotification(getString(R.string.preparing), 0f, true)
+            lastForegroundNotification = waiting
+            notificationManager.notify(NOTIFICATION_ID, waiting)
+            delay(START_GRACE_MS)
         }
     }
 

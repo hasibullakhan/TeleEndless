@@ -102,7 +102,6 @@ import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ArrowDownward
@@ -229,7 +228,6 @@ fun HomeScreen(
 ) {
     val items by viewModel.items.collectAsState()
     val allFolders by viewModel.allFolders.collectAsState()
-    val suggestedFiles by viewModel.suggestedFiles.collectAsState()
     val totalStorageUsed by viewModel.totalStorageUsed.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
@@ -259,7 +257,6 @@ fun HomeScreen(
     HomeContent(
         items = items,
         allFolders = allFolders,
-        suggestedFiles = suggestedFiles,
         activeTransfers = viewModel.activeTransfers,
         totalStorageUsed = totalStorageUsed,
         userProfile = userProfile,
@@ -327,7 +324,6 @@ fun HomeScreen(
 fun HomeContent(
     items: List<DriveItem>,
     allFolders: List<DriveItem.Folder> = emptyList(),
-    suggestedFiles: List<DriveItem.File> = emptyList(),
     activeTransfers: StateFlow<List<TransferInfo>>? = null,
     totalStorageUsed: Long,
     userProfile: TelegramUserProfile? = null,
@@ -398,7 +394,6 @@ fun HomeContent(
     var showNewSheet by remember { mutableStateOf(false) }
     var activeMenuDriveItem by remember { mutableStateOf<DriveItem?>(null) }
     var infoDialogItem by remember { mutableStateOf<DriveItem?>(null) }
-    var isSuggestedExpanded by remember { mutableStateOf(true) }
     var nextPickerDefaultEncrypt by remember { mutableStateOf(false) }
 
     val isOffline = connectivityStatus == ConnectivityObserver.Status.Unavailable || 
@@ -2330,19 +2325,14 @@ fun HomeContent(
                             }
 
                             if (!isSearchActive) {
-                                if (currentSection == HomeSection.HOME) {
-                                    DriveOverview(
-                                        storageUsed = totalStorageUsed,
-                                        onOpenStorage = onNavigateToCloudAnalysis
-                                    )
-                                }
                                 FilterSortRow(
                                     filterType = filterType,
                                     sortOrder = sortOrder,
                                     sortAscending = sortAscending,
                                     onSetFilterType = onSetFilterType,
                                     onSetSortOrder = onSetSortOrder,
-                                    onToggleSortDirection = onToggleSortDirection
+                                    onToggleSortDirection = onToggleSortDirection,
+                                    modifier = Modifier.padding(top = 8.dp)
                                 )
                             }
                         }
@@ -2561,11 +2551,6 @@ fun HomeContent(
                         }
                     } else {
                         val isTrashSection = currentSection == HomeSection.TRASH
-                        val isAtRootMyDrive = currentSection == HomeSection.HOME &&
-                            currentFolderId == null &&
-                            currentVirtualFolderId == "0" &&
-                            searchQuery.isEmpty() &&
-                            filterType == FilterType.ALL
                         val folderItems = remember(items) { items.filterIsInstance<DriveItem.Folder>() }
                         val fileItems = remember(items) { items.filterIsInstance<DriveItem.File>() }
 
@@ -2599,22 +2584,6 @@ fun HomeContent(
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier.fillMaxSize()
                             ) {
-                                if (isAtRootMyDrive && suggestedFiles.isNotEmpty()) {
-                                    item(
-                                        key = "header_suggested",
-                                        span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
-                                        contentType = "section_suggested"
-                                    ) {
-                                        SuggestedFilesSection(
-                                            files = suggestedFiles,
-                                            expanded = isSuggestedExpanded,
-                                            onToggleExpand = { isSuggestedExpanded = !isSuggestedExpanded },
-                                            onFileClick = onNavigateToPreview,
-                                            onFileMoreClick = { activeMenuDriveItem = it }
-                                        )
-                                    }
-                                }
-
                                 if (folderItems.isNotEmpty()) {
                                     item(
                                         key = "header_folders",
@@ -2689,23 +2658,6 @@ fun HomeContent(
                                 contentPadding = PaddingValues(top = 4.dp, bottom = 88.dp),
                                 modifier = Modifier.fillMaxSize()
                             ) {
-                                if (isAtRootMyDrive && suggestedFiles.isNotEmpty()) {
-                                    item(
-                                        key = "header_suggested",
-                                        contentType = "section_suggested"
-                                    ) {
-                                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                                            SuggestedFilesSection(
-                                                files = suggestedFiles,
-                                                expanded = isSuggestedExpanded,
-                                                onToggleExpand = { isSuggestedExpanded = !isSuggestedExpanded },
-                                                onFileClick = onNavigateToPreview,
-                                                onFileMoreClick = { activeMenuDriveItem = it }
-                                            )
-                                        }
-                                    }
-                                }
-
                                 if (folderItems.isNotEmpty()) {
                                     item(
                                         key = "header_folders",
@@ -2780,42 +2732,6 @@ fun HomeContent(
             }
         }
     }
-    }
-}
-
-@Composable
-private fun DriveOverview(storageUsed: Long, onOpenStorage: () -> Unit) {
-    Surface(
-        onClick = onOpenStorage,
-        modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 20.dp, top = 14.dp, end = 16.dp, bottom = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    stringResource(R.string.my_drive),
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    stringResource(R.string.drive_storage_used, formatSize(storageUsed)),
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surface,
-                contentColor = MaterialTheme.colorScheme.onSurface
-            ) {
-                Icon(Icons.Default.Storage, contentDescription = null, modifier = Modifier.padding(12.dp).size(22.dp))
-            }
-        }
     }
 }
 
