@@ -132,4 +132,5 @@
     <string name="vault_notice_key_saved">Key file saved</string>
     <string name="vault_notice_key_file_invalid">This is not a valid Vault key file</string>
     <string name="vault_notice_already_exists">A Vault already exists</string>
+    <string name="vault_screenshot_warning">If you take a screenshot or save a picture, keep it only for yourself. Never send it to anyone or post it anywhere.</string>
 </resources>
