@@ -160,4 +160,48 @@
     <string name="transfer_cancelled">বাতিল হয়েছে</string>
     <string name="save_file_error">Downloads-এ ফাইল সেভ করা যায়নি।</string>
     <string name="drive_storage_used">%1$s সংরক্ষিত</string>
+    <!-- App lock (phone screen lock) -->
+    <string name="app_lock_title">অ্যাপ লক</string>
+    <string name="app_lock_desc_on">চালু · ফোনের স্ক্রিন লক দিয়ে</string>
+    <string name="app_lock_desc_off">ফিঙ্গারপ্রিন্ট, ফেস, PIN বা প্যাটার্ন দিয়ে TeleNest লক করুন</string>
+    <string name="app_lock_footer">TeleNest আপনার ফোনের লকটাই ব্যবহার করে, তাই আলাদা কোনো পাসওয়ার্ড মনে রাখতে হবে না। ১ মিনিট বাইরে থাকলে আবার লক হয়ে যায়। এনক্রিপ্টেড ফাইল TeleNest-এর ভেতরে আগের মতোই নিজে থেকে খুলবে।</string>
+    <string name="app_lock_prompt_title">TeleNest আনলক করুন</string>
+    <string name="app_lock_prompt_subtitle">ফোনের স্ক্রিন লক ব্যবহার করুন</string>
+    <string name="app_lock_locked_title">TeleNest লক করা আছে</string>
+    <string name="app_lock_locked_desc">ফোনে যে ফিঙ্গারপ্রিন্ট, ফেস, PIN, প্যাটার্ন বা পাসওয়ার্ড ব্যবহার করেন, সেটা দিয়ে আনলক করুন।</string>
+    <string name="app_lock_unlock_button">আনলক</string>
+    <string name="app_lock_no_screen_lock">এই ফোনে কোনো স্ক্রিন লক নেই, তাই TeleNest লক ছাড়াই খুলেছে।</string>
+    <string name="app_lock_need_screen_lock_title">আগে ফোনে স্ক্রিন লক দিন</string>
+    <string name="app_lock_need_screen_lock_msg">অ্যাপ লক ফোনের নিজের লক ব্যবহার করে। ফোনের সেটিংসে PIN, প্যাটার্ন, পাসওয়ার্ড বা ফিঙ্গারপ্রিন্ট সেট করে তারপর এটা চালু করুন।</string>
+    <string name="app_lock_confirm_enable">অ্যাপ লক চালু করুন</string>
+    <string name="app_lock_confirm_disable">অ্যাপ লক বন্ধ করুন</string>
+    <string name="app_lock_enabled_toast">অ্যাপ লক চালু হয়েছে</string>
+    <string name="app_lock_disabled_toast">অ্যাপ লক বন্ধ হয়েছে</string>
+    <string name="open_phone_settings">সেটিংস খুলুন</string>
+
+    <!-- Settings sections -->
+    <string name="settings_section_appearance">দেখতে কেমন</string>
+    <string name="settings_section_privacy">প্রাইভেসি ও নিরাপত্তা</string>
+    <string name="settings_section_sync">অটোসিঙ্ক ও ব্যাকআপ</string>
+    <string name="settings_section_support">সাহায্য ও মতামত</string>
+
+    <!-- Feedback -->
+    <string name="feedback_title">মতামত পাঠান</string>
+    <string name="feedback_settings_desc">সমস্যা বা আইডিয়া জানান, স্ক্রিনশটসহ</string>
+    <string name="feedback_intro">কোনো সমস্যা পেয়েছেন বা নতুন আইডিয়া আছে? কী হয়েছে লিখুন। স্ক্রিনশট দিলে বুঝতে অনেক সুবিধা হয়।</string>
+    <string name="feedback_message_label">কী হয়েছে?</string>
+    <string name="feedback_message_hint">সমস্যা বা আইডিয়াটা লিখুন</string>
+    <string name="feedback_contact_label">যোগাযোগ (ঐচ্ছিক)</string>
+    <string name="feedback_contact_hint">উত্তর চাইলে Telegram @username বা ইমেইল দিন</string>
+    <string name="feedback_screenshots_label">স্ক্রিনশট (%1$d/%2$d)</string>
+    <string name="feedback_add_screenshot">স্ক্রিনশট দিন</string>
+    <string name="feedback_remove_screenshot">স্ক্রিনশট সরান</string>
+    <string name="feedback_privacy_note">এটা শুধু TeleNest-এর ডেভেলপার পড়তে পারবেন, অন্য কেউ দেখবে না। পাসওয়ার্ড লিখবেন না, আর স্ক্রিনশটে ব্যক্তিগত তথ্য থাকলে ঢেকে দিন।</string>
+    <string name="feedback_send">মতামত পাঠান</string>
+    <string name="feedback_sending">পাঠানো হচ্ছে…</string>
+    <string name="feedback_sent_title">ধন্যবাদ!</string>
+    <string name="feedback_sent_desc">আপনার মতামত ডেভেলপারের কাছে পৌঁছে গেছে।</string>
+    <string name="feedback_send_another">আরেকটা পাঠান</string>
+    <string name="feedback_failed">মতামত পাঠানো যায়নি: %1$s</string>
+    <string name="feedback_done">ঠিক আছে</string>
 </resources>

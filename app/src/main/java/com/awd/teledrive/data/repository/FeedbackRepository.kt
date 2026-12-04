@@ -1,0 +1,117 @@
+package com.awd.teledrive.data.repository
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import com.awd.teledrive.core.utils.VersionUtils
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Sends in-app feedback to the developer's private Supabase inbox.
+ *
+ * The key below is Supabase's public "anon" key: it is meant to ship inside apps. The database only
+ * lets it ADD feedback rows and screenshot files; it cannot read, list, change or delete anything,
+ * so one user can never see another user's feedback. Only the owner reads them in the dashboard.
+ */
+@Singleton
+class FeedbackRepository @Inject constructor(
+    @param:ApplicationContext private val context: Context
+) {
+    sealed interface Result {
+        data object Sent : Result
+        data class Failed(val reason: String) : Result
+    }
+
+    suspend fun send(message: String, contact: String?, screenshots: List<Uri>): Result = withContext(Dispatchers.IO) {
+        try {
+            val paths = screenshots.take(MAX_SCREENSHOTS).map { uri ->
+                val bytes = compress(uri) ?: return@withContext Result.Failed("Could not read a screenshot")
+                val path = "screenshots/${UUID.randomUUID()}.jpg"
+                val code = post("$BASE_URL/storage/v1/object/feedback/$path", "image/jpeg", bytes)
+                if (code !in 200..299) return@withContext Result.Failed("Screenshot upload failed ($code)")
+                path
+            }
+
+            val body = buildJsonObject {
+                put("message", message.take(5000))
+                contact?.trim()?.takeIf { it.isNotEmpty() }?.let { put("contact", it.take(200)) }
+                put("app_version", VersionUtils.getVersionName(context).take(40))
+                put("device", "${Build.MANUFACTURER} ${Build.MODEL}".take(200))
+                put("android_version", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})".take(40))
+                put("screenshot_paths", JsonArray(paths.map { JsonPrimitive(it) }))
+            }.toString().toByteArray(Charsets.UTF_8)
+
+            val code = post("$BASE_URL/rest/v1/feedback", "application/json", body, prefer = "return=minimal")
+            if (code in 200..299) Result.Sent else Result.Failed("Server answered $code")
+        } catch (e: Exception) {
+            Result.Failed(e.message ?: "No internet connection")
+        }
+    }
+
+    private fun post(url: String, contentType: String, body: ByteArray, prefer: String? = null): Int {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        return try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 30_000
+            connection.doOutput = true
+            connection.setRequestProperty("apikey", ANON_KEY)
+            connection.setRequestProperty("Authorization", "Bearer $ANON_KEY")
+            connection.setRequestProperty("Content-Type", contentType)
+            if (prefer != null) connection.setRequestProperty("Prefer", prefer)
+            connection.setFixedLengthStreamingMode(body.size)
+            connection.outputStream.use { it.write(body) }
+            connection.responseCode
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Downscales to at most 1600 px and re-encodes as JPEG, so uploads stay small (bucket limit 5 MB). */
+    private fun compress(uri: Uri): ByteArray? {
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= MAX_SIDE) sample *= 2
+        val decoded = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: return null
+
+        val scale = MAX_SIDE.toFloat() / maxOf(decoded.width, decoded.height)
+        val bitmap = if (scale < 1f) {
+            Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt(), (decoded.height * scale).toInt(), true)
+                .also { if (it !== decoded) decoded.recycle() }
+        } else decoded
+
+        return ByteArrayOutputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            bitmap.recycle()
+            out.toByteArray()
+        }
+    }
+
+    companion object {
+        const val MAX_SCREENSHOTS = 3
+        private const val MAX_SIDE = 1600
+        private const val BASE_URL = "https://tqanubznkcxaniotccmr.supabase.co"
+        private const val ANON_KEY =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRxYW51Ynpua2N4YW5pb3RjY21yIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzMzYwMjAsImV4cCI6MjExMTkxMjAyMH0.rQ6yggau8BfWgAI6Ppuj2qahZd0FoEO7eBKW4LFyECI"
+    }
+}

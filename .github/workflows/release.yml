@@ -75,7 +75,12 @@ jobs:
         run: |
           V="${{ steps.ver.outputs.version }}"
           cp app/build/outputs/apk/release/*.apk "TeleNest-v$V.apk"
+          # A version like 3.6.0-beta becomes a pre-release: installed apps read
+          # releases/latest, which skips pre-releases, so a beta reaches only testers.
+          PRE=""
+          case "$V" in *-*) PRE="--prerelease" ;; esac
           gh release create "v$V" "TeleNest-v$V.apk" \
             --title "TeleNest v$V" \
             --generate-notes \
+            $PRE \
             --target "${{ github.sha }}"

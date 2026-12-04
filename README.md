@@ -28,7 +28,7 @@ Unlike third-party bots, web wrappers, or cloud middleman services that risk you
 
 ---
 
-## What's new in TeleNest Flow (v3.5.0)
+## What's new in TeleNest (v3.5.0)
 
 - Refreshed light and dark themes, a cleaner drive header, and a Transfers screen with separate Uploads and Downloads views.
 - File preparation and batch submission run off the Android UI thread. Preparation shows progress, reports unreadable files, and can be cancelled.

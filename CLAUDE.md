@@ -14,7 +14,8 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 2. Open a PR to `main` and merge it (the owner authorised Claude to do this).
 3. To publish an update, bump `versionName` AND `versionCode` in `app/build.gradle.kts` in that PR. A change to that file on `main` triggers `Build & Release APK` (`release.yml`), which builds the signed APK and creates the GitHub Release `vX.Y.Z` with `TeleNest-vX.Y.Z.apk`.
 4. Installed apps read `releases/latest` and offer "Update Now" when the tag is newer. Android only accepts the update if `versionCode` is higher and the APK is signed with the same key.
-- Current version: 3.5.1 (versionCode 48). Next release must use a higher versionCode.
+- Current version: 3.6.0-beta (versionCode 49). Next release must use a higher versionCode.
+- A versionName with a `-` (e.g. `3.6.0-beta`) is published as a GitHub **pre-release**: installed apps read `releases/latest`, which skips pre-releases, so only testers who download it get it. The final version (e.g. `3.6.0`, higher versionCode) then reaches everyone; `UpdateRepository.isNewerVersion` treats a final release as newer than its beta.
 - Signing secrets live in GitHub Actions Secrets: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD` (alias `upload`). Claude cannot read or set Secrets (the proxy blocks that API).
 - **Never commit a keystore, password or token.** `*.jks`, `debug.keystore*` are git-ignored.
 
@@ -26,11 +27,14 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 ## Security notes
 - The old release keystore was briefly committed to this public repo on 2026-11-03 (commits still fetchable by SHA) and its password is the default `android`. The owner knowingly chose to keep using this key. Treat it as exposed; do not make it worse, and re-offer rotating to a new key when convenient (existing users would have to reinstall once).
 - Vault files: AES-256-GCM, PBKDF2-HMAC-SHA256 250k iterations, authenticated header `TNESTENC`. Legacy files (10k iterations, no header) must stay readable. Covered by `EncryptionManagerTest`.
-- Biometric unlock is bound to an Android KeyStore key (`BiometricCrypto`). Keep it requiring a CryptoObject.
+- App lock (since 3.6.0) = the phone's own screen lock via `core/DeviceLock` (BiometricPrompt BIOMETRIC_WEAK | DEVICE_CREDENTIAL). No TeleNest PIN/password. It is a UI gate (no CryptoObject); `SecurityViewModel` re-locks after 1 min in the background (`LOCK_AFTER_MS`), the lock cover (`AppLockScreen`) is a full-screen Dialog over everything. Pref key is still `security_enabled`, so old master-password users keep a lock.
+- The master password UI is gone. The encryption key is the stored `master_password_raw` (old custom password, so old files still open) or, for new users, the hard-coded default from `MasterPasswordService.getOrCreateDefaultPassword()`. That default is the same in every install: anyone with TeleNest can decrypt such files. Owner chose "encrypted files open automatically only in our app"; re-offer a per-account key when convenient.
+- In-app feedback goes to Supabase project `telenest-feedback` (ref `tqanubznkcxaniotccmr`, owner's org): table `public.feedback` + private bucket `feedback`. The app ships the public anon key; RLS/grants allow anon INSERT only (no read/list/update/delete). Owner reads it in the Supabase dashboard. Code: `FeedbackRepository`, `ui/screens/feedback`.
+- Fonts: Inter (body) + Plus Jakarta Sans (headings) in `res/font`, SIL OFL (see `/licenses`).
 
 ## Known gaps (do not claim these exist)
 - Room cache is not encrypted (SQLCipher is a dependency but unused); Lazysodium is unused.
 - `SecureSettings` silently falls back to plain SharedPreferences if EncryptedSharedPreferences fails.
-- A default master password string is hard-coded in `MasterPasswordService`.
+- A default master password string is hard-coded in `MasterPasswordService` and is now the encryption key for every new user (see Security notes).
 - Not implemented: FLAG_SECURE, PiP, video gestures/speed, background audio, syntax highlighting, EXIF/APK inspectors. See README Roadmap.
 - No `gradlew` in the repo (CI uses Gradle 9.3.1 via setup-gradle).
