@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import com.awd.teledrive.core.utils.VersionUtils
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -36,12 +37,25 @@ class FeedbackRepository @Inject constructor(
         data class Failed(val reason: String) : Result
     }
 
+    /** Size of a picked image in bytes, or 0 when the phone does not report it. */
+    fun sizeOf(uri: Uri): Long = try {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+        } ?: 0L
+    } catch (_: Exception) {
+        0L
+    }
+
     suspend fun send(message: String, contact: String?, screenshots: List<Uri>): Result = withContext(Dispatchers.IO) {
         try {
-            val paths = screenshots.take(MAX_SCREENSHOTS).map { uri ->
-                val bytes = compress(uri) ?: return@withContext Result.Failed("Could not read a screenshot")
-                val path = "screenshots/${UUID.randomUUID()}.jpg"
-                val code = post("$BASE_URL/storage/v1/object/feedback/$path", "image/jpeg", bytes)
+            val picked = screenshots.take(MAX_SCREENSHOTS)
+            if (picked.sumOf { sizeOf(it) } > MAX_TOTAL_BYTES) {
+                return@withContext Result.Failed(TOO_LARGE)
+            }
+            val paths = picked.map { uri ->
+                val upload = prepare(uri) ?: return@withContext Result.Failed("Could not read a screenshot")
+                val path = "screenshots/${UUID.randomUUID()}.${upload.extension}"
+                val code = post("$BASE_URL/storage/v1/object/feedback/$path", upload.mimeType, upload.bytes)
                 if (code !in 200..299) return@withContext Result.Failed("Screenshot upload failed ($code)")
                 path
             }
@@ -81,11 +95,40 @@ class FeedbackRepository @Inject constructor(
         }
     }
 
+    private class Upload(val bytes: ByteArray, val mimeType: String, val extension: String)
+
+    /**
+     * Shrinks the image to a small JPEG. If the phone cannot decode it (rare formats), the original
+     * file is sent as it is, as long as it is a JPEG, PNG or WebP under the 5 MB server limit.
+     */
+    private fun prepare(uri: Uri): Upload? {
+        compress(uri)?.let { return Upload(it, "image/jpeg", "jpg") }
+        val mime = context.contentResolver.getType(uri)?.lowercase() ?: return null
+        val ext = when (mime) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            else -> return null
+        }
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        if (raw.isEmpty() || raw.size > MAX_SERVER_FILE_BYTES) return null
+        return Upload(raw, if (ext == "jpg") "image/jpeg" else mime, ext)
+    }
+
     /** Downscales to at most 1600 px and re-encodes as JPEG, so uploads stay small (bucket limit 5 MB). */
-    private fun compress(uri: Uri): ByteArray? {
+    private fun compress(uri: Uri): ByteArray? = try {
+        compressOrNull(uri)
+    } catch (_: Exception) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
+    }
+
+    private fun compressOrNull(uri: Uri): ByteArray? {
         val resolver = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
+        // With inJustDecodeBounds the decoder always returns null; only the sizes in [bounds] matter.
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         var sample = 1
@@ -109,6 +152,10 @@ class FeedbackRepository @Inject constructor(
 
     companion object {
         const val MAX_SCREENSHOTS = 3
+        /** All screenshots of one feedback together may be at most 10 MB (checked on the originals). */
+        const val MAX_TOTAL_BYTES = 10L * 1024 * 1024
+        const val TOO_LARGE = "too_large"
+        private const val MAX_SERVER_FILE_BYTES = 5 * 1024 * 1024
         private const val MAX_SIDE = 1600
         private const val BASE_URL = "https://tqanubznkcxaniotccmr.supabase.co"
         private const val ANON_KEY =

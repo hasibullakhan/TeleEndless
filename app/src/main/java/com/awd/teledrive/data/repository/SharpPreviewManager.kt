@@ -1,0 +1,218 @@
+package com.awd.teledrive.data.repository
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Log
+import com.awd.teledrive.data.remote.TelegramClient
+import com.awd.teledrive.domain.model.DriveItem
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.drinkless.tdlib.TdApi
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.coroutines.resume
+
+/**
+ * Sharp grid previews for pictures.
+ *
+ * Telegram keeps only a tiny thumbnail (at most 320 px, often 90 px) for pictures sent as files, so
+ * grids looked blurry. For a picture that is on screen, this downloads the original over the
+ * internet, makes one small sharp copy (about 50-100 KB) in the app's cache folder and deletes the
+ * original again. Only the small copies stay, capped at [MAX_CACHE_BYTES]; Android may also clear
+ * them when space runs low. Files the user downloaded or keeps offline are never touched.
+ */
+@Singleton
+class SharpPreviewManager @Inject constructor(
+    @param:ApplicationContext private val context: Context,
+    private val telegramClient: TelegramClient,
+    private val driveRepository: DriveRepository
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dir: File by lazy { File(context.cacheDir, "sharp_previews").apply { mkdirs() } }
+    private val permits = Semaphore(MAX_PARALLEL)
+    private val inFlight = ConcurrentHashMap.newKeySet<String>()
+    private val failed = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var createdSinceTrim = 0
+
+    init {
+        scope.launch { trimCache() }
+    }
+
+    /** True for pictures that get a sharp preview (not encrypted, not split, not too large). */
+    fun isEligible(file: DriveItem.File): Boolean {
+        if (file.isEncrypted || file.splitGroupId != null || file.telegramFileId == 0) return false
+        if (file.remoteUniqueId.isBlank()) return false
+        val mime = file.mimeType.lowercase()
+        if (!mime.startsWith("image/") || mime == "image/gif" || mime.contains("svg")) return false
+        return file.size in 1..MAX_SOURCE_BYTES
+    }
+
+    /** The sharp copy if it already exists, without any network work. */
+    fun cachedPreview(file: DriveItem.File): String? {
+        if (!isEligible(file)) return null
+        val f = previewFile(file)
+        return if (f.exists() && f.length() > 0) f.absolutePath else null
+    }
+
+    /**
+     * Returns the path of a sharp copy, creating it when needed. Cancelling the caller (the picture
+     * scrolled off screen) also cancels the download, so only visible pictures use data.
+     */
+    suspend fun loadPreview(file: DriveItem.File): String? = withContext(Dispatchers.IO) {
+        if (!isEligible(file)) return@withContext null
+        val key = keyOf(file)
+        cachedPreview(file)?.let { return@withContext it }
+        if (key in failed) return@withContext null
+
+        // Another cell is already making this preview: wait for it instead of downloading twice.
+        while (!inFlight.add(key)) {
+            delay(250)
+            cachedPreview(file)?.let { return@withContext it }
+            if (key in failed) return@withContext null
+        }
+        try {
+            permits.withPermit { cachedPreview(file) ?: create(file) }
+        } finally {
+            inFlight.remove(key)
+        }
+    }
+
+    private suspend fun create(file: DriveItem.File): String? {
+        val target = previewFile(file)
+        val existingLocal = file.localPath?.takeIf { it.isNotEmpty() && File(it).exists() }
+        var downloadedHere = false
+        var tdFileId = file.telegramFileId
+        val sourcePath = existingLocal ?: run {
+            // Already in Telegram's own cache (opened earlier)? Use it and leave it alone.
+            val known = getFile(file.telegramFileId)
+            val knownPath = known?.local?.path?.takeIf { known.local.isDownloadingCompleted && it.isNotEmpty() && File(it).exists() }
+            if (knownPath != null) return@run knownPath
+            val downloaded = downloadOriginal(file.telegramFileId) ?: return null
+            tdFileId = downloaded.id
+            downloadedHere = true
+            downloaded.local.path.takeIf { downloaded.local.isDownloadingCompleted && it.isNotEmpty() }
+        }
+        if (sourcePath == null) {
+            failed.add(keyOf(file))
+            return null
+        }
+
+        val ok = try {
+            writeSmallCopy(sourcePath, target)
+        } catch (e: OutOfMemoryError) {
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "Preview failed for ${file.name}: ${e.message}")
+            false
+        }
+
+        // The original was fetched only for this preview: remove it again so it takes no space,
+        // unless the user opened, downloaded or kept this file meanwhile.
+        if (downloadedHere && !driveRepository.isUserRequestedFile(tdFileId)) {
+            telegramClient.send(TdApi.DeleteFile(tdFileId)) {}
+            driveRepository.forgetTemporaryDownload(file.remoteUniqueId)
+        }
+
+        if (!ok) {
+            failed.add(keyOf(file))
+            return null
+        }
+        if (++createdSinceTrim >= 40) {
+            createdSinceTrim = 0
+            scope.launch { trimCache() }
+        }
+        return target.absolutePath
+    }
+
+    private suspend fun getFile(fileId: Int): TdApi.File? =
+        suspendCancellableCoroutine { cont ->
+            telegramClient.send(TdApi.GetFile(fileId)) { result ->
+                if (cont.isActive) cont.resume(result as? TdApi.File)
+            }
+        }
+
+    private suspend fun downloadOriginal(fileId: Int): TdApi.File? =
+        suspendCancellableCoroutine { cont ->
+            telegramClient.send(TdApi.DownloadFile(fileId, DOWNLOAD_PRIORITY, 0, 0, true)) { result ->
+                if (cont.isActive) cont.resume(result as? TdApi.File)
+            }
+            cont.invokeOnCancellation {
+                // Scrolled away before it finished: stop the transfer and drop the partial file.
+                if (!driveRepository.isUserRequestedFile(fileId)) {
+                    telegramClient.send(TdApi.CancelDownloadFile(fileId, false)) {}
+                }
+            }
+        }
+
+    private fun writeSmallCopy(sourcePath: String, target: File): Boolean {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(sourcePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+
+        var sample = 1
+        while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= TARGET_SHORT_SIDE) sample *= 2
+        val decoded = BitmapFactory.decodeFile(sourcePath, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: return false
+
+        // Grid cells crop to a square-ish box, so the short side is what has to stay sharp.
+        val shortSide = minOf(decoded.width, decoded.height)
+        val scale = TARGET_SHORT_SIDE.toFloat() / shortSide
+        val bitmap = if (scale < 1f) {
+            Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt().coerceAtLeast(1), (decoded.height * scale).toInt().coerceAtLeast(1), true)
+                .also { if (it !== decoded) decoded.recycle() }
+        } else decoded
+
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        FileOutputStream(tmp).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out) }
+        bitmap.recycle()
+        if (tmp.length() == 0L) {
+            tmp.delete()
+            return false
+        }
+        if (target.exists()) target.delete()
+        return tmp.renameTo(target)
+    }
+
+    /** Keeps the newest previews up to [MAX_CACHE_BYTES]; the oldest are deleted first. */
+    private fun trimCache() {
+        try {
+            val files = dir.listFiles()?.filter { it.isFile } ?: return
+            files.filter { it.name.endsWith(".tmp") }.forEach { it.delete() }
+            var total = files.filter { it.exists() }.sumOf { it.length() }
+            if (total <= MAX_CACHE_BYTES) return
+            for (f in files.filter { it.exists() }.sortedBy { it.lastModified() }) {
+                if (total <= MAX_CACHE_BYTES * 3 / 4) break
+                total -= f.length()
+                f.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun keyOf(file: DriveItem.File): String =
+        file.remoteUniqueId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    private fun previewFile(file: DriveItem.File) = File(dir, keyOf(file) + ".jpg")
+
+    companion object {
+        private const val TAG = "SharpPreview"
+        private const val MAX_PARALLEL = 3
+        private const val DOWNLOAD_PRIORITY = 2
+        private const val TARGET_SHORT_SIDE = 540
+        /** Pictures above this size keep the normal thumbnail, so one grid never eats lots of data. */
+        const val MAX_SOURCE_BYTES = 15L * 1024 * 1024
+        private const val MAX_CACHE_BYTES = 80L * 1024 * 1024
+    }
+}

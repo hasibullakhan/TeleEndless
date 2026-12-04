@@ -12,8 +12,7 @@ import javax.inject.Inject
 
 /**
  * App lock state. The lock itself is the phone's screen lock (see DeviceLock); this class only
- * decides when TeleNest is locked. The old "security_enabled" preference is reused, so people who
- * had the master-password lock on keep a lock after updating.
+ * decides when TeleNest is locked. It is off until the owner switches it on in Settings.
  */
 @HiltViewModel
 class SecurityViewModel @Inject constructor(
@@ -22,7 +21,7 @@ class SecurityViewModel @Inject constructor(
     private val secureSessionManager: SecureSessionManager
 ) : ViewModel() {
 
-    private val _isAppLockEnabled = MutableStateFlow(secureSettings.isSecurityEnabled())
+    private val _isAppLockEnabled = MutableStateFlow(secureSettings.isAppLockEnabled())
     val isAppLockEnabled = _isAppLockEnabled.asStateFlow()
 
     // Cold start: locked when the lock is on.
@@ -39,7 +38,7 @@ class SecurityViewModel @Inject constructor(
     val isSecureModeActive = secureSessionManager.decryptedPassword.map { it != null }
 
     fun setAppLockEnabled(enabled: Boolean) {
-        secureSettings.setSecurityEnabled(enabled)
+        secureSettings.setAppLockEnabled(enabled)
         _isAppLockEnabled.value = enabled
         if (!enabled) _isLocked.value = false
     }

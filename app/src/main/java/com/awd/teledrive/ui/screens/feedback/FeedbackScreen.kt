@@ -76,6 +76,13 @@ fun FeedbackScreen(
         ActivityResultContracts.PickMultipleVisualMedia(FeedbackRepository.MAX_SCREENSHOTS)
     ) { uris -> viewModel.addScreenshots(uris) }
 
+    LaunchedEffect(state.tooLarge) {
+        if (state.tooLarge) {
+            Toast.makeText(context, context.getString(R.string.feedback_too_large), Toast.LENGTH_LONG).show()
+            viewModel.clearError()
+        }
+    }
+
     LaunchedEffect(state.error) {
         state.error?.let {
             Toast.makeText(context, context.getString(R.string.feedback_failed, it), Toast.LENGTH_LONG).show()
@@ -141,10 +148,17 @@ fun FeedbackScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Text(
-                text = stringResource(R.string.feedback_screenshots_label, state.screenshots.size, FeedbackRepository.MAX_SCREENSHOTS),
-                style = MaterialTheme.typography.titleSmall
-            )
+            Column {
+                Text(
+                    text = stringResource(R.string.feedback_screenshots_label, state.screenshots.size, FeedbackRepository.MAX_SCREENSHOTS),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = stringResource(R.string.feedback_size_hint, FeedbackRepository.MAX_SCREENSHOTS),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.horizontalScroll(rememberScrollState())

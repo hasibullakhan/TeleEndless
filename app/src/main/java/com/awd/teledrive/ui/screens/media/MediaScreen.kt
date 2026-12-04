@@ -75,6 +75,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.awd.teledrive.R
+import com.awd.teledrive.ui.screens.common.rememberThumbnailRequest
 import com.awd.teledrive.domain.model.DriveItem
 import com.awd.teledrive.domain.model.MoveCopyDestination
 import com.awd.teledrive.ui.screens.home.MoveCopyFolderDialog
@@ -562,21 +563,7 @@ fun MediaGridItem(
     onLongClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val thumbPath = item.thumbnailPath ?: item.localPath
-    val imageRequest = remember(thumbPath) {
-        thumbPath?.let {
-            val cacheKey = "media_thumb_$it"
-            ImageRequest.Builder(context)
-                .data(it)
-                .size(220)
-                .precision(coil.size.Precision.INEXACT)
-                .allowRgb565(true)
-                .memoryCacheKey(cacheKey)
-                .diskCacheKey(cacheKey)
-                .crossfade(100)
-                .build()
-        }
-    }
+    val imageRequest = rememberThumbnailRequest(item, "media_thumb")
 
     Card(
         modifier = Modifier

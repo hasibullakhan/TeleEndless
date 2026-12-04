@@ -128,12 +128,17 @@ class SecureSettings @Inject constructor(
         return getInt("api_id", 0) != 0 && !getString("api_hash", "").isNullOrEmpty()
     }
 
-    fun isSecurityEnabled(): Boolean {
-        return getBoolean("security_enabled", false)
+    /**
+     * App lock (phone screen lock). Uses its own key so the old master-password switch
+     * ("security_enabled") never turns the new lock on by itself: it starts off for everyone
+     * and only the owner can switch it on in Settings.
+     */
+    fun isAppLockEnabled(): Boolean {
+        return getBoolean("app_lock_enabled", false)
     }
 
-    fun setSecurityEnabled(enabled: Boolean) {
-        saveBoolean("security_enabled", enabled)
+    fun setAppLockEnabled(enabled: Boolean) {
+        saveBoolean("app_lock_enabled", enabled)
     }
 
     fun saveDownloadUri(uri: String) {
