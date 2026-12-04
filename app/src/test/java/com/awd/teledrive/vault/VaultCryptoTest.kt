@@ -183,8 +183,11 @@ class VaultPasswordPolicyTest {
         assertFalse(VaultPasswordPolicy.check("12345678@").acceptable)
     }
 
-    @Test fun commonPasswordRefused() {
-        assertFalse(VaultPasswordPolicy.check("Password1@").acceptable)
+    @Test fun easyToRememberPasswordsAreAccepted() {
+        assertTrue(VaultPasswordPolicy.check("Hasib@80154179").acceptable)
+        assertTrue(VaultPasswordPolicy.check("Hasib.80154179.Khan").acceptable)
+        assertTrue(VaultPasswordPolicy.check("Abcd#123").acceptable)
+        assertFalse(VaultPasswordPolicy.check("Abcd#12").acceptable)
     }
 }
 

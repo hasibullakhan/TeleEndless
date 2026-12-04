@@ -84,14 +84,16 @@ class VaultSession @Inject constructor(
         recomputeSecure()
     }
 
-    /** Only the recovery code screen allows screenshots (the owner can save the code as a picture). */
+    /** Lets a screen inside the open Vault allow screenshots (the new recovery code dialog). */
     fun setAllowScreenshots(allow: Boolean) {
         allowScreenshots = allow
         recomputeSecure()
     }
 
     private fun recomputeSecure() {
-        _windowSecure.value = (screenOpen || keys != null) && !allowScreenshots
+        // Screenshots are blocked only while the Vault is open (files visible). Setup, password and
+        // recovery-code screens allow them: the owner wants people to be able to keep the password.
+        _windowSecure.value = keys != null && !allowScreenshots
     }
 
     fun onAppStopped(now: Long = System.currentTimeMillis()) {

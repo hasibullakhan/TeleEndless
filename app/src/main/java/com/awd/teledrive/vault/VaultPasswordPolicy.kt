@@ -4,7 +4,8 @@ import kotlin.math.log2
 
 /**
  * Password rules for the Vault: at least 8 characters with a letter, a digit and a symbol
- * (for example @ or .). Very common passwords are refused even when they follow the rules.
+ * (for example @ . # * _). Nothing else is required (since 3.9.1 the owner wants passwords people
+ * can remember); the strength bar is only a hint.
  */
 object VaultPasswordPolicy {
     const val MIN_LENGTH = 8
@@ -22,18 +23,11 @@ object VaultPasswordPolicy {
         val acceptable: Boolean get() = longEnough && hasLetter && hasDigit && hasSymbol && notCommon
     }
 
-    private val common = listOf(
-        "password", "passw0rd", "qwerty", "asdfgh", "zxcvbn", "letmein", "welcome", "admin", "iloveyou",
-        "telenest", "teledrive", "telegram", "bangladesh", "italy", "ragusa", "monkey", "dragon", "football",
-        "abcdef", "abc123", "123456", "12345678", "111111", "000000", "sunshine", "master", "login", "hasib"
-    )
-
     fun check(password: String): Result {
         val hasLetter = password.any { it.isLetter() }
         val hasDigit = password.any { it.isDigit() }
         val hasSymbol = password.any { !it.isLetterOrDigit() && !it.isWhitespace() }
-        val lower = password.lowercase()
-        val notCommon = common.none { lower.contains(it) }
+        val notCommon = true
         return Result(
             longEnough = password.length >= MIN_LENGTH,
             hasLetter = hasLetter,

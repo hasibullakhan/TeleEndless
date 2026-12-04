@@ -211,7 +211,7 @@ private fun PasswordStep(busy: Boolean, onContinue: (String) -> Unit, onBack: ()
     }
 }
 
-/** Shows the recovery code once. Screenshots are allowed on this screen only (the owner asked for that). */
+/** Shows the recovery code once. Screenshots are allowed here (the owner asked for that). */
 @Composable
 internal fun RecoveryStep(
     code: String,
@@ -294,17 +294,7 @@ internal fun RecoveryCodeBlock(code: String) {
         }
     }
     Spacer(Modifier.height(12.dp))
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-        Column(Modifier.padding(12.dp)) {
-            Text(stringResource(R.string.vault_recovery_warn_paper), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-            Spacer(Modifier.height(6.dp))
-            Text(stringResource(R.string.vault_recovery_warn_telegram), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-            Spacer(Modifier.height(6.dp))
-            Text(stringResource(R.string.vault_recovery_warn_picture), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-        }
-    }
-    Spacer(Modifier.height(8.dp))
-    OutlinedButton(
+    Button(
         onClick = {
             scope.launch {
                 val ok = withContext(Dispatchers.IO) {
@@ -316,4 +306,14 @@ internal fun RecoveryCodeBlock(code: String) {
         },
         modifier = Modifier.fillMaxWidth()
     ) { Text(stringResource(R.string.vault_recovery_save_picture)) }
+    Spacer(Modifier.height(12.dp))
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+        Column(Modifier.padding(12.dp)) {
+            Text(stringResource(R.string.vault_recovery_warn_paper), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            Spacer(Modifier.height(6.dp))
+            Text(stringResource(R.string.vault_recovery_warn_telegram), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            Spacer(Modifier.height(6.dp))
+            Text(stringResource(R.string.vault_recovery_warn_picture), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+        }
+    }
 }
