@@ -204,4 +204,8 @@
     <string name="feedback_send_another">আরেকটা পাঠান</string>
     <string name="feedback_failed">মতামত পাঠানো যায়নি: %1$s</string>
     <string name="feedback_done">ঠিক আছে</string>
+    <string name="app_lock_use_fingerprint">আঙুলের ছাপ দিয়ে খুলুন</string>
+    <string name="app_lock_use_pin">ফোনের পিন / পাসওয়ার্ড দিয়ে খুলুন</string>
+    <string name="feedback_too_large">সব স্ক্রিনশট মিলিয়ে সর্বোচ্চ ১০ MB দেওয়া যাবে। ছোট বা কম ছবি দিন।</string>
+    <string name="feedback_size_hint">সর্বোচ্চ %1$dটি স্ক্রিনশট, মোট ১০ MB</string>
 </resources>

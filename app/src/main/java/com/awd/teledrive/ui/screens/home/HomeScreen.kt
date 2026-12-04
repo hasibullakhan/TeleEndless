@@ -191,6 +191,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.awd.teledrive.R
+import com.awd.teledrive.ui.screens.common.rememberThumbnailRequest
 import com.awd.teledrive.core.ConnectivityObserver
 import com.awd.teledrive.core.utils.FileUtils
 import com.awd.teledrive.data.model.TransferInfo
@@ -3017,16 +3018,7 @@ fun SuggestedFilesSection(
                         contentType = { "suggested_card" }
                     ) { file ->
                         val (icon, color) = getFileIconAndColor(file)
-                        val thumbPath = if (!file.isEncrypted) (file.thumbnailPath ?: file.localPath) else null
-                        val imageRequest = remember(thumbPath) {
-                            thumbPath?.let {
-                                ImageRequest.Builder(context)
-                                    .data(it)
-                                    .size(220)
-                                    .crossfade(true)
-                                    .build()
-                            }
-                        }
+                        val imageRequest = rememberThumbnailRequest(file, "recent_thumb")
                         OutlinedCard(
                             shape = RoundedCornerShape(14.dp),
                             colors = CardDefaults.outlinedCardColors(
@@ -4186,24 +4178,7 @@ fun DriveListItem(
         return
     }
 
-    val thumbnailModel = if (item is DriveItem.File && !item.isEncrypted) {
-        item.thumbnailPath ?: item.localPath
-    } else null
-
-    val listImageRequest = remember(thumbnailModel) {
-        thumbnailModel?.let {
-            val cacheKey = "list_thumb_$it"
-            ImageRequest.Builder(context)
-                .data(it)
-                .size(140)
-                .precision(coil.size.Precision.INEXACT)
-                .allowRgb565(true)
-                .memoryCacheKey(cacheKey)
-                .diskCacheKey(cacheKey)
-                .crossfade(100)
-                .build()
-        }
-    }
+    val listImageRequest = rememberThumbnailRequest(item as? DriveItem.File, "list_thumb")
 
     ListItem(
         headlineContent = { 
@@ -4753,24 +4728,7 @@ fun DriveGridItem(
         return
     }
 
-    val thumbnailModel = if (item is DriveItem.File && !item.isEncrypted) {
-        item.thumbnailPath ?: item.localPath
-    } else null
-
-    val gridImageRequest = remember(thumbnailModel) {
-        thumbnailModel?.let {
-            val cacheKey = "grid_thumb_$it"
-            ImageRequest.Builder(context)
-                .data(it)
-                .size(320)
-                .precision(coil.size.Precision.INEXACT)
-                .allowRgb565(true)
-                .memoryCacheKey(cacheKey)
-                .diskCacheKey(cacheKey)
-                .crossfade(100)
-                .build()
-        }
-    }
+    val gridImageRequest = rememberThumbnailRequest(item as? DriveItem.File, "grid_thumb")
 
     OutlinedCard(
         modifier = modifier

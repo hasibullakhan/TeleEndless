@@ -108,6 +108,28 @@ class DriveRepository @Inject constructor(
     private val liveFileDownloadBytes = java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() // fileId -> (downloaded, total)
     private val activeSyncUploads = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Long, Int>>() // syncKey -> (chatId, tempMsgId, tdFileId)
     private val activeSyncDownloadFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    // Files the user opened, downloaded, synced or kept offline. Sharp grid previews never delete these.
+    private val userRequestedFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    fun isUserRequestedFile(fileId: Int): Boolean = fileId in userRequestedFileIds
+
+    /**
+     * Forgets the local copy of a file that was downloaded only to build a sharp grid preview and
+     * has been deleted again, so no screen tries to open a path that no longer exists.
+     */
+    suspend fun forgetTemporaryDownload(uniqueId: String) {
+        if (uniqueId.isEmpty()) return
+        pathFlushMutex.lock()
+        try {
+            pendingPathUpdates.remove(uniqueId)
+            completedFilePathCache.remove(uniqueId)
+            driveDao.updateLocalPathByUniqueId(uniqueId, null)
+        } catch (e: Exception) {
+            Log.w("DriveRepo", "forgetTemporaryDownload failed: ${e.message}")
+        } finally {
+            pathFlushMutex.unlock()
+        }
+    }
 
     companion object {
         const val TRASH_RETENTION_MS = 30L * 24 * 60 * 60 * 1000L // 30 Days
@@ -1697,16 +1719,22 @@ class DriveRepository @Inject constructor(
     }
 
     private fun loadAllDriveItems(chatId: Long) {
-        fetchHistoryRecursively(chatId, 0, mutableListOf())
+        fetchHistoryRecursively(chatId, 0, mutableListOf(), java.util.concurrent.atomic.AtomicInteger(0))
     }
 
-    private fun fetchHistoryRecursively(chatId: Long, fromMessageId: Long, allFetchedIds: MutableList<Long>) {
+    private fun fetchHistoryRecursively(
+        chatId: Long,
+        fromMessageId: Long,
+        allFetchedIds: MutableList<Long>,
+        seenMessages: java.util.concurrent.atomic.AtomicInteger
+    ) {
         telegramClient.send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false)) { result ->
             if (result is TdApi.Messages) {
                 val batchMessages = result.messages
                 if (batchMessages.isEmpty()) {
                     scope.launch {
-                        if (allFetchedIds.isNotEmpty()) {
+                        // Also when a chat holds only non-TeleNest files: their old rows must go.
+                        if (allFetchedIds.isNotEmpty() || seenMessages.get() > 0) {
                             val now = System.currentTimeMillis()
                             recentlyCreatedMessageIds.entries.removeIf { now - it.value > 600_000L }
                             val keepIds = (allFetchedIds + recentlyCreatedMessageIds.keys + pendingSendMetaMap.keys).distinct()
@@ -1718,6 +1746,7 @@ class DriveRepository @Inject constructor(
                 }
 
                 scope.launch(Dispatchers.Default) {
+                    seenMessages.addAndGet(batchMessages.size)
                     batchMessages.forEach { message ->
                         if (message.sendingState != null) {
                             allFetchedIds.add(message.id)
@@ -1733,7 +1762,7 @@ class DriveRepository @Inject constructor(
                     driveDao.insertItemsPreservingStarred(entities)
 
                     if (allFetchedIds.size < 15000) {
-                        fetchHistoryRecursively(chatId, batchMessages.last().id, allFetchedIds)
+                        fetchHistoryRecursively(chatId, batchMessages.last().id, allFetchedIds, seenMessages)
                     } else {
                         val now = System.currentTimeMillis()
                         recentlyCreatedMessageIds.entries.removeIf { now - it.value > 600_000L }
@@ -1875,6 +1904,24 @@ class DriveRepository @Inject constructor(
             }
         }
 
+        // Only files uploaded through TeleNest belong to the drive. Photos, videos and files that were
+        // posted from Telegram itself (Saved Messages, the user's own channels) stay out of the app.
+        val messageCaption = when (content) {
+            is TdApi.MessageDocument -> content.caption.text
+            is TdApi.MessagePhoto -> content.caption.text
+            is TdApi.MessageVideo -> content.caption.text
+            is TdApi.MessageAudio -> content.caption.text
+            is TdApi.MessageAnimation -> content.caption.text
+            else -> ""
+        }
+        val messageRawFileName = when (content) {
+            is TdApi.MessageDocument -> content.document.fileName
+            is TdApi.MessageVideo -> content.video.fileName
+            is TdApi.MessageAudio -> content.audio.fileName
+            else -> ""
+        }
+        if (!isAppManagedFile(chatId, message.id, messageCaption, messageRawFileName)) return null
+
         return when (content) {
             is TdApi.MessageDocument -> {
                 val caption = content.caption.text
@@ -1920,7 +1967,10 @@ class DriveRepository @Inject constructor(
                 val caption = content.caption.text
                 val isEncrypted = caption.contains("[ENC]") || isSecureFolder
                 val sizes = content.photo.sizes
-                val thumb = sizes.firstOrNull()
+                // Grid picture: the smallest size that is still sharp in a cell (about 800 px, Telegram
+                // type "x"); the first size is only 90-320 px and looked blurry.
+                val thumb = sizes.filter { maxOf(it.width, it.height) >= 640 }.minByOrNull { it.width * it.height }
+                    ?: sizes.maxByOrNull { it.width * it.height }
                 val full = sizes.lastOrNull()?.photo
                 
                 if (thumb != null && thumb.photo.local.path.isEmpty() && thumb.photo.local.canBeDownloaded) {
@@ -2060,6 +2110,50 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    private val appCaptionFileNamePattern = Regex("^[^\\n\\r]{1,255}\\.[A-Za-z0-9]{1,10}$")
+
+    /**
+     * True when a message is a file TeleNest uploaded. Every TeleNest upload carries the file name as
+     * its caption (plus tags such as [VF:], [OTIME:], [ENC] or a split marker), or is recorded in the
+     * drive's manifest. Files sent from Telegram itself have no caption or a normal text caption.
+     * Hidden files are only left out of the app; nothing is deleted from Telegram.
+     */
+    private fun isAppManagedFile(chatId: Long, messageId: Long, caption: String, rawFileName: String): Boolean {
+        if (pendingSendMetaMap.containsKey(messageId) || recentlyCreatedMessageIds.containsKey(messageId)) return true
+        if (currentManifest.secureFolderChatIds.contains(chatId)) return true
+        val text = caption.trim()
+        if (text.contains("[TD_SPLIT|") || text.contains("[VF:") || text.contains("[OTIME:") || text.contains("[ENC]")) return true
+        val key = messageId.toString()
+        if (currentManifest.fileMappings.containsKey(key) || currentManifest.fileMetadataIds.containsKey(key)) return true
+        if (currentManifest.trashedFileIds.containsKey("${chatId}_$messageId")) return true
+        if (currentManifest.splitFileMasters.values.any { messageId in it.partMessageIds }) return true
+        if (getLocalFileRename(messageId, chatId) != null) return true
+        if (text.isEmpty()) return false
+        if (rawFileName.isNotBlank() && text.equals(rawFileName.trim(), ignoreCase = true)) return true
+        return appCaptionFileNamePattern.matches(text)
+    }
+
+    /** True for channels and groups that TeleNest created as folders (or that hold TeleNest folders). */
+    private fun isAppFolderChat(chatId: Long, description: String?): Boolean {
+        if (currentManifest.secureFolderChatIds.contains(chatId)) return true
+        val desc = description.orEmpty()
+        if (desc.contains("TeleNest", ignoreCase = true) || desc.contains("TeleDrive", ignoreCase = true)) return true
+        if (currentManifest.trashedFolderIds.containsKey(chatId.toString())) return true
+        val id = chatId.toString()
+        return currentManifest.virtualFolders.values.any { it.parentId == id }
+    }
+
+    /** Removes a non-TeleNest chat that an older version listed as a folder (app database only). */
+    private suspend fun hideNonAppFolder(chatId: Long) {
+        try {
+            driveDao.deleteItemCompletely(chatId, savedMessagesChatId)
+            driveDao.deleteItemCompletely(chatId, 0L)
+            driveDao.deleteItemsByChat(chatId)
+        } catch (e: Exception) {
+            Log.w("DriveRepo", "hideNonAppFolder failed: ${e.message}")
+        }
+    }
+
     private fun getAndEnsureVirtualFolder(messageId: Long, caption: String): String {
         val pendingId = pendingSendMetaMap[messageId]?.virtualFolderId
         val localVfId = getLocalFileVirtualParent(messageId)
@@ -2099,6 +2193,13 @@ class DriveRepository @Inject constructor(
                     if (isCreator || status is TdApi.ChatMemberStatusAdministrator) {
                         val sgCreatedMs = if (sgResult.date > 0) sgResult.date.toLong() * 1000L else 0L
                         scope.launch {
+                            val fullInfo = sendTdSuspend(TdApi.GetSupergroupFullInfo(type.supergroupId)) as? TdApi.SupergroupFullInfo
+                            // Unknown (request failed): keep what is there and try again on the next sync.
+                            if (fullInfo == null && !isKnownSecure) return@launch
+                            if (!isAppFolderChat(chat.id, fullInfo?.description)) {
+                                hideNonAppFolder(chat.id)
+                                return@launch
+                            }
                             val existing = driveDao.getItemById(chat.id, savedMessagesChatId)
                             val finalCreatedAt = if (sgCreatedMs > 0L) sgCreatedMs else (existing?.createdAt ?: System.currentTimeMillis())
                             val manifestTrashedAt = currentManifest.trashedFolderIds[chat.id.toString()]
@@ -2141,6 +2242,12 @@ class DriveRepository @Inject constructor(
                     if (isCreator || status is TdApi.ChatMemberStatusAdministrator) {
                         val fallbackDateMs = chat.lastMessage?.date?.toLong()?.times(1000L) ?: 0L
                         scope.launch {
+                            val fullInfo = sendTdSuspend(TdApi.GetBasicGroupFullInfo(type.basicGroupId)) as? TdApi.BasicGroupFullInfo
+                            if (fullInfo == null && !isKnownSecure) return@launch
+                            if (!isAppFolderChat(chat.id, fullInfo?.description)) {
+                                hideNonAppFolder(chat.id)
+                                return@launch
+                            }
                             val existing = driveDao.getItemById(chat.id, savedMessagesChatId)
                             val finalCreatedAt = existing?.createdAt ?: if (fallbackDateMs > 0L) fallbackDateMs else System.currentTimeMillis()
                             val manifestTrashedAt = currentManifest.trashedFolderIds[chat.id.toString()]
@@ -2764,6 +2871,7 @@ class DriveRepository @Inject constructor(
                         expectedSize,
                         localPath = null
                     ) {
+                        userRequestedFileIds.add(fileId)
                         telegramClient.send(TdApi.DownloadFile(fileId, 16, 0, 0, false))
                         transferRepository.waitForCompletion(queueKey)
                     }
@@ -2795,6 +2903,7 @@ class DriveRepository @Inject constructor(
                         }
                     } else {
                         transferRepository.trackPreviewDownload(fileId, remoteUniqueId, fileName, expectedSize)
+                        userRequestedFileIds.add(fileId)
                         telegramClient.send(TdApi.DownloadFile(fileId, 32, 0, 0, false))
                     }
                 }
@@ -3219,7 +3328,8 @@ class DriveRepository @Inject constructor(
                                     pendingOfflineDownloads[tdFile.remote.uniqueId] = Pair(file.id, file.parentChatId)
                                     val expectedSize = if (tdFile.expectedSize > 0L) tdFile.expectedSize else tdFile.size
                                     transferRepository.trackPreviewDownload(tdFile.id, tdFile.remote.uniqueId, file.name, expectedSize)
-                                    telegramClient.send(TdApi.DownloadFile(tdFile.id, 32, 0, 0, false))
+                                    userRequestedFileIds.add(tdFile.id)
+                        telegramClient.send(TdApi.DownloadFile(tdFile.id, 32, 0, 0, false))
                                 }
                             }
                         }
@@ -3403,7 +3513,7 @@ class DriveRepository @Inject constructor(
                             is TdApi.MessageAudio -> content.audio.audio.id
                             else -> 0
                         }
-                        if (fileId != 0) telegramClient.send(TdApi.DownloadFile(fileId, 1, 0, 0, false))
+                        if (fileId != 0) { userRequestedFileIds.add(fileId); telegramClient.send(TdApi.DownloadFile(fileId, 1, 0, 0, false)) }
                     }
                 }
             }
@@ -4743,6 +4853,7 @@ class DriveRepository @Inject constructor(
         val fileId = tdFile.id
         if (!tdFile.local.isDownloadingCompleted || downloadedCachePath.isEmpty() || !File(downloadedCachePath).exists()) {
             activeSyncDownloadFileIds.add(fileId)
+            userRequestedFileIds.add(fileId)
             try {
                 // Start non-blocking download and monitor progress so cancellation is immediate
                 sendTdSuspend(TdApi.DownloadFile(fileId, 16, 0, 0, false))

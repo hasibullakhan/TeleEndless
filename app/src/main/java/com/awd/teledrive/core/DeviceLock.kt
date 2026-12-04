@@ -2,7 +2,9 @@ package com.awd.teledrive.core
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.os.Build
 import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
@@ -32,6 +34,31 @@ object DeviceLock {
         return keyguard?.isDeviceSecure == true
     }
 
+    /** True when a fingerprint or face is enrolled, so a "Use fingerprint" option makes sense. */
+    fun hasBiometric(context: Context): Boolean = try {
+        val manager = BiometricManager.from(context)
+        manager.canAuthenticate(BIOMETRIC_WEAK) == BiometricManager.BIOMETRIC_SUCCESS ||
+            manager.canAuthenticate(BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * Opens the phone's own PIN / pattern / password screen directly, without the fingerprint sheet.
+     * Android 10 and older cannot show that screen on its own through BiometricPrompt, so there the
+     * normal sheet is used; it always offers "Use PIN" as well.
+     */
+    fun authenticateWithCredential(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String? = null,
+        onSuccess: () -> Unit,
+        onFailure: (errorCode: Int, message: String) -> Unit
+    ) {
+        val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) DEVICE_CREDENTIAL else AUTHENTICATORS
+        show(activity, title, subtitle, allowed, onSuccess, onFailure)
+    }
+
     /**
      * Shows the system unlock sheet. [onSuccess] runs only after the phone confirmed the user.
      * [onFailure] gets the BiometricPrompt error code; cancel codes mean the user closed the sheet.
@@ -40,6 +67,15 @@ object DeviceLock {
         activity: FragmentActivity,
         title: String,
         subtitle: String? = null,
+        onSuccess: () -> Unit,
+        onFailure: (errorCode: Int, message: String) -> Unit
+    ) = show(activity, title, subtitle, AUTHENTICATORS, onSuccess, onFailure)
+
+    private fun show(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String?,
+        allowed: Int,
         onSuccess: () -> Unit,
         onFailure: (errorCode: Int, message: String) -> Unit
     ) {
@@ -59,7 +95,7 @@ object DeviceLock {
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .apply { if (!subtitle.isNullOrBlank()) setSubtitle(subtitle) }
-            .setAllowedAuthenticators(AUTHENTICATORS)
+            .setAllowedAuthenticators(allowed)
             .setConfirmationRequired(false)
             .build()
         try {

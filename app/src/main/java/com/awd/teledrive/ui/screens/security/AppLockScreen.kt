@@ -19,11 +19,14 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,15 +59,20 @@ fun AppLockScreen(viewModel: SecurityViewModel) {
     val subtitle = stringResource(R.string.app_lock_prompt_subtitle)
     val interaction = remember { MutableInteractionSource() }
 
-    fun promptUnlock() {
-        if (activity == null) return
-        if (!DeviceLock.isAvailable(context)) {
-            // The phone's screen lock was removed: there is nothing to verify against.
-            // Unlock instead of trapping the owner outside their own files.
-            Toast.makeText(context, context.getString(R.string.app_lock_no_screen_lock), Toast.LENGTH_LONG).show()
-            viewModel.unlock()
-            return
-        }
+    val hasBiometric = remember { DeviceLock.hasBiometric(context) }
+
+    // Returns false when there is no screen lock at all; then the app simply opens.
+    fun ensureLockAvailable(): Boolean {
+        if (DeviceLock.isAvailable(context)) return true
+        // The phone's screen lock was removed: there is nothing to verify against.
+        // Unlock instead of trapping the owner outside their own files.
+        Toast.makeText(context, context.getString(R.string.app_lock_no_screen_lock), Toast.LENGTH_LONG).show()
+        viewModel.unlock()
+        return false
+    }
+
+    fun promptFingerprint() {
+        if (activity == null || !ensureLockAvailable()) return
         viewModel.onAuthStarted()
         DeviceLock.authenticate(
             activity = activity,
@@ -75,7 +83,20 @@ fun AppLockScreen(viewModel: SecurityViewModel) {
         )
     }
 
-    LaunchedEffect(Unit) { promptUnlock() }
+    fun promptPin() {
+        if (activity == null || !ensureLockAvailable()) return
+        viewModel.onAuthStarted()
+        DeviceLock.authenticateWithCredential(
+            activity = activity,
+            title = title,
+            subtitle = subtitle,
+            onSuccess = { viewModel.unlock() },
+            onFailure = { _, _ -> viewModel.onAuthFinished() }
+        )
+    }
+
+    // Opens the fingerprint sheet right away when one is set up, otherwise the PIN screen.
+    LaunchedEffect(Unit) { if (hasBiometric) promptFingerprint() else promptPin() }
 
     Dialog(
         // Back on the lock screen sends the app to the background instead of revealing it.
@@ -136,25 +157,52 @@ fun AppLockScreen(viewModel: SecurityViewModel) {
                 textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(36.dp))
-            Button(
-                onClick = { promptUnlock() },
-                shape = RoundedCornerShape(18.dp),
-                contentPadding = ButtonDefaults.ContentPadding,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-            ) {
-                Box(
+            if (hasBiometric) {
+                Button(
+                    onClick = { promptFingerprint() },
+                    shape = RoundedCornerShape(18.dp),
+                    contentPadding = ButtonDefaults.ContentPadding,
                     modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f)),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .height(54.dp)
                 ) {
-                    Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.size(10.dp))
+                    Text(stringResource(R.string.app_lock_use_fingerprint), style = MaterialTheme.typography.titleSmall)
                 }
-                Spacer(Modifier.size(10.dp))
-                Text(stringResource(R.string.app_lock_unlock_button), style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = { promptPin() },
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                ) {
+                    Icon(Icons.Default.Pin, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.size(10.dp))
+                    Text(stringResource(R.string.app_lock_use_pin), style = MaterialTheme.typography.titleSmall)
+                }
+            } else {
+                Button(
+                    onClick = { promptPin() },
+                    shape = RoundedCornerShape(18.dp),
+                    contentPadding = ButtonDefaults.ContentPadding,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(15.dp))
+                    }
+                    Spacer(Modifier.size(10.dp))
+                    Text(stringResource(R.string.app_lock_unlock_button), style = MaterialTheme.typography.titleSmall)
+                }
             }
         }
     }

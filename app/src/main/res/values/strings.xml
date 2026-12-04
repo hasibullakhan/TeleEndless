@@ -449,4 +449,8 @@
     <string name="feedback_send_another">Send another</string>
     <string name="feedback_failed">Could not send feedback: %1$s</string>
     <string name="feedback_done">Done</string>
+    <string name="app_lock_use_fingerprint">Use fingerprint</string>
+    <string name="app_lock_use_pin">Use phone PIN / password</string>
+    <string name="feedback_too_large">Screenshots can be 10 MB at most in total. Pick smaller or fewer images.</string>
+    <string name="feedback_size_hint">Up to %1$d screenshots, 10 MB in total</string>
 </resources>
