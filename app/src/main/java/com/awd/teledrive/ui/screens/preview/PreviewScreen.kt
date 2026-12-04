@@ -147,7 +147,8 @@ fun PreviewScreen(
                 viewModel.deleteItem(file)
                 onBack()
             },
-            onMoveItem = viewModel::moveItem
+            onMoveItem = viewModel::moveItem,
+            isGalleryMode = viewModel.isGalleryMode
         )
     }
 }
@@ -171,7 +172,9 @@ fun PreviewPager(
     onAutoDownload: (DriveItem.File) -> Unit,
     onLoadFile: (DriveItem.File) -> Unit,
     onDeleteItem: (DriveItem.File) -> Unit,
-    onMoveItem: (DriveItem.File, Long) -> Unit
+    onMoveItem: (DriveItem.File, Long) -> Unit,
+    /** Gallery backups: no star, move or trash (they live outside Drive and are never deleted here). */
+    isGalleryMode: Boolean = false
 ) {
     val context = LocalContext.current
     var isZoomEnabled by remember { mutableStateOf(false) }
@@ -299,7 +302,7 @@ fun PreviewPager(
                     }
                     
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                        DropdownMenuItem(
+                        if (!isGalleryMode) DropdownMenuItem(
                             text = { Text(if (currentFile.isStarred) stringResource(R.string.remove_star) else stringResource(R.string.add_star)) },
                             onClick = { onToggleStarred(currentFile); showMenu = false },
                             leadingIcon = { 
@@ -325,7 +328,7 @@ fun PreviewPager(
                             onClick = { showInfoDialog = true; showMenu = false },
                             leadingIcon = { Icon(Icons.Default.Info, null) }
                         )
-                        DropdownMenuItem(
+                        if (!isGalleryMode) DropdownMenuItem(
                             text = { Text("Move to Trash") },
                             onClick = { showDeleteConfirm = true; showMenu = false },
                             leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }

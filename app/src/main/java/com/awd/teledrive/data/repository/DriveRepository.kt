@@ -54,6 +54,7 @@ class DriveRepository @Inject constructor(
     private val transferRepository: TransferRepository,
     private val settingsRepository: SettingsRepository,
     private val accountDatabaseManager: com.awd.teledrive.di.AccountDatabaseManager,
+    private val gallerySettingsStore: com.awd.teledrive.gallery.GallerySettingsStore,
     @param:ApplicationContext private val context: Context
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -1764,10 +1765,8 @@ class DriveRepository @Inject constructor(
                     if (allFetchedIds.size < 15000) {
                         fetchHistoryRecursively(chatId, batchMessages.last().id, allFetchedIds, seenMessages)
                     } else {
-                        val now = System.currentTimeMillis()
-                        recentlyCreatedMessageIds.entries.removeIf { now - it.value > 600_000L }
-                        val keepIds = (allFetchedIds + recentlyCreatedMessageIds.keys + pendingSendMetaMap.keys).distinct()
-                        driveDao.deleteFilesByChatNotInList(chatId, keepIds)
+                        // The history was not read to the end, so files older than this point were
+                        // simply not fetched: they must not be removed from the list.
                         reconcileTrashStatesInDb()
                     }
                 }
@@ -1775,7 +1774,26 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    /**
+     * Gallery Backup items live in their own channel and database. They must never become Drive
+     * rows (Home, search, filters, starred, trash, manifest), whichever Drive path reads them.
+     */
+    private fun isGalleryBackupMessage(chatId: Long, message: TdApi.Message): Boolean {
+        val galleryChatId = gallerySettingsStore.active.value.galleryChatId
+        if (galleryChatId != 0L && chatId == galleryChatId) return true
+        val caption = when (val c = message.content) {
+            is TdApi.MessageDocument -> c.caption?.text
+            is TdApi.MessagePhoto -> c.caption?.text
+            is TdApi.MessageVideo -> c.caption?.text
+            is TdApi.MessageAnimation -> c.caption?.text
+            is TdApi.MessageAudio -> c.caption?.text
+            else -> null
+        }
+        return com.awd.teledrive.gallery.GalleryTag.containsTag(caption) && com.awd.teledrive.gallery.GalleryTag.parse(caption) != null
+    }
+
     private fun mapMessageToEntity(chatId: Long, message: TdApi.Message): DriveItemEntity? {
+        if (isGalleryBackupMessage(chatId, message)) return null
         val isSecureFolder = currentManifest.secureFolderChatIds.contains(chatId)
         val content = message.content
         
@@ -2792,7 +2810,11 @@ class DriveRepository @Inject constructor(
                             sampleSize *= 2
                         }
                         val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                        android.graphics.BitmapFactory.decodeFile(sourcePath, decodeOpts)
+                        // Phone cameras store most photos sideways plus an EXIF rotation flag:
+                        // apply it, or the cloud preview shows the picture lying on its side.
+                        android.graphics.BitmapFactory.decodeFile(sourcePath, decodeOpts)?.let {
+                            com.awd.teledrive.gallery.GalleryMetadata.rotateByExif(it, java.io.File(sourcePath))
+                        }
                     }
                 }
                 mimeType.startsWith("video/") -> {

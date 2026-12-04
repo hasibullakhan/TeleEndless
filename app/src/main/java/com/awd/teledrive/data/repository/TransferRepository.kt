@@ -111,6 +111,10 @@ class TransferRepository @Inject constructor(
                 val fileId = file.id
                 val localPath = file.local.path
 
+                // Gallery Backup uploads run on their own and are shown on the Gallery tab, never as
+                // Drive transfers (otherwise their progress could be attached to a Drive upload).
+                if (localPath.contains("/${com.awd.teledrive.gallery.GalleryBackupEngine.STAGING_DIR}/")) return@collect
+
                 // 1. Update in-memory preview transfers if applicable
                 val currentPreviews = _previewTransfers.value
                 val previewKey = when {

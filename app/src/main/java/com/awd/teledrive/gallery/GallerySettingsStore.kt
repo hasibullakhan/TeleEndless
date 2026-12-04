@@ -1,0 +1,126 @@
+package com.awd.teledrive.gallery
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.awd.teledrive.di.AccountDatabaseManager
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** Gallery Backup settings of one account. */
+data class GallerySlotSettings(
+    val slot: String,
+    /** The account went through setup once. Separate from [enabled], so a paused account still browses its backups. */
+    val setupDone: Boolean = false,
+    val enabled: Boolean = false,
+    val mode: GalleryPolicy.FolderMode = GalleryPolicy.FolderMode.SELECTED,
+    val selectedBuckets: Set<String> = emptySet(),
+    val galleryChatId: Long = 0L,
+    /** The Gallery tab already sent the user to setup once (never redirect again). */
+    val firstVisitHandled: Boolean = false,
+    /** Changes whenever the folder choice changes, so the next scan reads every folder again. */
+    val selectionVersion: Int = 0
+) {
+    val selection: GalleryPolicy.FolderSelection get() = GalleryPolicy.FolderSelection(mode, selectedBuckets)
+}
+
+/**
+ * Per-account Gallery settings in their own preferences file. The account of each value is part of
+ * the file name, so switching accounts never mixes folders, channels or queues.
+ */
+@Singleton
+class GallerySettingsStore @Inject constructor(
+    @param:ApplicationContext private val context: Context,
+    private val accountDatabaseManager: AccountDatabaseManager
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _active = MutableStateFlow(read(accountDatabaseManager.activeSlotId.value))
+    /** Settings of the account that is open in the app right now. */
+    val active: StateFlow<GallerySlotSettings> = _active.asStateFlow()
+
+    init {
+        scope.launch {
+            accountDatabaseManager.activeSlotId.collect { slot ->
+                if (_active.value.slot != slot.ifBlank { "default" }) _active.value = read(slot)
+            }
+        }
+    }
+
+    val activeSlot: String get() = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+
+    private fun prefs(slot: String): SharedPreferences {
+        val clean = slot.ifBlank { "default" }
+        val name = if (clean == "default") PREFS else "${PREFS}_$clean"
+        return context.getSharedPreferences(name, Context.MODE_PRIVATE)
+    }
+
+    fun read(slot: String): GallerySlotSettings {
+        val clean = slot.ifBlank { "default" }
+        val p = prefs(clean)
+        return GallerySlotSettings(
+            slot = clean,
+            setupDone = p.getBoolean(K_SETUP_DONE, false),
+            enabled = p.getBoolean(K_ENABLED, false),
+            mode = if (p.getString(K_MODE, null) == GalleryPolicy.FolderMode.ALL.name) GalleryPolicy.FolderMode.ALL else GalleryPolicy.FolderMode.SELECTED,
+            selectedBuckets = p.getStringSet(K_BUCKETS, emptySet())?.toSet() ?: emptySet(),
+            galleryChatId = p.getLong(K_CHAT_ID, 0L),
+            firstVisitHandled = p.getBoolean(K_FIRST_VISIT, false),
+            selectionVersion = p.getInt(K_SELECTION_VERSION, 0)
+        )
+    }
+
+    @Synchronized
+    fun update(slot: String, change: (GallerySlotSettings) -> GallerySlotSettings): GallerySlotSettings {
+        val clean = slot.ifBlank { "default" }
+        val old = read(clean)
+        var new = change(old).copy(slot = clean)
+        if (new.mode != old.mode || new.selectedBuckets != old.selectedBuckets) {
+            new = new.copy(selectionVersion = old.selectionVersion + 1)
+        }
+        prefs(clean).edit()
+            .putBoolean(K_SETUP_DONE, new.setupDone)
+            .putBoolean(K_ENABLED, new.enabled)
+            .putString(K_MODE, new.mode.name)
+            .putStringSet(K_BUCKETS, HashSet(new.selectedBuckets))
+            .putLong(K_CHAT_ID, new.galleryChatId)
+            .putBoolean(K_FIRST_VISIT, new.firstVisitHandled)
+            .putInt(K_SELECTION_VERSION, new.selectionVersion)
+            .apply()
+        if (clean == activeSlot) _active.value = new
+        return new
+    }
+
+    // ---- scan bookkeeping (not part of the visible settings) ----------------------------------
+
+    fun getLong(slot: String, key: String): Long = prefs(slot).getLong(key, 0L)
+    fun putLong(slot: String, key: String, value: Long) { prefs(slot).edit().putLong(key, value).apply() }
+    fun getInt(slot: String, key: String): Int = prefs(slot).getInt(key, 0)
+    fun putInt(slot: String, key: String, value: Int) { prefs(slot).edit().putInt(key, value).apply() }
+    fun getString(slot: String, key: String): String? = prefs(slot).getString(key, null)
+    fun putString(slot: String, key: String, value: String?) { prefs(slot).edit().putString(key, value).apply() }
+
+    /** Removes every Gallery setting of an account that was signed out and removed from the app. */
+    fun clear(slot: String) {
+        prefs(slot).edit().clear().apply()
+        if (slot.ifBlank { "default" } == activeSlot) _active.value = read(slot)
+    }
+
+    companion object {
+        private const val PREFS = "teledrive_gallery_backup"
+        private const val K_SETUP_DONE = "setup_done"
+        private const val K_ENABLED = "enabled"
+        private const val K_MODE = "folder_mode"
+        private const val K_BUCKETS = "selected_buckets"
+        private const val K_CHAT_ID = "gallery_chat_id"
+        private const val K_FIRST_VISIT = "first_visit_handled"
+        private const val K_SELECTION_VERSION = "selection_version"
+    }
+}

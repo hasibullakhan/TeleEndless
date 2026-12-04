@@ -78,6 +78,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
@@ -154,12 +155,28 @@ fun SettingsScreen(
     onNavigateToCloudAnalysis: () -> Unit,
     onNavigateToAbout: () -> Unit,
     onNavigateToProfile: () -> Unit = {},
+    onNavigateToGalleryBackup: () -> Unit = {},
+    /** True when opened from the first Gallery visit: scroll to and highlight the Gallery backup row. */
+    focusGallery: Boolean = false,
     viewModel: SettingsViewModel = hiltViewModel(),
     themeViewModel: ThemeViewModel = hiltViewModel(),
     securityViewModel: SecurityViewModel = hiltViewModel(),
     homeViewModel: HomeViewModel = hiltViewModel(),
-    backupViewModel: BackupViewModel = hiltViewModel()
+    backupViewModel: BackupViewModel = hiltViewModel(),
+    galleryBackupViewModel: com.awd.teledrive.ui.screens.gallery.GalleryBackupViewModel = hiltViewModel()
 ) {
+    val gallerySettings by galleryBackupViewModel.settings.collectAsState()
+    val galleryActive = gallerySettings.setupDone && gallerySettings.enabled
+    val galleryRowSubtitle = when {
+        !gallerySettings.setupDone -> stringResource(R.string.gallery_settings_row_not_set_up)
+        !gallerySettings.enabled -> stringResource(R.string.gallery_settings_row_paused)
+        gallerySettings.mode == com.awd.teledrive.gallery.GalleryPolicy.FolderMode.ALL -> stringResource(R.string.gallery_settings_row_on_all)
+        else -> androidx.compose.ui.res.pluralStringResource(
+            R.plurals.gallery_settings_row_on_selected,
+            gallerySettings.selectedBuckets.size,
+            gallerySettings.selectedBuckets.size
+        )
+    }
     val isDarkMode by themeViewModel.isDarkMode.collectAsState()
     val themeColor by themeViewModel.themeColor.collectAsState()
     val isAppLockEnabled by securityViewModel.isAppLockEnabled.collectAsState()
@@ -289,6 +306,10 @@ fun SettingsScreen(
         uiState = uiState,
         isThumbnailAutoDownloadEnabled = isThumbnailAutoDownloadEnabled,
         isBackupWifiOnly = isBackupWifiOnly,
+        galleryRowSubtitle = galleryRowSubtitle,
+        galleryActive = galleryActive,
+        focusGallery = focusGallery,
+        onNavigateToGalleryBackup = onNavigateToGalleryBackup,
         onBack = onBack,
         onLogout = {
             viewModel.logout()
@@ -349,6 +370,10 @@ fun SettingsContent(
     isThumbnailAutoDownloadEnabled: Boolean,
     isBackupWifiOnly: Boolean,
     showCacheWarning: Boolean,
+    galleryRowSubtitle: String = "",
+    galleryActive: Boolean = false,
+    focusGallery: Boolean = false,
+    onNavigateToGalleryBackup: () -> Unit = {},
     onBack: () -> Unit,
     onLogout: () -> Unit,
     onNavigateToBackupFolders: () -> Unit,
@@ -386,6 +411,29 @@ fun SettingsContent(
 
     val context = LocalContext.current
     val scrollState = rememberScrollState()
+    // Gallery backup row: on the first Gallery visit, scroll it into view once and highlight it briefly.
+    var galleryRowCoords by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
+    var scrollContentCoords by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
+    var galleryFocusDone by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(!focusGallery) }
+    var galleryHighlight by remember { mutableStateOf(false) }
+    LaunchedEffect(galleryRowCoords, scrollContentCoords) {
+        if (galleryFocusDone) return@LaunchedEffect
+        val row = galleryRowCoords ?: return@LaunchedEffect
+        val content = scrollContentCoords ?: return@LaunchedEffect
+        if (!row.isAttached || !content.isAttached) return@LaunchedEffect
+        // Offset inside the scrolled content, which does not change while scrolling.
+        val y = content.localPositionOf(row, androidx.compose.ui.geometry.Offset.Zero).y.toInt()
+        galleryFocusDone = true
+        scrollState.animateScrollTo((y - 48).coerceAtLeast(0))
+        galleryHighlight = true
+        kotlinx.coroutines.delay(2200)
+        galleryHighlight = false
+    }
+    val galleryHighlightColor by androidx.compose.animation.animateColorAsState(
+        targetValue = if (galleryHighlight) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent,
+        animationSpec = androidx.compose.animation.core.tween(400),
+        label = "galleryHighlight"
+    )
     var showClearCacheConfirm by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var showThemeRestartConfirm by remember { mutableStateOf(false) }
@@ -643,6 +691,7 @@ fun SettingsContent(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(scrollState)
+                .onGloballyPositioned { scrollContentCoords = it }
         ) {
             TelegramProfileCardRow(userProfile = uiState.userProfile, onClick = onNavigateToProfile)
 
@@ -734,6 +783,20 @@ fun SettingsContent(
                     )
                 } else null
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { galleryRowCoords = it }
+                        .background(galleryHighlightColor)
+                ) {
+                    SettingsClickableRow(
+                        icon = Icons.Default.PhotoLibrary,
+                        title = stringResource(R.string.gallery_backup_title),
+                        subtitle = galleryRowSubtitle,
+                        accent = SettingsAccent.Indigo,
+                        onClick = onNavigateToGalleryBackup
+                    )
+                }
                 SettingsToggleRow(
                     icon = Icons.Default.Sync,
                     title = "Enable autosync",
@@ -749,9 +812,9 @@ fun SettingsContent(
                 SettingsToggleRow(
                     icon = Icons.Default.Wifi,
                     title = stringResource(R.string.backup_wifi_only),
-                    subtitle = "Turn off to also sync over mobile data",
+                    subtitle = stringResource(R.string.backup_wifi_only_shared_desc),
                     checked = isBackupWifiOnly,
-                    enabled = uiState.isAutoBackupEnabled,
+                    enabled = uiState.isAutoBackupEnabled || galleryActive,
                     accent = SettingsAccent.Blue,
                     onCheckedChange = onSetBackupWifiOnly
                 )

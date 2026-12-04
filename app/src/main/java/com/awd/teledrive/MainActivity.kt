@@ -138,6 +138,9 @@ class MainActivity : AppCompatActivity() {
     @Inject
     lateinit var updateRepository: UpdateRepository
 
+    @Inject
+    lateinit var galleryRepository: com.awd.teledrive.gallery.GalleryRepository
+
     private val securityViewModel: SecurityViewModel by viewModels()
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -366,8 +369,16 @@ class MainActivity : AppCompatActivity() {
         }
         permissions.add(Manifest.permission.CAMERA)
 
+        // Android 14+: "Select photos" grants only READ_MEDIA_VISUAL_USER_SELECTED. Respect that choice
+        // instead of asking again on every start (Gallery backup offers "Allow all" when needed).
+        val partialMedia = Build.VERSION.SDK_INT >= 34 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= 34) permissions.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
         val missing = permissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }.filterNot { p ->
+            partialMedia && (p == Manifest.permission.READ_MEDIA_IMAGES || p == Manifest.permission.READ_MEDIA_VIDEO ||
+                p == Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
         }
         if (missing.isNotEmpty()) {
             requestPermissionLauncher.launch(missing.toTypedArray())
@@ -410,6 +421,9 @@ class MainActivity : AppCompatActivity() {
         handleShortcutIntent(intent)
         handleShareIntent(intent)
         checkAndRequestPermissions()
+
+        // Gallery Backup: restore its background jobs for the open account (no work if it is off).
+        try { galleryRepository.onAppStart() } catch (_: Exception) {}
 
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob()).launch {
             try {

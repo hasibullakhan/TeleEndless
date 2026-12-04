@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -32,6 +33,7 @@ class PreviewViewModel @Inject constructor(
     private val masterPasswordService: MasterPasswordService,
     private val secureSessionManager: SecureSessionManager,
     private val transferRepository: TransferRepository,
+    private val galleryRepository: com.awd.teledrive.gallery.GalleryRepository,
     savedStateHandle: SavedStateHandle,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
@@ -40,10 +42,32 @@ class PreviewViewModel @Inject constructor(
     private val isMediaOnly: Boolean = savedStateHandle.get<Boolean>("isMediaOnly") ?: false
     private val virtualParentId: String = savedStateHandle.get<String>("virtualParentId") ?: "0"
 
+    /** Opened from the Gallery tab: Gallery backups only, in capture order, without Drive actions. */
+    val isGalleryMode: Boolean = isMediaOnly
+
     val items: StateFlow<List<DriveItem.File>> = (if (isMediaOnly) {
-        driveRepository.getAllFiles().map { list ->
-            list.filter { it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/") }
-        }
+        galleryRepository.gridRows.map { rows ->
+            val zone = java.util.TimeZone.getDefault()
+            val info = { r: com.awd.teledrive.gallery.data.GalleryGridRow -> com.awd.teledrive.ui.screens.gallery.GalleryViewModel.timelineInfo(r) }
+            // Split backups are opened through "Save to phone" (they must be joined first).
+            val single = rows.filter { it.partCount <= 1 }
+            com.awd.teledrive.gallery.GalleryTimeline.sort(
+                com.awd.teledrive.gallery.GalleryTimeline.dedupe(single, info), zone, info
+            ).map { row ->
+                DriveItem.File(
+                    id = row.messageId,
+                    parentChatId = row.chatId,
+                    name = row.displayName,
+                    size = row.byteLength,
+                    mimeType = row.mimeType,
+                    telegramFileId = row.telegramFileId,
+                    thumbnailPath = row.thumbnailPath,
+                    localPath = row.localPath?.takeIf { File(it).exists() },
+                    remoteUniqueId = row.remoteUniqueId ?: "",
+                    createdAt = row.uploadedAt
+                )
+            }
+        }.flowOn(Dispatchers.Default)
     } else {
         driveRepository.getItems(if (chatId != 0L) chatId else null, virtualParentId)
             .map { list -> list.filterIsInstance<DriveItem.File>() }
@@ -97,7 +121,20 @@ class PreviewViewModel @Inject constructor(
     fun downloadForPreview(file: DriveItem.File) {
         val localFile = file.localPath?.let { File(it) }
         if (file.localPath == null || localFile?.exists() != true) {
+            startDownload(file)
+        }
+    }
+
+    private fun startDownload(file: DriveItem.File) {
+        if (!isGalleryMode) {
             driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
+            return
+        }
+        // Gallery: reuse a copy TDLib already has (Drive's lookup would not record it for the Gallery).
+        viewModelScope.launch {
+            if (galleryRepository.existingLocalPath(file.telegramFileId) == null) {
+                driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
+            }
         }
     }
 
@@ -106,6 +143,7 @@ class PreviewViewModel @Inject constructor(
     }
 
     fun toggleStarred(item: DriveItem) {
+        if (isGalleryMode) return
         viewModelScope.launch {
             driveRepository.toggleStarred(item)
         }
@@ -114,7 +152,7 @@ class PreviewViewModel @Inject constructor(
     fun autoDownloadForPreview(file: DriveItem.File) {
         val localFile = file.localPath?.let { File(it) }
         if (file.localPath == null || localFile?.exists() != true) {
-            driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
+            startDownload(file)
         } else if (file.isEncrypted && !_decryptedPaths.value.containsKey(file.id)) {
             decryptForPreview(file)
         }
@@ -184,12 +222,14 @@ class PreviewViewModel @Inject constructor(
     }
 
     fun deleteItem(file: DriveItem.File) {
+        if (isGalleryMode) return // Gallery backups are never deleted from the viewer.
         viewModelScope.launch {
             driveRepository.moveToTrash(listOf(file))
         }
     }
 
     fun moveItem(file: DriveItem.File, targetChatId: Long) {
+        if (isGalleryMode) return
         viewModelScope.launch {
             val destination = if (targetChatId == 0L) driveRepository.getSavedMessagesChatId() else targetChatId
             driveRepository.moveItems(file.parentChatId, destination, listOf(file.id))

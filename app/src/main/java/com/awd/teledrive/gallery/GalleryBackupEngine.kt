@@ -1,0 +1,675 @@
+package com.awd.teledrive.gallery
+
+import android.content.Context
+import android.util.Log
+import com.awd.teledrive.core.utils.FileUtils
+import com.awd.teledrive.data.repository.AutosyncManager
+import com.awd.teledrive.di.AccountDatabaseManager
+import com.awd.teledrive.gallery.data.GalleryDao
+import com.awd.teledrive.gallery.data.GalleryQueueEntity
+import com.awd.teledrive.gallery.data.GalleryRemoteEntity
+import com.awd.teledrive.gallery.data.GalleryStatus
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.drinkless.tdlib.TdApi
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** Why the last backup pass stopped early. */
+enum class GalleryStopReason { NONE, WAITING_FOR_WIFI, OFFLINE, SIGNED_OUT, NO_PERMISSION, PAUSED, ACCOUNT_NOT_ACTIVE, CHANNEL_UNAVAILABLE, ERROR }
+
+data class GalleryEngineState(
+    val slot: String = "",
+    val running: Boolean = false,
+    val scanning: Boolean = false,
+    val currentName: String? = null,
+    val currentProgress: Float = 0f,
+    val lastStop: GalleryStopReason = GalleryStopReason.NONE,
+    val lastRunAt: Long = 0L
+)
+
+/**
+ * Gallery Backup: finds photos/videos in the chosen phone folders and uploads each original, byte
+ * for byte, to the account's private Gallery channel. One-way only: it never deletes or changes
+ * anything on the phone, and nothing done on the phone removes a cloud copy.
+ *
+ * Runs are per account, one at a time per account (a second request while one runs makes the
+ * running pass go round once more instead of starting a parallel one).
+ */
+@Singleton
+class GalleryBackupEngine @Inject constructor(
+    @param:ApplicationContext private val context: Context,
+    private val accountDatabaseManager: AccountDatabaseManager,
+    private val settingsStore: GallerySettingsStore,
+    private val mediaStore: GalleryMediaStore,
+    private val metadata: GalleryMetadata,
+    private val telegram: GalleryTelegram,
+    private val network: GalleryNetwork,
+    private val autosyncManager: dagger.Lazy<AutosyncManager>
+) {
+    companion object {
+        private const val TAG = "GalleryBackup"
+        private const val K_LAST_FULL_SCAN = "scan_last_full"
+        private const val K_SCAN_SELECTION_VERSION = "scan_selection_version"
+        private const val K_SCAN_SINCE_SEC = "scan_since_sec"
+        private const val K_GEN_PREFIX = "scan_gen_"
+        private const val K_VER_PREFIX = "scan_ver_"
+        private const val K_LAST_FULL_REFRESH = "index_last_full"
+        private const val K_LAST_REFRESH = "index_last"
+        private const val FULL_SCAN_EVERY_MS = 24 * 3_600_000L
+        private const val FULL_REFRESH_EVERY_MS = 6 * 3_600_000L
+        private const val BATCH = 25
+        /** Folder for the temporary copy of the original being uploaded (never the phone's own files). */
+        const val STAGING_DIR = "gallery_staging"
+        private const val ABORT_WIFI = "wifi"
+        private const val ABORT_OFFLINE = "offline"
+        private const val ABORT_ACCOUNT = "account"
+        private const val ABORT_PAUSED = "paused"
+    }
+
+    private val runLocks = ConcurrentHashMap<String, Mutex>()
+    private val scanLocks = ConcurrentHashMap<String, Mutex>()
+    private val indexLocks = ConcurrentHashMap<String, Mutex>()
+    private val rerun = ConcurrentHashMap<String, AtomicBoolean>()
+
+    private val _state = MutableStateFlow(GalleryEngineState())
+    val state: StateFlow<GalleryEngineState> = _state.asStateFlow()
+
+    private fun dao(slot: String): GalleryDao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
+    private fun lock(map: ConcurrentHashMap<String, Mutex>, slot: String) = map.getOrPut(slot) { Mutex() }
+    private fun clean(slot: String) = slot.ifBlank { "default" }
+
+    fun stagingRoot(): File = File(context.noBackupFilesDir, STAGING_DIR)
+
+    fun isRunning(slot: String): Boolean = lock(runLocks, clean(slot)).isLocked
+
+    /** Asks a running pass to go round once more (for example after new photos appeared). */
+    fun requestRerunIfRunning(slot: String): Boolean {
+        val s = clean(slot)
+        if (!isRunning(s)) return false
+        rerun.getOrPut(s) { AtomicBoolean(false) }.set(true)
+        return true
+    }
+
+    /**
+     * Runs one backup pass for [slot]. Returns why it stopped. [beforeUpload] is called once,
+     * just before the first upload (the worker shows its notification there).
+     */
+    suspend fun run(slot: String, beforeUpload: suspend () -> Unit = {}): GalleryStopReason = withContext(Dispatchers.IO) {
+        val s = clean(slot)
+        val mutex = lock(runLocks, s)
+        if (!mutex.tryLock()) {
+            rerun.getOrPut(s) { AtomicBoolean(false) }.set(true)
+            return@withContext GalleryStopReason.NONE
+        }
+        var result = GalleryStopReason.NONE
+        try {
+            _state.update { GalleryEngineState(slot = s, running = true, lastRunAt = it.lastRunAt) }
+            var notified = false
+            val notifyOnce: suspend () -> Unit = {
+                if (!notified) {
+                    notified = true
+                    runCatching { beforeUpload() }
+                }
+            }
+            do {
+                rerun[s]?.set(false)
+                result = pass(s, notifyOnce)
+            } while (result == GalleryStopReason.NONE && rerun[s]?.getAndSet(false) == true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Backup pass failed: ${e.javaClass.simpleName}")
+            result = GalleryStopReason.ERROR
+        } finally {
+            _state.update { it.copy(slot = s, running = false, scanning = false, currentName = null, currentProgress = 0f, lastRunAt = System.currentTimeMillis()) }
+            mutex.unlock()
+        }
+        _state.update { it.copy(lastStop = result) }
+        result
+    }
+
+    private suspend fun pass(slot: String, beforeUpload: suspend () -> Unit): GalleryStopReason {
+        var settings = settingsStore.read(slot)
+        if (!settings.setupDone) return GalleryStopReason.PAUSED
+        // Uploads use the account that is open in the app; other accounts wait their turn.
+        if (settingsStore.activeSlot != slot) return GalleryStopReason.ACCOUNT_NOT_ACTIVE
+        if (!telegram.isAuthorized(slot)) return GalleryStopReason.SIGNED_OUT
+
+        val chatId = ensureChannel(slot, create = settings.enabled) ?: return if (settings.enabled) GalleryStopReason.CHANNEL_UNAVAILABLE else GalleryStopReason.PAUSED
+        refreshIndex(slot, chatId, force = false, cleanupStalePending = true)
+        if (!settings.enabled) return GalleryStopReason.PAUSED
+        if (mediaStore.mediaAccess() == MediaAccess.NONE) return GalleryStopReason.NO_PERMISSION
+
+        scan(slot, force = false)
+        reconcileUploading(slot, chatId)
+
+        val dao = dao(slot)
+        while (true) {
+            settings = settingsStore.read(slot)
+            if (!settings.enabled) return GalleryStopReason.PAUSED
+            if (settingsStore.activeSlot != slot) return GalleryStopReason.ACCOUNT_NOT_ACTIVE
+            val now = System.currentTimeMillis()
+            val batch = when (settings.mode) {
+                GalleryPolicy.FolderMode.ALL -> dao.nextBatchAll(now, GalleryPolicy.MAX_AUTOMATIC_ATTEMPTS, BATCH)
+                GalleryPolicy.FolderMode.SELECTED -> {
+                    if (settings.selectedBuckets.isEmpty()) emptyList()
+                    else dao.nextBatchSelected(settings.selectedBuckets.toList(), now, GalleryPolicy.MAX_AUTOMATIC_ATTEMPTS, BATCH)
+                }
+            }
+            if (batch.isEmpty()) return GalleryStopReason.NONE
+            when (network.decide(wifiOnly())) {
+                GalleryPolicy.NetworkDecision.WAIT_FOR_WIFI -> return GalleryStopReason.WAITING_FOR_WIFI
+                GalleryPolicy.NetworkDecision.OFFLINE -> return GalleryStopReason.OFFLINE
+                GalleryPolicy.NetworkDecision.ALLOWED -> Unit
+            }
+            beforeUpload()
+            for (row in batch) {
+                val stop = processItem(slot, chatId, row)
+                if (stop != GalleryStopReason.NONE) return stop
+            }
+        }
+    }
+
+    private fun wifiOnly(): Boolean = autosyncManager.get().globalSettings.value.wifiOnly
+
+    // ---- Gallery channel ------------------------------------------------------------------------
+
+    /**
+     * Finds the account's Gallery channel: the remembered one, else an existing one (reinstall or
+     * new phone), else a new one when [create]. Returns null when it cannot be reached now.
+     */
+    suspend fun ensureChannel(slot: String, create: Boolean): Long? {
+        val s = clean(slot)
+        val stored = settingsStore.read(s).galleryChatId
+        if (stored != 0L && telegram.isGalleryChannel(s, stored)) return stored
+        val found = telegram.findExistingGalleryChannel(s)
+        val existing = found.getOrNull()
+        if (existing != null) {
+            settingsStore.update(s) { it.copy(galleryChatId = existing) }
+            return existing
+        }
+        // Never create a second channel when the chat list could not be read.
+        if (found.isFailure || !create) return null
+        val created = telegram.createGalleryChannel(s) ?: return null
+        settingsStore.update(s) { it.copy(galleryChatId = created) }
+        return created
+    }
+
+    // ---- cloud index ----------------------------------------------------------------------------
+
+    /**
+     * Brings the local list of Gallery items in line with the channel. A full read (every 6 h, or
+     * when [force]) also drops items deleted in Telegram; otherwise only new messages are read.
+     * [cleanupStalePending] removes unfinished sends left by a previous app process (only safe while
+     * no upload of this account is running).
+     */
+    suspend fun refreshIndex(slot: String, chatId: Long, force: Boolean, cleanupStalePending: Boolean): Boolean {
+        val s = clean(slot)
+        return lock(indexLocks, s).withLock {
+            val dao = dao(s)
+            val now = System.currentTimeMillis()
+            val full = force || now - settingsStore.getLong(s, K_LAST_FULL_REFRESH) > FULL_REFRESH_EVERY_MS
+            val refreshId = now
+            val known = if (full) emptySet() else dao.getRemoteIds(chatId).toHashSet()
+            val stalePending = ArrayList<Long>()
+            val complete = telegram.readHistory(s, chatId) { messages ->
+                val rows = ArrayList<GalleryRemoteEntity>(messages.size)
+                var allKnown = true
+                for (m in messages) {
+                    if (m.sendingState != null) {
+                        stalePending += m.id
+                        continue
+                    }
+                    if (m.id !in known) allKnown = false
+                    toRemote(chatId, m, refreshId)?.let { rows += it }
+                }
+                if (rows.isNotEmpty()) dao.upsertRemote(rows)
+                full || !allKnown
+            }
+            if (full && complete) {
+                dao.deleteRemoteNotSeen(chatId, refreshId)
+                settingsStore.putLong(s, K_LAST_FULL_REFRESH, now)
+            }
+            dao.deleteRemoteOtherChats(chatId)
+            if (cleanupStalePending && stalePending.isNotEmpty() && !hasActiveUpload(s)) {
+                telegram.deleteMessages(s, chatId, stalePending)
+            }
+            settingsStore.putLong(s, K_LAST_REFRESH, now)
+            complete
+        }
+    }
+
+    @Volatile private var activeUploadSlot: String? = null
+    private fun hasActiveUpload(slot: String) = activeUploadSlot == slot
+
+    fun lastIndexRefresh(slot: String): Long = settingsStore.getLong(clean(slot), K_LAST_REFRESH)
+
+    /** Turns one channel message into a Gallery index row (null for anything that is not a Gallery item). */
+    internal fun toRemote(chatId: Long, m: TdApi.Message, refreshId: Long): GalleryRemoteEntity? {
+        val content = m.content as? TdApi.MessageDocument ?: return null
+        val caption = content.caption?.text ?: return null
+        val tag = GalleryTag.parse(caption) ?: return null
+        val doc = content.document
+        val file = doc.document
+        val mime = tag.mimeType ?: doc.mimeType.ifBlank { FileUtils.getMimeType(doc.fileName) }
+        val name = GalleryTag.strip(caption).ifBlank { doc.fileName }
+        val partSize = if (file.size > 0) file.size else file.expectedSize
+        val thumbFile = doc.thumbnail?.file
+        return GalleryRemoteEntity(
+            chatId = chatId,
+            messageId = m.id,
+            telegramFileId = file.id,
+            remoteUniqueId = file.remote.uniqueId.takeIf { it.isNotEmpty() },
+            thumbnailFileId = thumbFile?.id,
+            thumbnailPath = thumbFile?.takeIf { it.local.isDownloadingCompleted }?.local?.path?.takeIf { it.isNotEmpty() },
+            localPath = file.local.path.takeIf { file.local.isDownloadingCompleted && it.isNotEmpty() },
+            displayName = name,
+            mimeType = mime,
+            partSize = partSize,
+            byteLength = if (tag.byteLength > 0) tag.byteLength else partSize,
+            sha256 = tag.sha256,
+            isVideo = mime.startsWith("video/"),
+            captureSource = tag.capture.source.code,
+            captureLocalMs = tag.capture.localWallClockMs,
+            captureOffsetMin = tag.capture.offsetMinutes,
+            captureInstantMs = tag.capture.instantMs,
+            fileModifiedMs = tag.fileModifiedMs,
+            partIndex = tag.partIndex,
+            partCount = tag.partCount,
+            groupId = tag.groupId,
+            uploadedAt = m.date.toLong() * 1000L,
+            lastSeenRefresh = refreshId
+        )
+    }
+
+    /** Message ids of a complete cloud copy with this content, in part order, or null. */
+    private suspend fun completeCopy(dao: GalleryDao, chatId: Long, sha: String, length: Long): List<Long>? {
+        val rows = dao.findRemoteBySha(sha).filter { it.chatId == chatId && it.byteLength == length }
+        if (rows.isEmpty()) return null
+        rows.firstOrNull { it.partCount == 1 }?.let { return listOf(it.messageId) }
+        return rows.filter { it.groupId != null }.groupBy { it.groupId }.values.firstNotNullOfOrNull { parts ->
+            val n = parts.first().partCount
+            val byIndex = parts.associateBy { it.partIndex }
+            if ((0 until n).all { byIndex.containsKey(it) }) (0 until n).map { byIndex.getValue(it).messageId } else null
+        }
+    }
+
+    /** After a crash or restart: items left "uploading" are either already in the cloud or go back to the queue. */
+    private suspend fun reconcileUploading(slot: String, chatId: Long) {
+        val dao = dao(slot)
+        for (row in dao.getUploading()) {
+            val sha = row.sha256
+            val done = if (sha != null) completeCopy(dao, chatId, sha, row.sizeBytes) else null
+            dao.upsertQueue(
+                if (done != null) {
+                    row.copy(status = GalleryStatus.DONE, remoteChatId = chatId, remoteMessageIds = done.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis())
+                } else {
+                    row.copy(status = GalleryStatus.PENDING, updatedAt = System.currentTimeMillis())
+                }
+            )
+        }
+    }
+
+    // ---- phone scan ---------------------------------------------------------------------------
+
+    /**
+     * Adds new and changed photos/videos of the chosen folders to the queue. Reads only what changed
+     * since the last scan; reads everything once a day, after the folder choice changed, or when
+     * the phone rebuilt its media database.
+     */
+    suspend fun scan(slot: String, force: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val s = clean(slot)
+        val mutex = lock(scanLocks, s)
+        if (!mutex.tryLock()) return@withContext false
+        try {
+            _state.update { if (it.slot == s) it.copy(scanning = true) else it }
+            val settings = settingsStore.read(s)
+            if (!settings.setupDone || mediaStore.mediaAccess() == MediaAccess.NONE) return@withContext false
+            val selection = settings.selection
+            if (selection.isEmpty) return@withContext true
+            val dao = dao(s)
+            val now = System.currentTimeMillis()
+            val volumes = mediaStore.volumes()
+            val versionsChanged = volumes.any { v -> settingsStore.getString(s, K_VER_PREFIX + v) != mediaStore.version(v) }
+            val full = force ||
+                // Empty queue (new database, schema reset, or settings restored without it).
+                dao.queueSize() == 0 ||
+                settingsStore.getInt(s, K_SCAN_SELECTION_VERSION) != settings.selectionVersion ||
+                now - settingsStore.getLong(s, K_LAST_FULL_SCAN) > FULL_SCAN_EVERY_MS ||
+                versionsChanged
+            val scanId = now
+            val sinceSec = if (full) 0L else settingsStore.getLong(s, K_SCAN_SINCE_SEC)
+            val okVolumes = ArrayList<String>()
+            for (volume in volumes) {
+                val genBefore = mediaStore.generation(volume)
+                val sinceGen = if (full) 0L else settingsStore.getLong(s, K_GEN_PREFIX + volume)
+                val buffer = ArrayList<PhoneMedia>(256)
+                val ok = mediaStore.scan(volume, sinceGen, if (sinceGen > 0L) 0L else sinceSec) { item ->
+                    if (selection.includes(item.bucketKey)) {
+                        buffer += item
+                        if (buffer.size >= 400) {
+                            // Called from a plain callback: flush synchronously on this IO thread.
+                            kotlinx.coroutines.runBlocking { mergeIntoQueue(dao, buffer, scanId) }
+                            buffer.clear()
+                        }
+                    }
+                }
+                if (buffer.isNotEmpty()) mergeIntoQueue(dao, buffer, scanId)
+                if (ok) {
+                    okVolumes += volume
+                    settingsStore.putLong(s, K_GEN_PREFIX + volume, genBefore)
+                    settingsStore.putString(s, K_VER_PREFIX + volume, mediaStore.version(volume))
+                }
+            }
+            if (full && okVolumes.isNotEmpty()) {
+                // Items that left the phone before they were uploaded. Cloud copies are never touched.
+                dao.markUnseenGone(scanId, okVolumes, now)
+                if (okVolumes.size == volumes.size) {
+                    settingsStore.putLong(s, K_LAST_FULL_SCAN, now)
+                    settingsStore.putInt(s, K_SCAN_SELECTION_VERSION, settings.selectionVersion)
+                }
+            }
+            if (okVolumes.size == volumes.size) settingsStore.putLong(s, K_SCAN_SINCE_SEC, now / 1000 - 10)
+            true
+        } finally {
+            _state.update { if (it.slot == s) it.copy(scanning = false) else it }
+            mutex.unlock()
+        }
+    }
+
+    private suspend fun mergeIntoQueue(dao: GalleryDao, items: List<PhoneMedia>, scanId: Long) {
+        if (items.isEmpty()) return
+        val existing = dao.getQueueItems(items.map { it.sourceKey }).associateBy { it.sourceKey }
+        val now = System.currentTimeMillis()
+        val out = items.map { m ->
+            val ex = existing[m.sourceKey]
+            val fresh = GalleryQueueEntity(
+                sourceKey = m.sourceKey,
+                volumeName = m.volumeName,
+                mediaId = m.mediaId,
+                isVideo = m.isVideo,
+                bucketKey = m.bucketKey,
+                bucketName = m.bucketName,
+                relativePath = m.relativePath,
+                displayName = m.displayName,
+                mimeType = m.mimeType,
+                sizeBytes = m.sizeBytes,
+                dateTakenMs = m.dateTakenMs,
+                dateModifiedSec = m.dateModifiedSec,
+                dateAddedSec = m.dateAddedSec,
+                updatedAt = now,
+                lastSeenScan = scanId
+            )
+            when {
+                ex == null -> fresh
+                ex.status == GalleryStatus.GONE -> fresh
+                // Edited on the phone: back up the new version too (the old cloud copy stays).
+                ex.status == GalleryStatus.DONE && (ex.sizeBytes != m.sizeBytes || ex.dateModifiedSec != m.dateModifiedSec) -> fresh
+                else -> ex.copy(
+                    bucketKey = m.bucketKey,
+                    bucketName = m.bucketName,
+                    relativePath = m.relativePath,
+                    displayName = m.displayName,
+                    mimeType = m.mimeType,
+                    sizeBytes = if (ex.status == GalleryStatus.DONE) ex.sizeBytes else m.sizeBytes,
+                    dateTakenMs = m.dateTakenMs,
+                    dateModifiedSec = if (ex.status == GalleryStatus.DONE) ex.dateModifiedSec else m.dateModifiedSec,
+                    lastSeenScan = scanId
+                )
+            }
+        }
+        dao.upsertQueueItems(out)
+    }
+
+    // ---- one item -----------------------------------------------------------------------------
+
+    private suspend fun processItem(slot: String, chatId: Long, row: GalleryQueueEntity): GalleryStopReason {
+        val dao = dao(slot)
+        val now = System.currentTimeMillis()
+        val item = mediaStore.lookup(row.volumeName, row.mediaId, row.isVideo)
+        if (item == null) {
+            dao.upsertQueue(row.copy(status = GalleryStatus.GONE, updatedAt = now))
+            return GalleryStopReason.NONE
+        }
+        if (!mediaStore.hasOriginalAccess()) {
+            dao.upsertQueue(row.copy(status = GalleryStatus.BLOCKED_ORIGINAL, lastError = "original_access", updatedAt = now))
+            return GalleryStopReason.NONE
+        }
+        val root = stagingRoot().apply { mkdirs() }
+        if (root.usableSpace < GalleryPolicy.requiredStagingBytes(item.sizeBytes)) {
+            return fail(dao, row, "no_space", null)
+        }
+        val stage = File(root, sha1(row.sourceKey)).apply { deleteRecursively(); mkdirs() }
+        _state.update { it.copy(currentName = item.displayName, currentProgress = 0f) }
+        activeUploadSlot = slot
+        try {
+            // 1. Copy the original byte for byte, hashing it on the way.
+            val stagedOrNull: Staged? = try {
+                stageOriginal(item, stage)
+            } catch (e: IOException) {
+                return fail(dao, row, "read_failed", null)
+            }
+            if (stagedOrNull == null) {
+                dao.upsertQueue(row.copy(status = GalleryStatus.BLOCKED_ORIGINAL, lastError = "original_unavailable", updatedAt = now))
+                return GalleryStopReason.NONE
+            }
+            val staged: Staged = stagedOrNull
+            if (item.sizeBytes > 0L && staged.length != item.sizeBytes) {
+                // The file changed while it was read (still being saved, or edited). Try again later.
+                return fail(dao, row, "changed_while_reading", null)
+            }
+
+            // 2. Already in the cloud (same bytes)? Then only record it.
+            completeCopy(dao, chatId, staged.sha256, staged.length)?.let { ids ->
+                dao.upsertQueue(row.copy(status = GalleryStatus.DONE, sha256 = staged.sha256, remoteChatId = chatId, remoteMessageIds = ids.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis()))
+                return GalleryStopReason.NONE
+            }
+
+            // 3. Capture date and preview (from the copy, never from upload time).
+            val single = staged.parts.size == 1
+            val capture = metadata.readCapture(item, if (single) staged.parts[0] else null)
+            val thumbFile = File(stage, "thumb.jpg")
+            val thumbSize = metadata.makeThumbnail(item, if (single) staged.parts[0] else null, thumbFile)
+            val thumb = thumbSize?.let { (w, h) -> TdApi.InputThumbnail(TdApi.InputFileLocal(thumbFile.absolutePath), w, h) }
+
+            val groupId = if (staged.parts.size > 1) {
+                row.groupId?.takeIf { row.sha256 == staged.sha256 } ?: randomId()
+            } else null
+            dao.upsertQueue(row.copy(status = GalleryStatus.UPLOADING, sha256 = staged.sha256, groupId = groupId, sizeBytes = staged.length, updatedAt = System.currentTimeMillis()))
+
+            // 4. Upload every part; the item counts as backed up only when all parts are stored.
+            val n = staged.parts.size
+            val ids = LongArray(n)
+            val alreadyThere = if (groupId != null) dao.getGroupParts(chatId, groupId).filter { it.sha256 == staged.sha256 && it.partCount == n }.associateBy { it.partIndex } else emptyMap()
+            var doneBytes = 0L
+            for (i in 0 until n) {
+                val part = staged.parts[i]
+                alreadyThere[i]?.let {
+                    ids[i] = it.messageId
+                    doneBytes += part.length()
+                    continue
+                }
+                val tag = GalleryTag(
+                    sha256 = staged.sha256,
+                    byteLength = staged.length,
+                    mimeType = item.mimeType ?: FileUtils.getMimeType(item.displayName),
+                    capture = capture,
+                    fileModifiedMs = item.dateModifiedSec.takeIf { it > 0L }?.times(1000L),
+                    partIndex = i,
+                    partCount = n,
+                    groupId = groupId
+                )
+                val base = doneBytes
+                val msg = telegram.uploadDocument(
+                    slot = slot,
+                    chatId = chatId,
+                    filePath = part.absolutePath,
+                    thumbnail = if (i == 0) thumb else null,
+                    caption = GalleryTag.buildCaption(item.displayName, tag),
+                    onProgress = { bytes ->
+                        val frac = if (staged.length > 0) ((base + bytes).toFloat() / staged.length).coerceIn(0f, 0.99f) else 0f
+                        _state.update { it.copy(currentProgress = frac) }
+                    },
+                    shouldAbort = { abortReason(slot) }
+                )
+                ids[i] = msg.id
+                toRemote(chatId, msg, System.currentTimeMillis())?.let { dao.upsertRemote(listOf(it)) }
+                doneBytes += part.length()
+            }
+            dao.upsertQueue(
+                row.copy(
+                    status = GalleryStatus.DONE,
+                    sha256 = staged.sha256,
+                    groupId = groupId,
+                    sizeBytes = staged.length,
+                    remoteChatId = chatId,
+                    remoteMessageIds = ids.joinToString(","),
+                    uploadedAt = System.currentTimeMillis(),
+                    attempts = 0,
+                    lastError = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            return GalleryStopReason.NONE
+        } catch (e: GalleryTelegram.UploadAborted) {
+            // Paused, account switched or Wi-Fi lost: back to the queue without counting a failure.
+            withContext(NonCancellable) {
+                dao.getQueueItem(row.sourceKey)?.let { dao.upsertQueue(it.copy(status = GalleryStatus.PENDING, updatedAt = System.currentTimeMillis())) }
+            }
+            return when (e.reason) {
+                ABORT_WIFI -> GalleryStopReason.WAITING_FOR_WIFI
+                ABORT_OFFLINE -> GalleryStopReason.OFFLINE
+                ABORT_ACCOUNT -> GalleryStopReason.ACCOUNT_NOT_ACTIVE
+                else -> GalleryStopReason.PAUSED
+            }
+        } catch (e: GalleryTelegram.TelegramError) {
+            val current = dao.getQueueItem(row.sourceKey) ?: row
+            return fail(dao, current, "telegram:${e.code}", e.retryAfterSec)
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) {
+                dao.getQueueItem(row.sourceKey)?.let { if (it.status == GalleryStatus.UPLOADING) dao.upsertQueue(it.copy(status = GalleryStatus.PENDING, updatedAt = System.currentTimeMillis())) }
+            }
+            throw e
+        } catch (e: Exception) {
+            val current = dao.getQueueItem(row.sourceKey) ?: row
+            return fail(dao, current, "error:${e.javaClass.simpleName}", null)
+        } finally {
+            activeUploadSlot = null
+            stage.deleteRecursively()
+            _state.update { it.copy(currentName = null, currentProgress = 0f) }
+        }
+    }
+
+
+    /** Checked about twice a second during an upload. */
+    private fun abortReason(slot: String): String? {
+        if (!settingsStore.read(slot).enabled) return ABORT_PAUSED
+        if (settingsStore.activeSlot != slot) return ABORT_ACCOUNT
+        return when (network.decide(wifiOnly())) {
+            GalleryPolicy.NetworkDecision.ALLOWED -> null
+            GalleryPolicy.NetworkDecision.WAIT_FOR_WIFI -> ABORT_WIFI
+            GalleryPolicy.NetworkDecision.OFFLINE -> ABORT_OFFLINE
+        }
+    }
+
+    private suspend fun fail(dao: GalleryDao, row: GalleryQueueEntity, error: String, retryAfterSec: Int?): GalleryStopReason {
+        val attempts = row.attempts + 1
+        val wait = maxOf(GalleryPolicy.retryDelayMs(attempts), (retryAfterSec ?: 0) * 1000L)
+        dao.upsertQueue(
+            row.copy(
+                status = GalleryStatus.FAILED,
+                attempts = attempts,
+                nextAttemptAt = System.currentTimeMillis() + wait,
+                lastError = error,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        // Telegram asked to slow down: stop this pass instead of hitting the next item at once.
+        return if (retryAfterSec != null && retryAfterSec > 0) GalleryStopReason.ERROR else GalleryStopReason.NONE
+    }
+
+    private class Staged(val parts: List<File>, val length: Long, val sha256: String)
+
+    /**
+     * Copies the original into [dir] in parts of at most Telegram's file size limit, named after
+     * the original. Returns null when the system refuses the original.
+     */
+    private fun stageOriginal(item: PhoneMedia, dir: File): Staged? {
+        val input = mediaStore.openOriginal(item) ?: return null
+        val limit = FileUtils.MAX_FILE_SIZE
+        val digest = MessageDigest.getInstance("SHA-256")
+        val tmpParts = ArrayList<File>()
+        var total = 0L
+        input.use { stream ->
+            val buffer = ByteArray(256 * 1024)
+            var out: FileOutputStream? = null
+            var inPart = 0L
+            try {
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read < 0) break
+                    var offset = 0
+                    while (offset < read) {
+                        if (out == null || inPart >= limit) {
+                            out?.close()
+                            val f = File(dir, "part_${tmpParts.size}")
+                            tmpParts += f
+                            out = FileOutputStream(f)
+                            inPart = 0L
+                        }
+                        val n = minOf((read - offset).toLong(), limit - inPart).toInt()
+                        out!!.write(buffer, offset, n)
+                        digest.update(buffer, offset, n)
+                        offset += n
+                        inPart += n
+                        total += n
+                    }
+                }
+                out?.fd?.sync()
+            } finally {
+                out?.close()
+            }
+        }
+        if (tmpParts.isEmpty()) throw IOException("empty")
+        val safe = safeFileName(item.displayName)
+        val parts = if (tmpParts.size == 1) {
+            listOf(File(dir, safe).also { if (!tmpParts[0].renameTo(it)) throw IOException("rename") })
+        } else {
+            tmpParts.mapIndexed { i, f ->
+                File(dir, "$safe.part${i + 1}of${tmpParts.size}").also { if (!f.renameTo(it)) throw IOException("rename") }
+            }
+        }
+        return Staged(parts, total, digest.digest().joinToString("") { "%02x".format(it) })
+    }
+
+    private fun safeFileName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().trimStart('.')
+        return cleaned.ifEmpty { "media" }.take(200)
+    }
+
+    private fun sha1(s: String): String =
+        MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }.take(16)
+
+    private fun randomId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+
+    /** Removes temporary copies left by a process that was killed mid-upload. */
+    fun cleanStaging() {
+        if (activeUploadSlot == null) runCatching { stagingRoot().listFiles()?.forEach { it.deleteRecursively() } }
+    }
+}
