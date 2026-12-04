@@ -106,12 +106,19 @@ class VaultCloud @Inject constructor(
     /** Reads every Vault message of Saved Messages. Null when the history could not be read completely. */
     suspend fun scan(slot: String, chatId: Long, keys: VaultKeys): List<VaultEntry>? {
         val byId = LinkedHashMap<String, VaultEntry>()
+        // Split files: file id -> part index -> message id (parts 2, 3 ...).
+        val parts = HashMap<String, HashMap<Int, Long>>()
         val complete = telegram.readHistory(slot, chatId) { page ->
             for (m in page) {
                 val caption = captionOf(m) ?: continue
-                if (caption.startsWith(VaultTag.FILE_PREFIX)) {
+                if (caption.startsWith(VaultTag.PART_PREFIX)) {
+                    val part = VaultMeta.openPart(keys.metaKey, caption) ?: continue
+                    val map = parts.getOrPut(part.fileId) { HashMap() }
+                    val old = map[part.index]
+                    if (old == null || old < m.id) map[part.index] = m.id
+                } else if (caption.startsWith(VaultTag.FILE_PREFIX)) {
                     val meta = VaultMeta.openFile(keys.metaKey, caption) ?: continue
-                    val entry = VaultEntry.File(m.id, meta.id, meta.name, meta.mime, meta.size, meta.folder, meta.created, meta.trashedAt)
+                    val entry = VaultEntry.File(m.id, meta.id, meta.name, meta.mime, meta.size, meta.folder, meta.created, meta.trashedAt, meta.partCount.coerceAtLeast(1))
                     val old = byId[meta.id]
                     if (old == null || old.messageId < m.id) byId[meta.id] = entry
                 } else if (caption.startsWith(VaultTag.FOLDER_PREFIX)) {
@@ -123,7 +130,15 @@ class VaultCloud @Inject constructor(
             }
             true
         }
-        return if (complete) byId.values.toList() else null
+        if (!complete) return null
+        return byId.values.map { entry ->
+            if (entry is VaultEntry.File && entry.partCount > 1) {
+                val map = parts[entry.id].orEmpty()
+                val ids = (1 until entry.partCount).mapNotNull { map[it] }
+                // Missing parts are left out: opening such a file then fails instead of giving a broken file.
+                if (ids.size == entry.partCount - 1) entry.copy(partIds = ids) else entry
+            } else entry
+        }
     }
 
     /** Uploads an already encrypted file with its sealed caption. Returns the final message. */

@@ -1423,6 +1423,8 @@ private fun FolderPickRow(name: String, depth: Int, icon: ImageVector = Icons.De
 
 // ---- helpers ------------------------------------------------------------------------------------------------
 
+private const val THUMB_CACHE_MAX = 60
+
 /** Decrypted preview of a picture or video, cached in memory while the Vault is open. */
 @Composable
 private fun rememberVaultThumb(file: VaultEntry.File, manager: VaultManager, cache: SnapshotStateMap<String, ImageBitmap>): ImageBitmap? {
@@ -1430,11 +1432,20 @@ private fun rememberVaultThumb(file: VaultEntry.File, manager: VaultManager, cac
     val cached = cache[file.id]
     if (cached != null) return cached
     val loaded by produceState<ImageBitmap?>(initialValue = null, file.id) {
-        val bytes = manager.thumbnail(file)
-        value = if (bytes == null) null else withContext(Dispatchers.Default) {
+        suspend fun decode(bytes: ByteArray?): ImageBitmap? = if (bytes == null) null else withContext(Dispatchers.Default) {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
         }
-        value?.let { cache[file.id] = it }
+        // The stored preview shows at once; an older small one is then replaced by a sharp one.
+        val stored = manager.storedThumbnail(file)
+        if (stored != null) value = decode(stored.first)
+        if (stored == null || !stored.second) {
+            decode(manager.thumbnail(file, sharpen = true))?.let { value = it }
+        }
+        value?.let {
+            // Sharp previews are bigger: keep memory bounded in a long Vault.
+            if (cache.size >= THUMB_CACHE_MAX) cache.clear()
+            cache[file.id] = it
+        }
     }
     return loaded
 }

@@ -23,6 +23,8 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -52,6 +54,7 @@ fun CloudAnalysisScreen(
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val cloudStats by viewModel.cloudStats.collectAsState()
+    val cloudUsage by viewModel.cloudUsage.collectAsState()
 
     Scaffold(
         topBar = {
@@ -72,8 +75,9 @@ fun CloudAnalysisScreen(
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
         ) {
-            val totalSize = cloudStats.sumOf { it.totalSize }
-            val totalCount = cloudStats.sumOf { it.count }
+            // The whole account: Drive + Gallery backups + Vault.
+            val totalSize = cloudUsage.totalBytes
+            val totalCount = cloudUsage.totalCount
 
             Column(
                 modifier = Modifier
@@ -127,7 +131,40 @@ fun CloudAnalysisScreen(
             HorizontalDivider()
 
             Text(
-                text = stringResource(R.string.cache_breakdown),
+                text = stringResource(R.string.cloud_where_title),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(16.dp)
+            )
+            AnalysisItem(
+                icon = Icons.Default.Cloud,
+                label = stringResource(R.string.cloud_part_drive),
+                count = cloudUsage.driveCount,
+                size = cloudUsage.driveBytes,
+                color = Color(0xFF2196F3),
+                description = stringResource(R.string.cloud_part_drive_desc)
+            )
+            AnalysisItem(
+                icon = Icons.Default.PhotoLibrary,
+                label = stringResource(R.string.cloud_part_gallery),
+                count = cloudUsage.galleryCount,
+                size = cloudUsage.galleryBytes,
+                color = Color(0xFF4CAF50),
+                description = stringResource(R.string.cloud_part_gallery_desc)
+            )
+            AnalysisItem(
+                icon = Icons.Default.Lock,
+                label = stringResource(R.string.cloud_part_vault),
+                count = cloudUsage.vaultCount,
+                size = cloudUsage.vaultBytes,
+                color = Color(0xFF9C27B0),
+                description = stringResource(R.string.cloud_part_vault_desc)
+            )
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(R.string.cloud_drive_types_title),
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(16.dp)

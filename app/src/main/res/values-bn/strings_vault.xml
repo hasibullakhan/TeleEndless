@@ -122,7 +122,7 @@
     <string name="vault_delete_forever_text">এটা আর ফেরানো যাবে না।</string>
     <string name="vault_notice_offline">ইন্টারনেট নেই। ফোনে সেভ করা তালিকা দেখাচ্ছি।</string>
     <string name="vault_notice_upload_failed">আপলোড হয়নি</string>
-    <string name="vault_notice_too_big">ফাইল ২ GB-র চেয়ে বড়</string>
+    <string name="vault_notice_too_big">ফাইল ৮ GB-র চেয়ে বড়</string>
     <string name="vault_notice_no_space">ফোনে জায়গা নেই</string>
     <string name="vault_notice_action_failed">হয়নি। ইন্টারনেট চেক কর।</string>
     <string name="vault_notice_open_failed">ফাইল খোলা গেল না</string>

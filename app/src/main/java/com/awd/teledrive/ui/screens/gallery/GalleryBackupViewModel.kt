@@ -134,6 +134,7 @@ class GalleryBackupViewModel @Inject constructor(
     fun setEnabled(enabled: Boolean) = repository.setEnabled(enabled)
     fun setNetworkMode(mode: GalleryPolicy.NetworkMode) = repository.setNetworkMode(mode)
     fun setChargingOnly(only: Boolean) = repository.setChargingOnly(only)
+    fun setLocation(location: com.awd.teledrive.gallery.GalleryLocation) = repository.setLocation(location)
     fun setMediaTypes(types: GalleryPolicy.MediaTypes) = repository.setMediaTypes(types)
     fun setOnlyNew(only: Boolean) = repository.setOnlyNew(only)
 

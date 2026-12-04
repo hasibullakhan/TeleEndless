@@ -13,6 +13,8 @@ object VaultTag {
     const val FILE_PREFIX = "TNVF1:"
     /** Text of a folder message: FOLDER_PREFIX + sealed folder info. */
     const val FOLDER_PREFIX = "TNVD1:"
+    /** Caption of the 2nd, 3rd ... part of a file too big for one Telegram message: PART_PREFIX + sealed part info. */
+    const val PART_PREFIX = "TNVP1:"
     /** Caption of the key file. Search for this word to find the key on a new phone. */
     const val KEY_MARKER = "TNVKEY1"
 
@@ -22,13 +24,14 @@ object VaultTag {
     const val MAX_CAPTION = 1024
 
     fun isVaultText(text: String?): Boolean =
-        text != null && (text.startsWith(FILE_PREFIX) || text.startsWith(FOLDER_PREFIX) || text.startsWith(KEY_MARKER))
+        text != null && (text.startsWith(FILE_PREFIX) || text.startsWith(FOLDER_PREFIX) || text.startsWith(PART_PREFIX) || text.startsWith(KEY_MARKER))
 
     fun keyCaption(vaultIdHex: String): String =
         "$KEY_MARKER TeleNest Vault key. Do not delete this message. id:$vaultIdHex"
 
     const val FILE_AAD = "tnv-file-meta"
     const val FOLDER_AAD = "tnv-folder-meta"
+    const val PART_AAD = "tnv-part-meta"
     const val INDEX_AAD = "tnv-index"
 }
 
@@ -40,7 +43,17 @@ data class VaultFileMeta(
     @SerialName("s") val size: Long = 0,
     @SerialName("f") val folder: String = "0",
     @SerialName("c") val created: Long = 0,
-    @SerialName("t") val trashedAt: Long = 0
+    @SerialName("t") val trashedAt: Long = 0,
+    /** Number of Telegram messages the encrypted file is split into (files over 2 GB). */
+    @SerialName("pc") val partCount: Int = 1
+)
+
+/** The 2nd, 3rd ... part of a split file: which file, which part, how many parts. */
+@Serializable
+data class VaultPartMeta(
+    @SerialName("i") val fileId: String,
+    @SerialName("x") val index: Int,
+    @SerialName("n") val count: Int
 )
 
 @Serializable
@@ -84,9 +97,17 @@ sealed class VaultEntry {
         val size: Long = 0,
         val folder: String = "0",
         override val created: Long = 0,
-        override val trashedAt: Long = 0
+        override val trashedAt: Long = 0,
+        /** Split file (over 2 GB): number of parts; [messageId] is part 1. */
+        val partCount: Int = 1,
+        /** Message ids of parts 2, 3 ... in order (empty for a normal file). */
+        val partIds: List<Long> = emptyList()
     ) : VaultEntry() {
         override val parentId: String get() = folder
+
+        /** Every Telegram message of this file, in part order. */
+        val allMessageIds: List<Long> get() = listOf(messageId) + partIds
+        val partsComplete: Boolean get() = partCount <= 1 || partIds.size == partCount - 1
 
         val isImage: Boolean get() = mime.startsWith("image/")
         val isVideo: Boolean get() = mime.startsWith("video/")
@@ -139,6 +160,19 @@ object VaultMeta {
         else VaultJson.decodeFromString(
             VaultFileMeta.serializer(),
             VaultCrypto.openText(metaKey, caption.removePrefix(VaultTag.FILE_PREFIX).trim(), VaultTag.FILE_AAD)
+        )
+    } catch (_: Exception) {
+        null
+    }
+
+    fun sealPart(metaKey: ByteArray, meta: VaultPartMeta): String =
+        VaultTag.PART_PREFIX + VaultCrypto.sealText(metaKey, VaultJson.encodeToString(VaultPartMeta.serializer(), meta), VaultTag.PART_AAD)
+
+    fun openPart(metaKey: ByteArray, caption: String): VaultPartMeta? = try {
+        if (!caption.startsWith(VaultTag.PART_PREFIX)) null
+        else VaultJson.decodeFromString(
+            VaultPartMeta.serializer(),
+            VaultCrypto.openText(metaKey, caption.removePrefix(VaultTag.PART_PREFIX).trim(), VaultTag.PART_AAD)
         )
     } catch (_: Exception) {
         null

@@ -595,37 +595,44 @@ fun HomeContent(
         preparePickedFiles(uris, encrypt)
     }
 
+    // Full-size photo from the camera app, saved straight to a file (the old preview bitmap was tiny).
+    var pendingCameraPath by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicturePreview()
-    ) { bitmap ->
-        bitmap?.let {
-            if (preparationJob?.isActive == true) return@let
-            preparationProgress = 0 to 1
-            preparationJob = scope.launch {
-                try {
-                    val preparedPhoto = withContext(Dispatchers.IO) {
-                        val fileName = "IMG_${System.currentTimeMillis()}.jpg"
-                        val stageDir = File(context.cacheDir, "stage_${System.nanoTime()}").apply { mkdirs() }
-                        val file = File(stageDir, fileName)
-                        FileOutputStream(file).use { out ->
-                            it.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, out)
-                        }
-                        file to fileName
-                    }
-                    encryptBeforeUpload = false
-                    sendAsDirectMedia = false
-                    inlineMasterPassword = ""
-                    uploadTargetDestination = null
-                    pendingUploadFiles = listOf(preparedPhoto)
-                } catch (error: kotlinx.coroutines.CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    Toast.makeText(context, context.getString(R.string.upload_unreadable_files, 1), Toast.LENGTH_LONG).show()
-                } finally {
-                    preparationProgress = null
-                }
-            }
+        contract = ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val path = pendingCameraPath
+        pendingCameraPath = null
+        val file = path?.let { File(it) }
+        if (!saved || file == null || !file.isFile || file.length() == 0L) {
+            file?.parentFile?.deleteRecursively()
+            return@rememberLauncherForActivityResult
         }
+        if (preparationJob?.isActive == true) return@rememberLauncherForActivityResult
+        encryptBeforeUpload = false
+        sendAsDirectMedia = false
+        inlineMasterPassword = ""
+        uploadTargetDestination = null
+        pendingUploadFiles = listOf(file to file.name)
+    }
+    val launchCamera: () -> Unit = {
+        try {
+            val stageDir = File(context.cacheDir, "stage_${System.nanoTime()}").apply { mkdirs() }
+            val file = File(stageDir, "IMG_${System.currentTimeMillis()}.jpg")
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+            pendingCameraPath = file.absolutePath
+            cameraLauncher.launch(uri)
+        } catch (_: Exception) {
+            pendingCameraPath = null
+            Toast.makeText(context, context.getString(R.string.camera_unavailable), Toast.LENGTH_LONG).show()
+        }
+    }
+    // The app declares the camera permission (Vault intruder alert), so Android asks for it before
+    // another app may take a picture for us.
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchCamera()
+        else Toast.makeText(context, context.getString(R.string.camera_permission_needed), Toast.LENGTH_LONG).show()
     }
 
     val gridState = rememberLazyGridState()
@@ -1360,9 +1367,12 @@ fun HomeContent(
                         showNewSheet = false
                         multiFilePickerLauncher.launch("*/*")
                     }
-                    NewActionItem(Icons.Default.CameraAlt, "Scan / Camera") {
+                    NewActionItem(Icons.Default.CameraAlt, stringResource(R.string.camera)) {
                         showNewSheet = false
-                        cameraLauncher.launch(null)
+                        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+                            context, android.Manifest.permission.CAMERA
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        if (granted) launchCamera() else cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
                     }
                 }
                 Spacer(modifier = Modifier.height(12.dp))

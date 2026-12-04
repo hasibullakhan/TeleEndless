@@ -3,6 +3,9 @@ package com.awd.teledrive.vault
 import android.content.Context
 import android.content.SharedPreferences
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,6 +22,16 @@ class VaultLocalStore @Inject constructor(
     @param:ApplicationContext private val context: Context
 ) {
     private fun clean(slot: String) = slot.ifBlank { "default" }
+
+    private val _usageVersion = MutableStateFlow(0L)
+    /** Changes whenever the stored cloud usage of a vault changed. */
+    val usageVersion: StateFlow<Long> = _usageVersion.asStateFlow()
+
+    /** Bytes and number of Vault files in the cloud (trash included), from the last saved list. */
+    fun usage(slot: String): Pair<Long, Int> {
+        val p = prefs(slot)
+        return p.getLong("usage_bytes", 0L) to p.getInt("usage_count", 0)
+    }
 
     fun dir(slot: String): File {
         val name = if (clean(slot) == "default") "vault" else "vault_${clean(slot)}"
@@ -51,6 +64,7 @@ class VaultLocalStore @Inject constructor(
     fun deleteAll(slot: String) {
         dir(slot).deleteRecursively()
         prefs(slot).edit().clear().apply()
+        _usageVersion.value = _usageVersion.value + 1
     }
 
     // ---- index -------------------------------------------------------------------------------
@@ -73,33 +87,51 @@ class VaultLocalStore @Inject constructor(
             atomicWrite(File(dir(slot), "index.enc"), VaultCrypto.seal(keys.indexKey, json.toByteArray(Charsets.UTF_8), VaultTag.INDEX_AAD.toByteArray()))
         } catch (_: Exception) {
         }
+        // Only totals (for Cloud usage); names and folders stay encrypted.
+        val files = entries.filterIsInstance<VaultEntry.File>()
+        prefs(slot).edit()
+            .putLong("usage_bytes", files.sumOf { it.size.coerceAtLeast(0L) })
+            .putInt("usage_count", files.size)
+            .apply()
+        _usageVersion.value = _usageVersion.value + 1
     }
 
     // ---- thumbnails --------------------------------------------------------------------------
 
-    private fun thumbFile(slot: String, id: String) = File(File(dir(slot), "thumbs").also { it.mkdirs() }, "$id.t")
+    /** ".t2": sharp preview (since 3.9.4). ".t": the older, small preview, replaced when the file is next shown. */
+    private fun thumbFile(slot: String, id: String, sharp: Boolean = true) =
+        File(File(dir(slot), "thumbs").also { it.mkdirs() }, if (sharp) "$id.t2" else "$id.t")
 
-    fun hasThumb(slot: String, id: String) = thumbFile(slot, id).isFile
+    fun hasThumb(slot: String, id: String) = thumbFile(slot, id).isFile || thumbFile(slot, id, sharp = false).isFile
 
     fun writeThumb(slot: String, keys: VaultKeys, id: String, jpeg: ByteArray) {
         try {
             atomicWrite(thumbFile(slot, id), VaultCrypto.seal(keys.thumbKey, jpeg, id.toByteArray()))
+            thumbFile(slot, id, sharp = false).delete()
         } catch (_: Exception) {
         }
     }
 
-    fun readThumb(slot: String, keys: VaultKeys, id: String): ByteArray? {
-        val f = thumbFile(slot, id)
-        if (!f.isFile) return null
-        return try {
-            VaultCrypto.open(keys.thumbKey, f.readBytes(), id.toByteArray())
-        } catch (_: Exception) {
-            null
+    /** The stored preview and whether it is the sharp kind, or null when there is none. */
+    fun readThumbWithKind(slot: String, keys: VaultKeys, id: String): Pair<ByteArray, Boolean>? {
+        for (sharp in listOf(true, false)) {
+            val f = thumbFile(slot, id, sharp)
+            if (!f.isFile) continue
+            val bytes = try {
+                VaultCrypto.open(keys.thumbKey, f.readBytes(), id.toByteArray())
+            } catch (_: Exception) {
+                null
+            }
+            if (bytes != null) return bytes to sharp
         }
+        return null
     }
+
+    fun readThumb(slot: String, keys: VaultKeys, id: String): ByteArray? = readThumbWithKind(slot, keys, id)?.first
 
     fun deleteThumb(slot: String, id: String) {
         thumbFile(slot, id).delete()
+        thumbFile(slot, id, sharp = false).delete()
     }
 
     // ---- unlock attempts ---------------------------------------------------------------------

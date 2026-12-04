@@ -25,4 +25,26 @@
     <string name="gallery_folders_list_title">Phone folders (%1$d)</string>
     <string name="gallery_folders_tap_show">Tap to see and choose folders</string>
     <string name="gallery_folders_tap_hide">Tap to hide the folders</string>
+
+    <!-- Gallery settings: where backups are kept -->
+    <string name="gallery_location_title">Where to keep backups</string>
+    <string name="gallery_location_saved">Saved Messages (recommended)</string>
+    <string name="gallery_location_saved_desc">In your Telegram Saved Messages. You will also see these files there in Telegram.</string>
+    <string name="gallery_location_channel">Private channel</string>
+    <string name="gallery_location_channel_desc">In a private channel only you can see, apart from your other messages.</string>
+    <string name="gallery_location_note">This only changes where new backups go. Photos and videos already backed up stay where they are and stay in your Gallery. If that place is deleted, files that are still on this phone are backed up again to the new place.</string>
+
+    <!-- Cloud usage: whole account -->
+    <string name="cloud_where_title">Where it is</string>
+    <string name="cloud_part_drive">Drive</string>
+    <string name="cloud_part_drive_desc">Files in Home and your folders</string>
+    <string name="cloud_part_gallery">Gallery backup</string>
+    <string name="cloud_part_gallery_desc">Photos and videos backed up from your phone</string>
+    <string name="cloud_part_vault">Vault</string>
+    <string name="cloud_part_vault_desc">Encrypted files. Updated each time you open the Vault.</string>
+    <string name="cloud_drive_types_title">Drive files by type</string>
+
+    <!-- Camera upload -->
+    <string name="camera_unavailable">No camera app could be opened.</string>
+    <string name="camera_permission_needed">Allow the camera to take a photo for your Drive.</string>
 </resources>

@@ -129,6 +129,16 @@ class GalleryTelegram @Inject constructor(
         return ChannelCheck.OK
     }
 
+    // ---- Saved Messages -------------------------------------------------------------------------
+
+    /** The chat id of the account's Saved Messages (its own user id), or null when Telegram did not answer. */
+    suspend fun savedMessagesChatId(slot: String): Long? {
+        val me = send(slot, TdApi.GetMe()) as? TdApi.User ?: return null
+        // Makes sure TDLib knows the chat before anything is sent to it (cheap, local).
+        send(slot, TdApi.CreatePrivateChat(me.id, true))
+        return me.id
+    }
+
     // ---- Gallery channel ------------------------------------------------------------------------
 
     /** True when [chatId] is a channel this account owns and that carries the Gallery marker. */

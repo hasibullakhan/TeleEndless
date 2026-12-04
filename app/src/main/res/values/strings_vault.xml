@@ -122,7 +122,7 @@
     <string name="vault_delete_forever_text">This cannot be undone.</string>
     <string name="vault_notice_offline">No internet. Showing the list saved on this phone.</string>
     <string name="vault_notice_upload_failed">Upload failed</string>
-    <string name="vault_notice_too_big">File is bigger than 2 GB</string>
+    <string name="vault_notice_too_big">File is bigger than 8 GB</string>
     <string name="vault_notice_no_space">Not enough space on the phone</string>
     <string name="vault_notice_action_failed">That did not work. Check the internet.</string>
     <string name="vault_notice_open_failed">Could not open the file</string>

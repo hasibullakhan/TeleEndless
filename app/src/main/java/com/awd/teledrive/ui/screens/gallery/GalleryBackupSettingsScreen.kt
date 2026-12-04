@@ -42,6 +42,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import android.text.format.DateUtils
 import android.text.format.Formatter
 import com.awd.teledrive.gallery.GalleryEngineState
+import com.awd.teledrive.gallery.GalleryLocation
 import com.awd.teledrive.gallery.GalleryPhase
 import com.awd.teledrive.gallery.GalleryStopReason
 import androidx.compose.material3.Button
@@ -387,6 +388,33 @@ fun GalleryBackupSettingsScreen(
                     subtitle = stringResource(if (settings.onlyNewSinceSec == 0L) R.string.gallery_existing_on else R.string.gallery_existing_off),
                     checked = settings.onlyNewSinceSec == 0L,
                     onCheckedChange = { viewModel.setOnlyNew(!it) }
+                )
+            }
+
+            // Where new backups are kept. Items already backed up stay where they are.
+            item { SectionTitle(stringResource(R.string.gallery_location_title)) }
+            item {
+                ModeRow(
+                    title = stringResource(R.string.gallery_location_saved),
+                    subtitle = stringResource(R.string.gallery_location_saved_desc),
+                    selected = settings.location == GalleryLocation.SAVED_MESSAGES,
+                    onClick = { viewModel.setLocation(GalleryLocation.SAVED_MESSAGES) }
+                )
+            }
+            item {
+                ModeRow(
+                    title = stringResource(R.string.gallery_location_channel),
+                    subtitle = stringResource(R.string.gallery_location_channel_desc),
+                    selected = settings.location == GalleryLocation.CHANNEL,
+                    onClick = { viewModel.setLocation(GalleryLocation.CHANNEL) }
+                )
+            }
+            item {
+                Text(
+                    stringResource(R.string.gallery_location_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
                 )
             }
 

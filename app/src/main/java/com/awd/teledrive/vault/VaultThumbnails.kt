@@ -11,9 +11,13 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import kotlin.math.max
 
-/** Small preview pictures for the Vault grid. They are kept only encrypted, on this phone. */
+/**
+ * Preview pictures for the Vault grid, as sharp as the Drive's (about 640 px, good JPEG quality).
+ * They are kept only encrypted, on this phone, and decoded in memory only.
+ */
 object VaultThumbnails {
-    private const val SIZE = 360
+    private const val SIZE = 640
+    private const val QUALITY = 88
 
     /** Photo or video bigger than this is not downloaded just to make a preview. */
     const val MAX_AUTO_IMAGE_BYTES = 20L * 1024 * 1024
@@ -92,7 +96,7 @@ object VaultThumbnails {
             source
         }
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, QUALITY, out)
         return out.toByteArray()
     }
 }

@@ -94,6 +94,14 @@ class GalleryBackupEngine @Inject constructor(
         private const val K_GEN_PREFIX = "scan_gen_"
         private const val K_VER_PREFIX = "scan_ver_"
         private const val K_LAST_FULL_REFRESH = "index_last_full"
+        /** Per chat: newest message id read, so a quick read of Saved Messages stops there. */
+        private const val K_TOP_PREFIX = "index_top_"
+        /** Gallery channels that were deleted; their items are checked once more and re-queued. */
+        private const val K_GONE_CHATS = "gone_chats"
+        /** Saved Messages was the upload place at some point (so it is read even after a switch). */
+        private const val K_SAVED_USED = "saved_used"
+        private const val K_LAST_CHANNEL_LOOKUP = "channel_last_lookup"
+        private const val CHANNEL_LOOKUP_EVERY_MS = 24 * 3_600_000L
         private const val K_LAST_REFRESH = "index_last"
         private const val FULL_SCAN_EVERY_MS = 24 * 3_600_000L
         private const val FULL_REFRESH_EVERY_MS = 6 * 3_600_000L
@@ -222,16 +230,20 @@ class GalleryBackupEngine @Inject constructor(
         }
 
         setPhase(GalleryPhase.PREPARING)
-        val chatId = ensureChannel(slot, create = settings.enabled) ?: return if (settings.enabled) GalleryStopReason.CHANNEL_UNAVAILABLE else GalleryStopReason.PAUSED
-        runCatching { refreshIndex(slot, chatId, force = false, cleanupStalePending = true) }
-            .onFailure { if (it is CancellationException) throw it }
+        val places = resolveLocations(slot, createChannel = settings.enabled, lookForChannel = false)
+        for (id in places.indexed) {
+            runCatching { refreshIndex(slot, id, force = false, cleanupStalePending = true) }
+                .onFailure { if (it is CancellationException) throw it }
+        }
+        runCatching { handleGoneChats(slot) }.onFailure { if (it is CancellationException) throw it }
         if (!settings.enabled) return GalleryStopReason.PAUSED
+        val chatId = places.destination ?: return GalleryStopReason.CHANNEL_UNAVAILABLE
         if (mediaStore.mediaAccess() == MediaAccess.NONE) return GalleryStopReason.NO_PERMISSION
 
         setPhase(GalleryPhase.SCANNING)
         scan(slot, force = false)
         applyFilters(slot)
-        reconcileUploading(slot, chatId)
+        reconcileUploading(slot)
 
         val dao = dao(slot)
         while (true) {
@@ -337,6 +349,12 @@ class GalleryBackupEngine @Inject constructor(
         }
         val found = telegram.findExistingGalleryChannel(s)
         val existing = found.getOrNull()
+        if (found.isSuccess && stored != 0L && existing != stored) {
+            // The remembered channel is really gone (deleted or left): its items are checked again,
+            // and phone items that were backed up only there are uploaded once more.
+            markGone(s, stored)
+            if (existing == null) settingsStore.update(s) { it.copy(galleryChatId = 0L) }
+        }
         if (existing != null) {
             settingsStore.update(s) { it.copy(galleryChatId = existing) }
             return existing
@@ -357,6 +375,86 @@ class GalleryBackupEngine @Inject constructor(
         return id
     }
 
+    // ---- upload places --------------------------------------------------------------------------
+
+    /** Where this pass uploads to ([destination], null when unreachable now) and every place to read ([indexed]). */
+    data class GalleryPlaces(val destination: Long?, val indexed: List<Long>)
+
+    /**
+     * New uploads go to the chosen place (Saved Messages or the Gallery channel). Items already
+     * backed up stay where they are, so the other place is still read while it exists.
+     */
+    suspend fun resolveLocations(slot: String, createChannel: Boolean, lookForChannel: Boolean): GalleryPlaces {
+        val s = clean(slot)
+        val settings = settingsStore.read(s)
+        val toChannel = settings.location == GalleryLocation.CHANNEL
+        val indexed = LinkedHashSet<Long>()
+        val channelId: Long? = if (toChannel || settings.galleryChatId != 0L) {
+            ensureChannel(s, create = toChannel && createChannel)
+        } else {
+            val now = System.currentTimeMillis()
+            if (lookForChannel || now - settingsStore.getLong(s, K_LAST_CHANNEL_LOOKUP) > CHANNEL_LOOKUP_EVERY_MS) {
+                // After a reinstall: backups made to a Gallery channel earlier are found and shown again.
+                val found = telegram.findExistingGalleryChannel(s)
+                if (found.isSuccess) settingsStore.putLong(s, K_LAST_CHANNEL_LOOKUP, now)
+                found.getOrNull()?.also { id -> settingsStore.update(s) { it.copy(galleryChatId = id) } }
+            } else null
+        }
+        channelId?.let { indexed += it }
+        var savedId: Long? = null
+        if (!toChannel || settingsStore.getBoolean(s, K_SAVED_USED)) {
+            savedId = telegram.savedMessagesChatId(s)
+            if (savedId != null) {
+                indexed += savedId
+                if (!toChannel) settingsStore.putBoolean(s, K_SAVED_USED, true)
+            }
+        }
+        return GalleryPlaces(if (toChannel) channelId else savedId, indexed.toList())
+    }
+
+    /** Reads every Gallery place of the account. Never uploads and never creates a channel. */
+    suspend fun refreshAllLocations(slot: String, force: Boolean, cleanupStalePending: Boolean) {
+        val places = resolveLocations(slot, createChannel = false, lookForChannel = force)
+        for (id in places.indexed) {
+            runCatching { refreshIndex(slot, id, force = force, cleanupStalePending = cleanupStalePending) }
+                .onFailure { if (it is CancellationException) throw it }
+        }
+        handleGoneChats(slot)
+    }
+
+    private fun markGone(s: String, chatId: Long) {
+        settingsStore.putStringSet(s, K_GONE_CHATS, settingsStore.getStringSet(s, K_GONE_CHATS) + chatId.toString())
+    }
+
+    /**
+     * A Gallery channel was deleted: its items are forgotten, and every phone item that was backed
+     * up only there goes back to the queue, so it is uploaded again to the current place. Items no
+     * longer on the phone are simply marked gone by the upload step (nothing is deleted anywhere).
+     */
+    private suspend fun handleGoneChats(slot: String) {
+        val s = clean(slot)
+        val gone = settingsStore.getStringSet(s, K_GONE_CHATS)
+        if (gone.isEmpty()) return
+        val dao = dao(s)
+        for (key in gone) {
+            val chatId = key.toLongOrNull() ?: continue
+            lock(indexLocks, s).withLock { dao.deleteRemoteChat(chatId) }
+            val now = System.currentTimeMillis()
+            for (row in dao.getDoneInChat(chatId)) {
+                val sha = row.sha256
+                val copy = if (sha != null) completeCopy(dao, sha, row.sizeBytes) else null
+                dao.upsertQueue(
+                    if (copy != null) {
+                        row.copy(remoteChatId = copy.first, remoteMessageIds = copy.second.joinToString(","), updatedAt = now)
+                    } else {
+                        row.copy(status = GalleryStatus.PENDING, attempts = 0, nextAttemptAt = 0L, lastError = null, remoteChatId = 0L, remoteMessageIds = null, updatedAt = now)
+                    }
+                )
+            }
+        }
+        settingsStore.putStringSet(s, K_GONE_CHATS, settingsStore.getStringSet(s, K_GONE_CHATS) - gone)
+    }
+
     // ---- cloud index ----------------------------------------------------------------------------
 
     /**
@@ -370,29 +468,40 @@ class GalleryBackupEngine @Inject constructor(
         return lock(indexLocks, s).withLock {
             val dao = dao(s)
             val now = System.currentTimeMillis()
-            val full = force || now - settingsStore.getLong(s, K_LAST_FULL_REFRESH) > FULL_REFRESH_EVERY_MS
+            val fullKey = K_LAST_FULL_REFRESH + "_" + chatId
+            val topKey = K_TOP_PREFIX + chatId
+            val full = force || now - settingsStore.getLong(s, fullKey) > FULL_REFRESH_EVERY_MS
             val refreshId = now
-            val known = if (full) emptySet() else dao.getRemoteIds(chatId).toHashSet()
+            // Saved Messages (a private chat, positive id) also holds the user's own messages, Drive
+            // and Vault files: a quick read stops at the newest message seen last time.
+            val sharedChat = chatId > 0L
+            val lastTop = settingsStore.getLong(s, topKey)
+            val known = if (full || sharedChat) emptySet() else dao.getRemoteIds(chatId).toHashSet()
             val stalePending = ArrayList<Long>()
+            var newestSeen = 0L
+            var reachedOld = false
             val complete = telegram.readHistory(s, chatId) { messages ->
                 val rows = ArrayList<GalleryRemoteEntity>(messages.size)
                 var allKnown = true
                 for (m in messages) {
                     if (m.sendingState != null) {
-                        stalePending += m.id
+                        // Only our own unfinished Gallery sends are ever cleaned up.
+                        if (isGalleryMessage(m)) stalePending += m.id
                         continue
                     }
+                    if (m.id > newestSeen) newestSeen = m.id
+                    if (lastTop > 0L && m.id <= lastTop) reachedOld = true
                     if (m.id !in known) allKnown = false
                     toRemote(chatId, m, refreshId)?.let { rows += it }
                 }
                 if (rows.isNotEmpty()) dao.upsertRemote(rows)
-                full || !allKnown
+                if (full) true else if (sharedChat) !reachedOld else !allKnown
             }
             if (full && complete) {
                 dao.deleteRemoteNotSeen(chatId, refreshId)
-                settingsStore.putLong(s, K_LAST_FULL_REFRESH, now)
+                settingsStore.putLong(s, fullKey, now)
             }
-            dao.deleteRemoteOtherChats(chatId)
+            if ((complete || reachedOld) && newestSeen > lastTop) settingsStore.putLong(s, topKey, newestSeen)
             if (cleanupStalePending && stalePending.isNotEmpty() && !hasActiveUpload(s)) {
                 telegram.deleteMessages(s, chatId, stalePending)
             }
@@ -405,6 +514,11 @@ class GalleryBackupEngine @Inject constructor(
     private fun hasActiveUpload(slot: String) = activeUploadSlot == slot
 
     fun lastIndexRefresh(slot: String): Long = settingsStore.getLong(clean(slot), K_LAST_REFRESH)
+
+    private fun isGalleryMessage(m: TdApi.Message): Boolean {
+        val caption = (m.content as? TdApi.MessageDocument)?.caption?.text ?: return false
+        return GalleryTag.parse(caption) != null
+    }
 
     /** Turns one channel message into a Gallery index row (null for anything that is not a Gallery item). */
     internal fun toRemote(chatId: Long, m: TdApi.Message, refreshId: Long): GalleryRemoteEntity? {
@@ -447,27 +561,30 @@ class GalleryBackupEngine @Inject constructor(
         )
     }
 
-    /** Message ids of a complete cloud copy with this content, in part order, or null. */
-    private suspend fun completeCopy(dao: GalleryDao, chatId: Long, sha: String, length: Long): List<Long>? {
-        val rows = dao.findRemoteBySha(sha).filter { it.chatId == chatId && it.byteLength == length }
+    /**
+     * A complete cloud copy with this content in any Gallery place: its chat and message ids in
+     * part order, or null.
+     */
+    private suspend fun completeCopy(dao: GalleryDao, sha: String, length: Long): Pair<Long, List<Long>>? {
+        val rows = dao.findRemoteBySha(sha).filter { it.byteLength == length }
         if (rows.isEmpty()) return null
-        rows.firstOrNull { it.partCount == 1 }?.let { return listOf(it.messageId) }
-        return rows.filter { it.groupId != null }.groupBy { it.groupId }.values.firstNotNullOfOrNull { parts ->
+        rows.firstOrNull { it.partCount == 1 }?.let { return it.chatId to listOf(it.messageId) }
+        return rows.filter { it.groupId != null }.groupBy { it.chatId to it.groupId }.values.firstNotNullOfOrNull { parts ->
             val n = parts.first().partCount
             val byIndex = parts.associateBy { it.partIndex }
-            if ((0 until n).all { byIndex.containsKey(it) }) (0 until n).map { byIndex.getValue(it).messageId } else null
+            if ((0 until n).all { byIndex.containsKey(it) }) parts.first().chatId to (0 until n).map { byIndex.getValue(it).messageId } else null
         }
     }
 
     /** After a crash or restart: items left "uploading" are either already in the cloud or go back to the queue. */
-    private suspend fun reconcileUploading(slot: String, chatId: Long) {
+    private suspend fun reconcileUploading(slot: String) {
         val dao = dao(slot)
         for (row in dao.getUploading()) {
             val sha = row.sha256
-            val done = if (sha != null) completeCopy(dao, chatId, sha, row.sizeBytes) else null
+            val done = if (sha != null) completeCopy(dao, sha, row.sizeBytes) else null
             dao.upsertQueue(
                 if (done != null) {
-                    row.copy(status = GalleryStatus.DONE, remoteChatId = chatId, remoteMessageIds = done.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis())
+                    row.copy(status = GalleryStatus.DONE, remoteChatId = done.first, remoteMessageIds = done.second.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis())
                 } else {
                     row.copy(status = GalleryStatus.PENDING, updatedAt = System.currentTimeMillis())
                 }
@@ -626,8 +743,8 @@ class GalleryBackupEngine @Inject constructor(
             }
 
             // 2. Already in the cloud (same bytes)? Then only record it.
-            completeCopy(dao, chatId, staged.sha256, staged.length)?.let { ids ->
-                dao.upsertQueue(row.copy(status = GalleryStatus.DONE, sha256 = staged.sha256, remoteChatId = chatId, remoteMessageIds = ids.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis()))
+            completeCopy(dao, staged.sha256, staged.length)?.let { (copyChat, ids) ->
+                dao.upsertQueue(row.copy(status = GalleryStatus.DONE, sha256 = staged.sha256, remoteChatId = copyChat, remoteMessageIds = ids.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis()))
                 return GalleryStopReason.NONE
             }
 

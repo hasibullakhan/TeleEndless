@@ -164,7 +164,7 @@
     <string name="app_lock_title">অ্যাপ লক</string>
     <string name="app_lock_desc_on">চালু · ফোনের স্ক্রিন লক দিয়ে</string>
     <string name="app_lock_desc_off">ফিঙ্গারপ্রিন্ট, ফেস, PIN বা প্যাটার্ন দিয়ে TeleNest লক করুন</string>
-    <string name="app_lock_footer">TeleNest আপনার ফোনের লকটাই ব্যবহার করে, তাই আলাদা কোনো পাসওয়ার্ড মনে রাখতে হবে না। \"আবার লক হবে\"-তে যে সময় বেছে নেবে, ততক্ষণ বাইরে থাকলে আবার লক হয়ে যাবে। এনক্রিপ্টেড ফাইল TeleNest-এর ভেতরে আগের মতোই নিজে থেকে খুলবে।</string>
+    <string name="app_lock_footer">TeleNest আপনার ফোনের লকটাই ব্যবহার করে, তাই আলাদা কোনো পাসওয়ার্ড মনে রাখতে হবে না। \"আবার লক হবে\"-তে যে সময় বেছে নেবেন, ততক্ষণ বাইরে থাকলে আবার লক হয়ে যাবে। এনক্রিপ্টেড ফাইল TeleNest-এর ভেতরে আগের মতোই নিজে থেকে খুলবে।</string>
     <string name="app_lock_prompt_title">TeleNest আনলক করুন</string>
     <string name="app_lock_prompt_subtitle">ফোনের স্ক্রিন লক ব্যবহার করুন</string>
     <string name="app_lock_locked_title">TeleNest লক করা আছে</string>
@@ -214,7 +214,7 @@
     <string name="gallery_backup">গ্যালারি ব্যাকআপ</string>
     <string name="gallery_backup_title">গ্যালারি ব্যাকআপ</string>
     <string name="gallery_backup_settings">গ্যালারি ব্যাকআপ সেটিংস</string>
-    <string name="gallery_backup_intro">ফোনের ছবি আর ভিডিও একটা প্রাইভেট Telegram চ্যানেলে (\"TeleNest Gallery\") ব্যাকআপ হবে। ফাইল আসল অবস্থায় আপলোড হয়: একই বাইট, একই কোয়ালিটি, EXIF তথ্যও থাকে।</string>
+    <string name="gallery_backup_intro">ফোনের ছবি আর ভিডিও আপনার Telegram-এ ব্যাকআপ হবে: Saved Messages-এ, অথবা চাইলে একটা প্রাইভেট চ্যানেলে। ফাইল আসল অবস্থায় আপলোড হয়: একই বাইট, একই কোয়ালিটি, EXIF তথ্যও থাকে।</string>
     <string name="gallery_backup_toggle">নিজে থেকে ব্যাকআপ</string>
     <string name="gallery_backup_toggle_on">চালু: নতুন ছবি আর ভিডিও ব্যাকআপ হবে</string>
     <string name="gallery_backup_toggle_off">বন্ধ আছে: আগের ব্যাকআপ গ্যালারিতে দেখা যাবে</string>
@@ -349,10 +349,10 @@
     <string name="gallery_network_mobile_only_desc">শুধু মোবাইল ডাটায় আপলোড হবে, Wi-Fi-তে কখনো না।</string>
     <string name="gallery_network_separate_note">এটা শুধু গ্যালারি ব্যাকআপের জন্য। Folder Sync-এর নিজের সেটিং আলাদা, সেটিংসে আছে।</string>
     <string name="gallery_phase_connecting">Telegram-এর সাথে কানেক্ট হচ্ছে…</string>
-    <string name="gallery_phase_preparing">গ্যালারি চ্যানেল তৈরি হচ্ছে…</string>
+    <string name="gallery_phase_preparing">ব্যাকআপের জায়গা তৈরি হচ্ছে…</string>
     <string name="gallery_phase_scanning">নতুন ছবি আর ভিডিও খোঁজা হচ্ছে…</string>
     <string name="gallery_problem_account">অন্য অ্যাকাউন্ট খোলা আছে (শুধু খোলা অ্যাকাউন্টের ব্যাকআপ চলে)</string>
-    <string name="gallery_problem_channel">গ্যালারি চ্যানেলে পৌঁছানো যায়নি, একটু পরে আবার চেষ্টা হবে</string>
+    <string name="gallery_problem_channel">Telegram-এ ব্যাকআপের জায়গায় পৌঁছানো যায়নি, একটু পরে আবার চেষ্টা হবে</string>
     <string name="gallery_problem_error">কোনো সমস্যা হয়েছে, একটু পরে আবার চেষ্টা হবে</string>
     <string name="gallery_problem_permission">ছবি আর ভিডিওর অনুমতি নেই</string>
     <string name="gallery_problem_signed_out">Telegram-এ লগইন নেই বা এখনো কানেক্ট হয়নি</string>
