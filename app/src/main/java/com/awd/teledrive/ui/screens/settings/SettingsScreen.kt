@@ -4,11 +4,15 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,6 +28,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -32,8 +37,13 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Feedback
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
@@ -41,12 +51,13 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Storage
-import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material.icons.filled.Phonelink
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -65,6 +76,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -74,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.awd.teledrive.R
+import com.awd.teledrive.core.DeviceLock
 import com.awd.teledrive.data.repository.SettingsRepository
 import com.awd.teledrive.data.repository.TelegramUserProfile
 import com.awd.teledrive.data.repository.UpdateState
@@ -114,8 +130,7 @@ data class SettingsUiState(
     val isDarkMode: Boolean,
     val themeMode: Boolean? = null,
     val themeColor: Color,
-    val isSecurityEnabled: Boolean,
-    val isBiometricEnabled: Boolean,
+    val isAppLockEnabled: Boolean,
     val totalStorageUsed: Long,
     val internalCacheSize: Long,
     val cacheSizeLimit: Long,
@@ -134,7 +149,7 @@ data class SettingsUiState(
 fun SettingsScreen(
     onBack: () -> Unit,
     onNavigateToBackupFolders: () -> Unit,
-    onNavigateToLogs: () -> Unit,
+    onNavigateToFeedback: () -> Unit,
     onNavigateToCacheDetails: () -> Unit,
     onNavigateToCloudAnalysis: () -> Unit,
     onNavigateToAbout: () -> Unit,
@@ -147,8 +162,7 @@ fun SettingsScreen(
 ) {
     val isDarkMode by themeViewModel.isDarkMode.collectAsState()
     val themeColor by themeViewModel.themeColor.collectAsState()
-    val isSecurityEnabled by securityViewModel.isSecurityEnabled.collectAsState()
-    val isBiometricEnabled by securityViewModel.isBiometricEnabled.collectAsState()
+    val isAppLockEnabled by securityViewModel.isAppLockEnabled.collectAsState()
     val totalStorageUsed by homeViewModel.totalStorageUsed.collectAsState()
     val internalCacheSize by viewModel.internalCacheSize.collectAsState()
     val cacheSizeLimit by viewModel.cacheSizeLimit.collectAsState()
@@ -165,6 +179,55 @@ fun SettingsScreen(
     val userProfile by viewModel.userProfile.collectAsState()
 
     val context = LocalContext.current
+    var showNeedScreenLock by remember { mutableStateOf(false) }
+
+    // App lock uses the phone's own screen lock. Turning it on or off asks for that lock once,
+    // so nobody holding an unlocked phone can silently switch it off.
+    val requestAppLockChange: (Boolean) -> Unit = { enable ->
+        val activity = context as? androidx.fragment.app.FragmentActivity
+        if (!DeviceLock.isAvailable(context)) {
+            if (enable) showNeedScreenLock = true else securityViewModel.setAppLockEnabled(false)
+        } else if (activity != null) {
+            securityViewModel.onAuthStarted()
+            DeviceLock.authenticate(
+                activity = activity,
+                title = context.getString(if (enable) R.string.app_lock_confirm_enable else R.string.app_lock_confirm_disable),
+                subtitle = context.getString(R.string.app_lock_prompt_subtitle),
+                onSuccess = {
+                    securityViewModel.onAuthFinished()
+                    securityViewModel.setAppLockEnabled(enable)
+                    Toast.makeText(
+                        context,
+                        context.getString(if (enable) R.string.app_lock_enabled_toast else R.string.app_lock_disabled_toast),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                onFailure = { _, _ -> securityViewModel.onAuthFinished() }
+            )
+        }
+    }
+
+    if (showNeedScreenLock) {
+        AlertDialog(
+            onDismissRequest = { showNeedScreenLock = false },
+            icon = { Icon(Icons.Default.Lock, contentDescription = null) },
+            title = { Text(stringResource(R.string.app_lock_need_screen_lock_title)) },
+            text = { Text(stringResource(R.string.app_lock_need_screen_lock_msg)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showNeedScreenLock = false
+                    try {
+                        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS))
+                    } catch (_: Exception) {
+                        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS))
+                    }
+                }) { Text(stringResource(R.string.open_phone_settings)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNeedScreenLock = false }) { Text(stringResource(R.string.cancel)) }
+            }
+        )
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -207,8 +270,7 @@ fun SettingsScreen(
         isDarkMode = isDarkMode ?: isSystemInDarkTheme(),
         themeMode = isDarkMode,
         themeColor = themeColor,
-        isSecurityEnabled = isSecurityEnabled,
-        isBiometricEnabled = isBiometricEnabled,
+        isAppLockEnabled = isAppLockEnabled,
         totalStorageUsed = totalStorageUsed,
         internalCacheSize = internalCacheSize,
         cacheSizeLimit = cacheSizeLimit,
@@ -243,12 +305,11 @@ fun SettingsScreen(
         onNavigateToProfile = onNavigateToProfile,
         onSetDarkMode = { themeViewModel.setDarkMode(it) },
         onSetThemeColor = { themeViewModel.setThemeColor(it) },
-        onSetSecurityEnabled = { securityViewModel.setSecurityEnabled(it) },
-        onSetBiometricEnabled = { securityViewModel.setBiometricEnabled(it) },
+        onSetAppLockEnabled = requestAppLockChange,
         onSetAutoBackupEnabled = { backupViewModel.setAutoBackupEnabled(it) },
         onSetBackupWifiOnly = { backupViewModel.setBackupWifiOnly(it) },
         onTriggerManualBackup = { backupViewModel.triggerManualBackup() },
-        onNavigateToLogs = onNavigateToLogs,
+        onNavigateToFeedback = onNavigateToFeedback,
         onClearCache = viewModel::clearCache,
         onSetLanguage = viewModel::setLanguage,
         onSetDownloadUri = viewModel::setDownloadUri,
@@ -297,12 +358,11 @@ fun SettingsContent(
     onNavigateToProfile: () -> Unit = {},
     onSetDarkMode: (Boolean?) -> Unit,
     onSetThemeColor: (Color) -> Unit,
-    onSetSecurityEnabled: (Boolean) -> Unit,
-    onSetBiometricEnabled: (Boolean) -> Unit,
+    onSetAppLockEnabled: (Boolean) -> Unit,
     onSetAutoBackupEnabled: (Boolean) -> Unit,
     onSetBackupWifiOnly: (Boolean) -> Unit,
     onTriggerManualBackup: () -> Unit,
-    onNavigateToLogs: () -> Unit,
+    onNavigateToFeedback: () -> Unit,
     onClearCache: () -> Unit,
     onSetLanguage: (String) -> Unit,
     onSetDownloadUri: (String?) -> Unit,
@@ -318,7 +378,6 @@ fun SettingsContent(
     onRestoreCloudBackup: (Long) -> Unit
 ) {
     var showLanguageDialog by remember { mutableStateOf(false) }
-    var showSetPasswordConfirm by remember { mutableStateOf(false) }
     var showLanguageRestartConfirm by remember { mutableStateOf(false) }
     var showCacheSizeDialog by remember { mutableStateOf(false) }
     var showCacheAgeDialog by remember { mutableStateOf(false) }
@@ -359,29 +418,6 @@ fun SettingsContent(
             },
             dismissButton = {
                 TextButton(onClick = { showLanguageRestartConfirm = false }) { Text(stringResource(R.string.cancel)) }
-            }
-        )
-    }
-
-    if (showSetPasswordConfirm) {
-        AlertDialog(
-            onDismissRequest = { showSetPasswordConfirm = false },
-            title = { Text(stringResource(R.string.set_password_title)) },
-            text = { Text(stringResource(R.string.set_password_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showSetPasswordConfirm = false
-                    val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-                    intent?.addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(intent)
-                    (context as? android.app.Activity)?.finish()
-                }) { Text(stringResource(R.string.confirm)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { 
-                    showSetPasswordConfirm = false
-                    onSetSecurityEnabled(false) 
-                }) { Text(stringResource(R.string.cancel)) }
             }
         )
     }
@@ -580,15 +616,24 @@ fun SettingsContent(
         )
     }
 
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.surface,
         topBar = {
-            CenterAlignedTopAppBar(
+            LargeTopAppBar(
                 title = { Text(stringResource(R.string.settings)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                     }
                 },
+                colors = TopAppBarDefaults.largeTopAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                scrollBehavior = scrollBehavior,
                 modifier = Modifier.statusBarsPadding()
             )
         }
@@ -599,281 +644,209 @@ fun SettingsContent(
                 .padding(padding)
                 .verticalScroll(scrollState)
         ) {
-            SettingsCategory(title = stringResource(R.string.display))
-            // 3-Way Theme Mode Selector: Light, Dark, Use System
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                androidx.compose.foundation.layout.Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DarkMode,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Theme Mode",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+            TelegramProfileCardRow(userProfile = uiState.userProfile, onClick = onNavigateToProfile)
+
+            SettingsSection(title = stringResource(R.string.settings_section_appearance)) {
+                ThemeModeSelector(themeMode = uiState.themeMode, onSetDarkMode = onSetDarkMode)
+                SettingsClickableRow(
+                    icon = Icons.Default.Palette,
+                    title = stringResource(R.string.theme_color),
+                    subtitle = stringResource(R.string.choose_color_desc),
+                    accent = SettingsAccent.Pink,
+                    trailing = {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(uiState.themeColor)
                         )
-                        Text(
-                            text = when (uiState.themeMode) {
-                                false -> "Light Mode"
-                                true -> "Dark Mode"
-                                null -> "Use System Default (Auto)"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    androidx.compose.foundation.layout.Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val themeOptions: List<Pair<Boolean?, String>> = listOf(
-                            false to "Light",
-                            true to "Dark",
-                            null to "Use System"
-                        )
-                        themeOptions.forEach { (modeValue, label) ->
-                            val isSelected = uiState.themeMode == modeValue
-                            Surface(
-                                onClick = {
-                                    if (uiState.themeMode != modeValue) {
-                                        onSetDarkMode(modeValue)
-                                    }
-                                },
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp)
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        fontWeight = if (isSelected) androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            SettingsToggleRow(
-                icon = Icons.Default.PhotoLibrary,
-                title = stringResource(R.string.auto_download_thumbnails),
-                subtitle = stringResource(R.string.auto_download_thumbnails_desc),
-                checked = isThumbnailAutoDownloadEnabled,
-                onCheckedChange = onSetThumbnailAutoDownload
-            )
-            
-            SettingsClickableRow(
-                icon = Icons.Default.Check,
-                title = stringResource(R.string.theme_color),
-                subtitle = stringResource(R.string.choose_color_desc),
-                onClick = { showThemeColorDialog = true }
-            )
-
-            SettingsClickableRow(
-                icon = Icons.Default.Language,
-                title = stringResource(R.string.language),
-                subtitle = getLanguageDisplayName(uiState.currentLanguage),
-                onClick = { showLanguageDialog = true }
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = stringResource(R.string.security))
-            SettingsToggleRow(
-                icon = Icons.Default.VpnKey,
-                title = stringResource(R.string.master_password),
-                subtitle = stringResource(R.string.require_password),
-                checked = uiState.isSecurityEnabled,
-                onCheckedChange = { enabled ->
-                    if (enabled && !uiState.isSecurityEnabled) {
-                        showSetPasswordConfirm = true
-                    }
-                    onSetSecurityEnabled(enabled)
-                }
-            )
-            SettingsToggleRow(
-                icon = Icons.Default.Fingerprint,
-                title = stringResource(R.string.biometric_unlock),
-                checked = uiState.isBiometricEnabled,
-                enabled = uiState.isSecurityEnabled,
-                onCheckedChange = onSetBiometricEnabled
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = stringResource(R.string.storage))
-            
-            SettingsClickableRow(
-                icon = Icons.Default.Cloud,
-                title = stringResource(R.string.cloud_usage),
-                subtitle = stringResource(R.string.cloud_usage_subtitle, formatSize(uiState.totalStorageUsed)),
-                onClick = onNavigateToCloudAnalysis
-            )
-            
-            SettingsClickableRow(
-                icon = Icons.Default.Storage,
-                title = stringResource(R.string.internal_cache),
-                subtitle = stringResource(R.string.internal_cache_subtitle, formatSize(uiState.internalCacheSize)),
-                onClick = onNavigateToCacheDetails
-            )
-
-            SettingsClickableRow(
-                icon = Icons.Default.Storage,
-                title = stringResource(R.string.cache_size_limit),
-                subtitle = if (uiState.cacheSizeLimit == 0L) stringResource(R.string.no_limit) else formatSize(uiState.cacheSizeLimit),
-                onClick = { showCacheSizeDialog = true }
-            )
-
-            SettingsClickableRow(
-                icon = Icons.Default.History,
-                title = stringResource(R.string.media_age_limit),
-                subtitle = formatCacheAge(uiState.cacheAgeLimit, context),
-                onClick = { showCacheAgeDialog = true }
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = "Autosync & Backup Settings")
-            SettingsToggleRow(
-                icon = Icons.Default.Folder,
-                title = "Enable autosync",
-                subtitle = if (uiState.isAutoBackupEnabled) {
-                    if (isBackupWifiOnly) "Monitoring folders in background (Wi-Fi only)" else "Monitoring folders in background (Wi-Fi & Mobile data)"
-                } else {
-                    "Monitor folders and sync automatically in background"
-                },
-                checked = uiState.isAutoBackupEnabled,
-                onCheckedChange = onSetAutoBackupEnabled
-            )
-            SettingsToggleRow(
-                icon = Icons.Default.Wifi,
-                title = stringResource(R.string.backup_wifi_only),
-                subtitle = "Disable to allow syncing over both Wi-Fi and Mobile data",
-                checked = isBackupWifiOnly,
-                enabled = uiState.isAutoBackupEnabled,
-                onCheckedChange = onSetBackupWifiOnly
-            )
-            SettingsClickableRow(
-                icon = Icons.Default.Folder,
-                title = "Synced folders & Sync settings",
-                subtitle = "Configure folder pairs, 7 sync modes (Two-way, Upload, Mirror, Download), schedule, battery & size limits",
-                onClick = onNavigateToBackupFolders
-            )
-            if (uiState.lastBackupTime > 0) {
-                val date = Date(uiState.lastBackupTime)
-                val format = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
-                SettingsRow(
-                    icon = Icons.Default.History,
-                    title = stringResource(R.string.last_backup, format.format(date))
+                    },
+                    onClick = { showThemeColorDialog = true }
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Language,
+                    title = stringResource(R.string.language),
+                    subtitle = getLanguageDisplayName(uiState.currentLanguage),
+                    accent = SettingsAccent.Blue,
+                    onClick = { showLanguageDialog = true }
+                )
+                SettingsToggleRow(
+                    icon = Icons.Default.PhotoLibrary,
+                    title = stringResource(R.string.auto_download_thumbnails),
+                    subtitle = stringResource(R.string.auto_download_thumbnails_desc),
+                    checked = isThumbnailAutoDownloadEnabled,
+                    accent = SettingsAccent.Teal,
+                    onCheckedChange = onSetThumbnailAutoDownload
                 )
             }
-            SettingsClickableRow(
-                icon = Icons.Default.CloudUpload,
-                title = "Sync all folders now",
-                onClick = onTriggerManualBackup
-            )
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = stringResource(R.string.downloads))
-            
-            val downloadPath = if (uiState.downloadUri.isNullOrEmpty()) {
-                stringResource(R.string.download_location_desc)
-            } else {
-                android.net.Uri.parse(uiState.downloadUri).path?.substringAfterLast(':') ?: uiState.downloadUri
-            }
-            
-            SettingsClickableRow(
-                icon = Icons.Default.FolderOpen,
-                title = stringResource(R.string.download_location),
-                subtitle = downloadPath,
-                onClick = { 
-                    folderLauncher.launch(null)
-                }
-            )
-            if (!uiState.downloadUri.isNullOrEmpty()) {
-                TextButton(
-                    onClick = { onSetDownloadUri(null) },
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                ) {
-                    Text(stringResource(R.string.reset_to_default))
-                }
+            SettingsSection(
+                title = stringResource(R.string.settings_section_privacy),
+                footer = stringResource(R.string.app_lock_footer)
+            ) {
+                SettingsToggleRow(
+                    icon = Icons.Default.Lock,
+                    title = stringResource(R.string.app_lock_title),
+                    subtitle = stringResource(if (uiState.isAppLockEnabled) R.string.app_lock_desc_on else R.string.app_lock_desc_off),
+                    checked = uiState.isAppLockEnabled,
+                    accent = SettingsAccent.Violet,
+                    onCheckedChange = onSetAppLockEnabled
+                )
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = stringResource(R.string.metadata_backup))
-            SettingsClickableRow(
-                icon = Icons.Default.CloudUpload,
-                title = stringResource(R.string.export_metadata),
-                subtitle = stringResource(R.string.metadata_backup_desc),
-                onClick = onExportMetadata
-            )
-            SettingsClickableRow(
-                icon = Icons.Default.CloudUpload,
-                title = stringResource(R.string.backup_metadata_cloud),
-                subtitle = stringResource(R.string.backup_metadata_cloud_desc),
-                onClick = onManualCloudBackup
-            )
-            SettingsClickableRow(
-                icon = Icons.Default.CloudUpload,
-                title = stringResource(R.string.import_metadata),
-                subtitle = stringResource(R.string.import_confirm_message),
-                onClick = { showImportConfirm = true }
-            )
-            
-            SettingsClickableRow(
-                icon = Icons.Default.History,
-                title = stringResource(R.string.restore_from_cloud),
-                subtitle = stringResource(R.string.cloud_backups_desc),
-                onClick = { 
-                    onLoadCloudBackups()
-                    showCloudBackupsDialog = true 
+            SettingsSection(title = stringResource(R.string.storage)) {
+                SettingsClickableRow(
+                    icon = Icons.Default.Cloud,
+                    title = stringResource(R.string.cloud_usage),
+                    subtitle = stringResource(R.string.cloud_usage_subtitle, formatSize(uiState.totalStorageUsed)),
+                    accent = SettingsAccent.Blue,
+                    onClick = onNavigateToCloudAnalysis
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Phonelink,
+                    title = stringResource(R.string.internal_cache),
+                    subtitle = stringResource(R.string.internal_cache_subtitle, formatSize(uiState.internalCacheSize)),
+                    accent = SettingsAccent.Green,
+                    onClick = onNavigateToCacheDetails
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Storage,
+                    title = stringResource(R.string.cache_size_limit),
+                    subtitle = if (uiState.cacheSizeLimit == 0L) stringResource(R.string.no_limit) else formatSize(uiState.cacheSizeLimit),
+                    accent = SettingsAccent.Amber,
+                    onClick = { showCacheSizeDialog = true }
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.History,
+                    title = stringResource(R.string.media_age_limit),
+                    subtitle = formatCacheAge(uiState.cacheAgeLimit, context),
+                    accent = SettingsAccent.Slate,
+                    onClick = { showCacheAgeDialog = true }
+                )
+            }
+
+            SettingsSection(
+                title = stringResource(R.string.settings_section_sync),
+                footer = if (uiState.lastBackupTime > 0) {
+                    stringResource(
+                        R.string.last_backup,
+                        SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(uiState.lastBackupTime))
+                    )
+                } else null
+            ) {
+                SettingsToggleRow(
+                    icon = Icons.Default.Sync,
+                    title = "Enable autosync",
+                    subtitle = if (uiState.isAutoBackupEnabled) {
+                        if (isBackupWifiOnly) "Monitoring folders in background (Wi-Fi only)" else "Monitoring folders in background (Wi-Fi & Mobile data)"
+                    } else {
+                        "Monitor folders and sync automatically in background"
+                    },
+                    checked = uiState.isAutoBackupEnabled,
+                    accent = SettingsAccent.Green,
+                    onCheckedChange = onSetAutoBackupEnabled
+                )
+                SettingsToggleRow(
+                    icon = Icons.Default.Wifi,
+                    title = stringResource(R.string.backup_wifi_only),
+                    subtitle = "Turn off to also sync over mobile data",
+                    checked = isBackupWifiOnly,
+                    enabled = uiState.isAutoBackupEnabled,
+                    accent = SettingsAccent.Blue,
+                    onCheckedChange = onSetBackupWifiOnly
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Folder,
+                    title = "Synced folders",
+                    subtitle = "Folder pairs, sync modes, schedule, battery and size limits",
+                    accent = SettingsAccent.Amber,
+                    onClick = onNavigateToBackupFolders
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.CloudUpload,
+                    title = "Sync all folders now",
+                    accent = SettingsAccent.Teal,
+                    onClick = onTriggerManualBackup
+                )
+            }
+
+            SettingsSection(title = stringResource(R.string.downloads)) {
+                val downloadPath = if (uiState.downloadUri.isNullOrEmpty()) {
+                    stringResource(R.string.download_location_desc)
+                } else {
+                    android.net.Uri.parse(uiState.downloadUri).path?.substringAfterLast(':') ?: uiState.downloadUri
                 }
-            )
+                SettingsClickableRow(
+                    icon = Icons.Default.FolderOpen,
+                    title = stringResource(R.string.download_location),
+                    subtitle = downloadPath,
+                    accent = SettingsAccent.Blue,
+                    onClick = { folderLauncher.launch(null) }
+                )
+                if (!uiState.downloadUri.isNullOrEmpty()) {
+                    SettingsClickableRow(
+                        icon = Icons.Default.Restore,
+                        title = stringResource(R.string.reset_to_default),
+                        accent = SettingsAccent.Slate,
+                        showArrow = false,
+                        onClick = { onSetDownloadUri(null) }
+                    )
+                }
+            }
 
-            Text(
-                text = stringResource(R.string.metadata_sync_info),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.outline,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-            )
+            SettingsSection(
+                title = stringResource(R.string.metadata_backup),
+                footer = stringResource(R.string.metadata_sync_info)
+            ) {
+                SettingsClickableRow(
+                    icon = Icons.Default.CloudUpload,
+                    title = stringResource(R.string.backup_metadata_cloud),
+                    subtitle = stringResource(R.string.backup_metadata_cloud_desc),
+                    accent = SettingsAccent.Blue,
+                    onClick = onManualCloudBackup
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.History,
+                    title = stringResource(R.string.restore_from_cloud),
+                    subtitle = stringResource(R.string.cloud_backups_desc),
+                    accent = SettingsAccent.Violet,
+                    onClick = {
+                        onLoadCloudBackups()
+                        showCloudBackupsDialog = true
+                    }
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Upload,
+                    title = stringResource(R.string.export_metadata),
+                    subtitle = stringResource(R.string.metadata_backup_desc),
+                    accent = SettingsAccent.Green,
+                    onClick = onExportMetadata
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Download,
+                    title = stringResource(R.string.import_metadata),
+                    subtitle = stringResource(R.string.import_confirm_message),
+                    accent = SettingsAccent.Amber,
+                    onClick = { showImportConfirm = true }
+                )
+            }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = stringResource(R.string.system))
-            
-            SettingsClickableRow(
-                icon = Icons.Default.Description,
-                title = stringResource(R.string.app_logs),
-                subtitle = stringResource(R.string.app_logs_desc),
-                onClick = onNavigateToLogs
-            )
-
-            SettingsClickableRow(
-                icon = Icons.Default.Info,
-                title = stringResource(R.string.about_app),
-                subtitle = "v${uiState.versionName} (${uiState.versionCode})",
-                onClick = onNavigateToAbout
-            )
+            SettingsSection(title = stringResource(R.string.settings_section_support)) {
+                SettingsClickableRow(
+                    icon = Icons.Default.Feedback,
+                    title = stringResource(R.string.feedback_title),
+                    subtitle = stringResource(R.string.feedback_settings_desc),
+                    accent = SettingsAccent.Pink,
+                    onClick = onNavigateToFeedback
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Info,
+                    title = stringResource(R.string.about_app),
+                    subtitle = "v${uiState.versionName} (${uiState.versionCode})",
+                    accent = SettingsAccent.Slate,
+                    onClick = onNavigateToAbout
+                )
+            }
 
             if (showCloudBackupsDialog) {
                 AlertDialog(
@@ -944,25 +917,23 @@ private fun TelegramProfileCardRow(
         else -> stringResource(R.string.tap_to_view_profile)
     }
 
-    ListItem(
-        headlineContent = {
-            Text(
-                text = userProfile?.fullName ?: "Telegram Account",
-                style = MaterialTheme.typography.titleMedium
-            )
-        },
-        supportingContent = {
-            Text(
-                text = subtitleText,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        },
-        leadingContent = {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(16.dp)
+        ) {
             Surface(
-                modifier = Modifier.size(52.dp),
+                modifier = Modifier.size(60.dp),
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer
+                color = MaterialTheme.colorScheme.surface
             ) {
                 if (avatarFile != null) {
                     AsyncImage(
@@ -980,22 +951,99 @@ private fun TelegramProfileCardRow(
                     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                         Text(
                             text = initials,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
             }
-        },
-        trailingContent = {
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = userProfile?.fullName ?: "Telegram Account",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.6f)
             )
-        },
-        modifier = Modifier.clickable(onClick = onClick)
-    )
+        }
+    }
+}
+
+@Composable
+private fun ThemeModeSelector(themeMode: Boolean?, onSetDarkMode: (Boolean?) -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SettingsIconBadge(icon = Icons.Default.DarkMode, accent = SettingsAccent.Indigo)
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Theme", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                Text(
+                    text = when (themeMode) {
+                        false -> "Light"
+                        true -> "Dark"
+                        null -> "Follows your phone"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val options: List<Pair<Boolean?, String>> = listOf(false to "Light", true to "Dark", null to "Auto")
+                options.forEach { (modeValue, label) ->
+                    val isSelected = themeMode == modeValue
+                    Surface(
+                        onClick = { if (!isSelected) onSetDarkMode(modeValue) },
+                        color = if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                        shadowElevation = if (isSelected) 2.dp else 0.dp,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Preview(showBackground = true)
@@ -1007,8 +1055,7 @@ fun SettingsPreview() {
                 isDarkMode = false,
                 themeMode = null,
                 themeColor = Color(0xFF000000),
-                isSecurityEnabled = true,
-                isBiometricEnabled = true,
+                isAppLockEnabled = true,
                 totalStorageUsed = 1000 * 1000 * 100,
                 internalCacheSize = 1000 * 1000 * 50,
                 cacheSizeLimit = 512 * 1000 * 1000L,
@@ -1032,12 +1079,11 @@ fun SettingsPreview() {
             onNavigateToAbout = {},
             onSetDarkMode = {},
             onSetThemeColor = {},
-            onSetSecurityEnabled = {},
-            onSetBiometricEnabled = {},
+            onSetAppLockEnabled = {},
             onSetAutoBackupEnabled = {},
             onSetBackupWifiOnly = {},
             onTriggerManualBackup = {},
-            onNavigateToLogs = {},
+            onNavigateToFeedback = {},
             onClearCache = {},
             onSetLanguage = {},
             onSetDownloadUri = {},
@@ -1055,23 +1101,128 @@ fun SettingsPreview() {
     }
 }
 
+/** Accent colours for the setting icons; readable on both light and dark surfaces. */
+object SettingsAccent {
+    val Blue = Color(0xFF3B82F6)
+    val Indigo = Color(0xFF6366F1)
+    val Violet = Color(0xFF8B5CF6)
+    val Pink = Color(0xFFEC4899)
+    val Green = Color(0xFF10B981)
+    val Teal = Color(0xFF14B8A6)
+    val Amber = Color(0xFFF59E0B)
+    val Slate = Color(0xFF64748B)
+}
+
+@Composable
+fun SettingsIconBadge(icon: ImageVector, accent: Color) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .background(accent.copy(alpha = 0.15f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+    }
+}
+
+/** A titled group of settings drawn as one rounded card, with an optional note under it. */
+@Composable
+fun SettingsSection(
+    title: String?,
+    footer: String? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        if (title != null) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = 8.dp, bottom = 8.dp, top = 4.dp)
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(vertical = 4.dp), content = content)
+        }
+        if (!footer.isNullOrBlank()) {
+            Text(
+                text = footer,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp)
+            )
+        }
+    }
+}
+
 @Composable
 fun SettingsCategory(title: String) {
     Text(
         text = title,
-        style = MaterialTheme.typography.labelLarge,
+        style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+        modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 8.dp)
     )
 }
 
 @Composable
-fun SettingsRow(icon: ImageVector, title: String, subtitle: String? = null) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = subtitle?.let { { Text(it) } },
-        leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
-    )
+private fun SettingsRowLayout(
+    icon: ImageVector,
+    title: String,
+    subtitle: String?,
+    accent: Color,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        SettingsIconBadge(icon = icon, accent = if (enabled) accent else accent.copy(alpha = 0.4f))
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.45f)
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.45f)
+                )
+            }
+        }
+        if (trailing != null) {
+            Spacer(Modifier.width(12.dp))
+            trailing()
+        }
+    }
+}
+
+@Composable
+fun SettingsRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String? = null,
+    accent: Color = SettingsAccent.Slate
+) {
+    SettingsRowLayout(icon = icon, title = title, subtitle = subtitle, accent = accent)
 }
 
 @Composable
@@ -1080,16 +1231,29 @@ fun SettingsClickableRow(
     title: String,
     subtitle: String? = null,
     showArrow: Boolean = true,
+    accent: Color = SettingsAccent.Blue,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit
 ) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = subtitle?.let { { Text(it) } },
-        leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-        trailingContent = if (showArrow) {
-            { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)) }
-        } else null,
-        modifier = Modifier.clickable(onClick = onClick)
+    SettingsRowLayout(
+        icon = icon,
+        title = title,
+        subtitle = subtitle,
+        accent = accent,
+        modifier = Modifier.clickable(onClick = onClick),
+        trailing = when {
+            trailing != null -> trailing
+            showArrow -> {
+                {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                    )
+                }
+            }
+            else -> null
+        }
     )
 }
 
@@ -1100,20 +1264,27 @@ fun SettingsToggleRow(
     subtitle: String? = null,
     checked: Boolean,
     enabled: Boolean = true,
+    accent: Color = SettingsAccent.Blue,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = subtitle?.let { { Text(it) } },
-        leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-        trailingContent = {
+    SettingsRowLayout(
+        icon = icon,
+        title = title,
+        subtitle = subtitle,
+        accent = accent,
+        enabled = enabled,
+        modifier = Modifier.clickable(enabled = enabled) { onCheckedChange(!checked) },
+        trailing = {
             Switch(
                 checked = checked,
                 onCheckedChange = onCheckedChange,
-                enabled = enabled
+                enabled = enabled,
+                colors = SwitchDefaults.colors(
+                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                )
             )
-        },
-        modifier = Modifier.clickable(enabled = enabled) { onCheckedChange(!checked) }
+        }
     )
 }
 

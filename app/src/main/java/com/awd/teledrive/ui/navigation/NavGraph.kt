@@ -1,6 +1,5 @@
 package com.awd.teledrive.ui.navigation
 
-import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
@@ -19,7 +18,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,16 +43,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.navArgument
 import com.awd.teledrive.R
-import com.awd.teledrive.core.BiometricHelper
+import com.awd.teledrive.core.DeviceLock
 import com.awd.teledrive.ui.screens.auth.LoginScreen
 import com.awd.teledrive.ui.screens.home.HomeScreen
-import com.awd.teledrive.ui.screens.logs.LogsScreen
 import com.awd.teledrive.ui.screens.media.MediaScreen
 import com.awd.teledrive.ui.screens.preview.PdfViewerScreen
 import com.awd.teledrive.ui.screens.preview.PreviewScreen
 import com.awd.teledrive.ui.screens.preview.TextViewerScreen
 import com.awd.teledrive.ui.screens.preview.VideoPlayerScreen
-import com.awd.teledrive.ui.screens.security.MasterPasswordScreen
+import com.awd.teledrive.ui.screens.security.AppLockScreen
 import com.awd.teledrive.ui.screens.security.SecurityViewModel
 import com.awd.teledrive.ui.screens.settings.AboutScreen
 import com.awd.teledrive.ui.screens.settings.BackupSettingsScreen
@@ -79,7 +76,7 @@ sealed class Screen(val route: String, val icon: ImageVector? = null, val labelR
     object About : Screen("about")
     object CacheDetails : Screen("cache_details")
     object CloudAnalysis : Screen("cloud_analysis")
-    object Logs : Screen("logs")
+    object Feedback : Screen("feedback")
     object BackupSettings : Screen("backup_settings")
     object SecureStorage : Screen("secure_storage")
     object Preview : Screen("preview/{chatId}/{fileId}?isMediaOnly={isMediaOnly}&virtualParentId={virtualParentId}") {
@@ -114,15 +111,6 @@ fun NavGraph(navController: NavHostController) {
     val pendingSharedFiles by com.awd.teledrive.MainActivity.pendingSharedFiles.collectAsState()
     val isStagingSharedFiles by com.awd.teledrive.MainActivity.isStagingSharedFiles.collectAsState()
 
-    var showUnlockDialog by remember { mutableStateOf(false) }
-
-    LaunchedEffect(isLocked) {
-        if (isLocked && currentRoute != Screen.Security.route) {
-            navController.navigate(Screen.Security.route) {
-                popUpTo(0) { inclusive = true }
-            }
-        }
-    }
 
     // Automatically bring user to HomeScreen when external files are shared to TeleNest
     LaunchedEffect(pendingSharedFiles, isStagingSharedFiles, currentRoute, isLocked, loginUiState) {
@@ -184,50 +172,26 @@ fun NavGraph(navController: NavHostController) {
                                                 }
                                             },
                                             onLongClick = {
-                                                val isPasswordSet = securityViewModel.isPasswordSet.value
-                                                if (!isPasswordSet) {
-                                                    android.widget.Toast.makeText(navController.context, navController.context.getString(R.string.set_password_first), android.widget.Toast.LENGTH_LONG).show()
-                                                    return@combinedClickable
-                                                }
-
                                                 if (isSecureActive) {
                                                     securityViewModel.lockSecureMode()
-                                                    android.widget.Toast.makeText(navController.context, navController.context.getString(R.string.secure_mode_disabled), android.widget.Toast.LENGTH_SHORT).show()
+                                                    android.widget.Toast.makeText(context, context.getString(R.string.secure_mode_disabled), android.widget.Toast.LENGTH_SHORT).show()
+                                                } else if (activity != null && DeviceLock.isAvailable(context)) {
+                                                    securityViewModel.onAuthStarted()
+                                                    DeviceLock.authenticate(
+                                                        activity = activity,
+                                                        title = context.getString(R.string.unlock_secure_folder),
+                                                        subtitle = context.getString(R.string.app_lock_prompt_subtitle),
+                                                        onSuccess = {
+                                                            securityViewModel.onAuthFinished()
+                                                            securityViewModel.openSecureVault()
+                                                            navController.navigate(Screen.SecureStorage.route)
+                                                        },
+                                                        onFailure = { _, _ -> securityViewModel.onAuthFinished() }
+                                                    )
                                                 } else {
-                                                    val isBiometricEnabled = securityViewModel.isBiometricEnabled.value
-                                                    val cipher = if (isBiometricEnabled && activity != null) {
-                                                        securityViewModel.createBiometricCipher()
-                                                    } else null
-                                                    if (cipher != null && activity != null) {
-                                                        try {
-                                                            BiometricHelper.showPrompt(
-                                                                activity,
-                                                                title = context.getString(R.string.unlock_secure_folder),
-                                                                subtitle = context.getString(R.string.biometric_subtitle),
-                                                                negativeText = context.getString(R.string.use_password),
-                                                                cipher = cipher,
-                                                                onAuthenticated = { authenticated ->
-                                                                    if (securityViewModel.unlockWithBiometricCipher(authenticated)) {
-                                                                        navController.navigate(Screen.SecureStorage.route)
-                                                                    } else {
-                                                                        android.widget.Toast.makeText(context, context.getString(R.string.password_unsynced_toast), android.widget.Toast.LENGTH_LONG).show()
-                                                                        showUnlockDialog = true
-                                                                    }
-                                                                },
-                                                                onError = { code, _ ->
-                                                                    if (code != BiometricPrompt.ERROR_CANCELED &&
-                                                                        code != BiometricPrompt.ERROR_USER_CANCELED
-                                                                    ) {
-                                                                        showUnlockDialog = true
-                                                                    }
-                                                                }
-                                                            )
-                                                        } catch (e: Exception) {
-                                                            showUnlockDialog = true
-                                                        }
-                                                    } else {
-                                                        showUnlockDialog = true
-                                                    }
+                                                    // No phone screen lock to verify with: open directly.
+                                                    securityViewModel.openSecureVault()
+                                                    navController.navigate(Screen.SecureStorage.route)
                                                 }
                                             }
                                         )
@@ -274,15 +238,6 @@ fun NavGraph(navController: NavHostController) {
                 bottom = if (shouldShowBottomBar) innerPadding.calculateBottomPadding() else 0.dp
             )
         ) {
-            composable(Screen.Security.route) {
-                MasterPasswordScreen(
-                    onSuccess = {
-                        navController.navigate(Screen.Home.route) {
-                            popUpTo(Screen.Security.route) { inclusive = true }
-                        }
-                    }
-                )
-            }
             composable(Screen.Login.route) {
                 LoginScreen(
                     onLoginSuccess = {
@@ -325,7 +280,7 @@ fun NavGraph(navController: NavHostController) {
                 SettingsScreen(
                     onBack = { navController.popBackStack() },
                     onNavigateToBackupFolders = { navController.navigate(Screen.BackupSettings.route) },
-                    onNavigateToLogs = { navController.navigate(Screen.Logs.route) },
+                    onNavigateToFeedback = { navController.navigate(Screen.Feedback.route) },
                     onNavigateToCacheDetails = { navController.navigate(Screen.CacheDetails.route) },
                     onNavigateToCloudAnalysis = { navController.navigate(Screen.CloudAnalysis.route) },
                     onNavigateToAbout = { navController.navigate(Screen.About.route) },
@@ -347,8 +302,8 @@ fun NavGraph(navController: NavHostController) {
             composable(Screen.BackupSettings.route) {
                 BackupSettingsScreen(onBack = { navController.popBackStack() })
             }
-            composable(Screen.Logs.route) {
-                LogsScreen(onBack = { navController.popBackStack() })
+            composable(Screen.Feedback.route) {
+                com.awd.teledrive.ui.screens.feedback.FeedbackScreen(onBack = { navController.popBackStack() })
             }
             composable(Screen.SecureStorage.route) {
                 com.awd.teledrive.ui.screens.security.SecureStorageScreen(
@@ -402,42 +357,8 @@ fun NavGraph(navController: NavHostController) {
         }
     }
 
-    if (showUnlockDialog) {
-        var password by remember { mutableStateOf("") }
-        var error by remember { mutableStateOf<String?>(null) }
-        val context = navController.context
-        
-        AlertDialog(
-            onDismissRequest = { showUnlockDialog = false },
-            title = { Text(stringResource(R.string.unlock_secure_title)) },
-            text = {
-                Column {
-                    Text(stringResource(R.string.unlock_secure_desc))
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it; error = null },
-                        label = { Text(stringResource(R.string.password)) },
-                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                        isError = error != null,
-                        supportingText = error?.let { { Text(it) } },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    if (securityViewModel.unlockSecureMode(password)) {
-                        showUnlockDialog = false
-                        navController.navigate(Screen.SecureStorage.route)
-                    } else {
-                        error = context.getString(R.string.incorrect_password)
-                    }
-                }) { Text(stringResource(R.string.unlock)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUnlockDialog = false }) { Text(stringResource(R.string.cancel)) }
-            }
-        )
+    if (isLocked) {
+        AppLockScreen(viewModel = securityViewModel)
     }
 
     if (showCacheWarning) {

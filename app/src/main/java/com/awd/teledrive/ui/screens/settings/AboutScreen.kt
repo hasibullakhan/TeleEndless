@@ -202,7 +202,7 @@ fun AboutScreen(
                     )
                 }
             }
-            SettingsCategory(title = stringResource(R.string.version))
+            SettingsSection(title = stringResource(R.string.version)) {
             SettingsClickableRow(
                 icon = Icons.Default.Info,
                 title = stringResource(R.string.telenest_app_name),
@@ -213,12 +213,13 @@ fun AboutScreen(
             SettingsClickableRow(
                 icon = Icons.Default.Refresh,
                 title = stringResource(R.string.check_for_updates),
+                accent = SettingsAccent.Green,
                 onClick = viewModel::checkForUpdates
             )
+            }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = stringResource(R.string.links))
-            
+            SettingsSection(title = stringResource(R.string.links)) {
+
             SettingsClickableRow(
                 icon = Icons.Default.Public,
                 title = stringResource(R.string.official_website),
@@ -236,11 +237,12 @@ fun AboutScreen(
                 onClick = {
                     val intent = Intent(Intent.ACTION_VIEW, "https://github.com/hasibullakhan/TeleNest".toUri())
                     context.startActivity(intent)
-                }
+                },
+                accent = SettingsAccent.Slate
             )
+            }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SettingsCategory(title = stringResource(R.string.legal))
+            SettingsSection(title = stringResource(R.string.legal)) {
 
             SettingsClickableRow(
                 icon = Icons.Default.Person,
@@ -256,8 +258,11 @@ fun AboutScreen(
                 icon = Icons.Default.Gavel,
                 title = stringResource(R.string.license),
                 subtitle = stringResource(R.string.mit_license),
+                accent = SettingsAccent.Amber,
                 onClick = { showLicenseDialog = true }
             )
+            }
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(bottom = 24.dp))
         }
     }
 }

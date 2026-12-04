@@ -238,13 +238,21 @@ class UpdateRepository @Inject constructor(
     }
 
     private fun isNewerVersion(latestTag: String, currentVersion: String): Boolean {
-        val latest = latestTag.removePrefix("v").split(".").mapNotNull { it.toIntOrNull() }
-        val current = currentVersion.removePrefix("v").split(".").mapNotNull { it.toIntOrNull() }
-
-        for (i in 0 until minOf(latest.size, current.size)) {
-            if (latest[i] > current[i]) return true
-            if (latest[i] < current[i]) return false
+        // "3.6.0-beta" -> numbers [3, 6, 0] plus a pre-release flag; a final release beats its beta.
+        fun parse(v: String): Pair<List<Int>, Boolean> {
+            val clean = v.trim().removePrefix("v")
+            val core = clean.substringBefore("-")
+            return core.split(".").map { it.toIntOrNull() ?: 0 } to clean.contains("-")
         }
-        return latest.size > current.size
+        val (latest, latestPre) = parse(latestTag)
+        val (current, currentPre) = parse(currentVersion)
+
+        for (i in 0 until maxOf(latest.size, current.size)) {
+            val l = latest.getOrElse(i) { 0 }
+            val c = current.getOrElse(i) { 0 }
+            if (l > c) return true
+            if (l < c) return false
+        }
+        return currentPre && !latestPre
     }
 }

@@ -232,6 +232,13 @@ class HomeViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
+        // Make sure the hidden encryption key exists before the first encrypted upload.
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                masterPasswordService.getOrCreateDefaultPassword()
+            } catch (_: Exception) {
+            }
+        }
         authRepository.fetchUserProfile()
         fetchItems()
         var lastObservedSlot = authRepository.activeSlotId.value
@@ -371,7 +378,11 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    fun isPasswordSet() = masterPasswordService.isPasswordSet()
+    /**
+     * Encryption no longer asks the user for a password: TeleNest keeps its own key on the device
+     * (an existing master password stays the key, so older encrypted files still open).
+     */
+    fun isPasswordSet() = true
 
     fun fetchItems(forceRefresh: Boolean = false) {
         viewModelScope.launch {

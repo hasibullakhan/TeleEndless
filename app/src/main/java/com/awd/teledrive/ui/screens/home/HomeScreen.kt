@@ -1120,7 +1120,7 @@ fun HomeContent(
                                 }
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "100% original quality preserved with zero quality or data loss. Locked with your AES-256 Master Password before upload & hidden from Telegram.",
+                                    text = "100% original quality preserved with zero quality or data loss. Locked with AES-256 before upload, hidden from Telegram, and opens automatically only inside TeleNest.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

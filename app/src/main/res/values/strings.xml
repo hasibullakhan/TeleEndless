@@ -405,4 +405,48 @@
     <string name="transfer_cancelled">Cancelled</string>
     <string name="save_file_error">Could not save file to Downloads.</string>
     <string name="drive_storage_used">%1$s stored</string>
+    <!-- App lock (phone screen lock) -->
+    <string name="app_lock_title">App lock</string>
+    <string name="app_lock_desc_on">On · uses your phone\'s screen lock</string>
+    <string name="app_lock_desc_off">Lock TeleNest with your fingerprint, face, PIN or pattern</string>
+    <string name="app_lock_footer">TeleNest uses the same lock as your phone, so there is no extra password to remember. It locks again after 1 minute in the background. Encrypted files still open automatically inside TeleNest.</string>
+    <string name="app_lock_prompt_title">Unlock TeleNest</string>
+    <string name="app_lock_prompt_subtitle">Use your phone\'s screen lock</string>
+    <string name="app_lock_locked_title">TeleNest is locked</string>
+    <string name="app_lock_locked_desc">Unlock with the fingerprint, face, PIN, pattern or password you use for your phone.</string>
+    <string name="app_lock_unlock_button">Unlock</string>
+    <string name="app_lock_no_screen_lock">This phone has no screen lock, so TeleNest opened without one.</string>
+    <string name="app_lock_need_screen_lock_title">Set up a screen lock first</string>
+    <string name="app_lock_need_screen_lock_msg">App lock uses your phone\'s own lock. Add a PIN, pattern, password or fingerprint in your phone\'s settings, then turn this on.</string>
+    <string name="app_lock_confirm_enable">Turn on App lock</string>
+    <string name="app_lock_confirm_disable">Turn off App lock</string>
+    <string name="app_lock_enabled_toast">App lock is on</string>
+    <string name="app_lock_disabled_toast">App lock is off</string>
+    <string name="open_phone_settings">Open settings</string>
+
+    <!-- Settings sections -->
+    <string name="settings_section_appearance">Appearance</string>
+    <string name="settings_section_privacy">Privacy &amp; security</string>
+    <string name="settings_section_sync">Autosync &amp; backup</string>
+    <string name="settings_section_support">Help &amp; feedback</string>
+
+    <!-- Feedback -->
+    <string name="feedback_title">Send feedback</string>
+    <string name="feedback_settings_desc">Report a problem or suggest an idea, with screenshots</string>
+    <string name="feedback_intro">Found a bug or have an idea? Tell us what happened. Screenshots help a lot.</string>
+    <string name="feedback_message_label">What happened?</string>
+    <string name="feedback_message_hint">Describe the problem or your idea</string>
+    <string name="feedback_contact_label">Contact (optional)</string>
+    <string name="feedback_contact_hint">Telegram @username or email, if you want a reply</string>
+    <string name="feedback_screenshots_label">Screenshots (%1$d/%2$d)</string>
+    <string name="feedback_add_screenshot">Add screenshot</string>
+    <string name="feedback_remove_screenshot">Remove screenshot</string>
+    <string name="feedback_privacy_note">Only the TeleNest developer can read this. Other users never see it. Please do not include passwords, and hide private details in screenshots.</string>
+    <string name="feedback_send">Send feedback</string>
+    <string name="feedback_sending">Sending…</string>
+    <string name="feedback_sent_title">Thank you!</string>
+    <string name="feedback_sent_desc">Your feedback was sent to the developer.</string>
+    <string name="feedback_send_another">Send another</string>
+    <string name="feedback_failed">Could not send feedback: %1$s</string>
+    <string name="feedback_done">Done</string>
 </resources>

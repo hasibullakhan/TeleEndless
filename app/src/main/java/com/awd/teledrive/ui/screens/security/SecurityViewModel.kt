@@ -1,7 +1,6 @@
 package com.awd.teledrive.ui.screens.security
 
 import androidx.lifecycle.ViewModel
-import com.awd.teledrive.data.secure.BiometricCrypto
 import com.awd.teledrive.data.secure.MasterPasswordService
 import com.awd.teledrive.data.secure.SecureSessionManager
 import com.awd.teledrive.data.secure.SecureSettings
@@ -9,146 +8,80 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
-import javax.crypto.Cipher
 import javax.inject.Inject
 
+/**
+ * App lock state. The lock itself is the phone's screen lock (see DeviceLock); this class only
+ * decides when TeleNest is locked. The old "security_enabled" preference is reused, so people who
+ * had the master-password lock on keep a lock after updating.
+ */
 @HiltViewModel
 class SecurityViewModel @Inject constructor(
     private val masterPasswordService: MasterPasswordService,
     private val secureSettings: SecureSettings,
-    private val secureSessionManager: SecureSessionManager,
-    private val biometricCrypto: BiometricCrypto
+    private val secureSessionManager: SecureSessionManager
 ) : ViewModel() {
 
-    private val _isPasswordSet = MutableStateFlow(masterPasswordService.isPasswordSet())
-    val isPasswordSet = _isPasswordSet.asStateFlow()
+    private val _isAppLockEnabled = MutableStateFlow(secureSettings.isSecurityEnabled())
+    val isAppLockEnabled = _isAppLockEnabled.asStateFlow()
 
-    private val _isSecurityEnabled = MutableStateFlow(secureSettings.isSecurityEnabled())
-    val isSecurityEnabled = _isSecurityEnabled.asStateFlow()
-
-    private val _isBiometricEnabled = MutableStateFlow(secureSettings.getBoolean("biometric_enabled"))
-    val isBiometricEnabled = _isBiometricEnabled.asStateFlow()
-
-    private val _isLocked = MutableStateFlow(false)
+    // Cold start: locked when the lock is on.
+    private val _isLocked = MutableStateFlow(_isAppLockEnabled.value)
     val isLocked = _isLocked.asStateFlow()
 
-    fun setSecurityEnabled(enabled: Boolean) {
-        if (enabled && !_isPasswordSet.value) {
-            // Requirement: If enabling and no password, trigger set password flow
-            // This is a UI state trigger usually, but we update the preference
-            // and the UI should react to !isPasswordSet
-        }
+    private var backgroundedAt = 0L
+
+    // While the system unlock sheet (or PIN screen) is open the app counts as stopped;
+    // that must never re-lock the app right after a successful unlock.
+    @Volatile
+    private var authInProgress = false
+
+    val isSecureModeActive = secureSessionManager.decryptedPassword.map { it != null }
+
+    fun setAppLockEnabled(enabled: Boolean) {
         secureSettings.setSecurityEnabled(enabled)
-        _isSecurityEnabled.value = enabled
+        _isAppLockEnabled.value = enabled
+        if (!enabled) _isLocked.value = false
     }
 
-    fun setLocked(locked: Boolean) {
-        if (_isSecurityEnabled.value && _isPasswordSet.value) {
-            _isLocked.value = locked
-            if (locked) {
-                secureSessionManager.clearSession()
-            }
+    fun onAuthStarted() {
+        authInProgress = true
+    }
+
+    fun onAuthFinished() {
+        authInProgress = false
+        backgroundedAt = 0L
+    }
+
+    fun unlock() {
+        onAuthFinished()
+        _isLocked.value = false
+    }
+
+    fun onAppStopped(now: Long = System.currentTimeMillis()) {
+        if (!authInProgress) backgroundedAt = now
+    }
+
+    fun onAppStarted(now: Long = System.currentTimeMillis()) {
+        val since = backgroundedAt
+        backgroundedAt = 0L
+        if (authInProgress || since == 0L) return
+        if (_isAppLockEnabled.value && now - since >= LOCK_AFTER_MS) {
+            _isLocked.value = true
+            secureSessionManager.clearSession()
         }
     }
 
-    private val _error = MutableStateFlow<String?>(null)
-    val error = _error.asStateFlow()
-
-    fun unlockSecureMode(password: String): Boolean {
-        return if (masterPasswordService.verifyPassword(password)) {
-            secureSessionManager.setSessionPassword(password)
-            // Ensure raw password is saved for future biometric use
-            masterPasswordService.setPassword(password) 
-            biometricCrypto.clearInvalidation()
-            true
-        } else false
+    /** Opens the hidden vault session with the app's own encryption key (no password typing). */
+    fun openSecureVault() {
+        secureSessionManager.setSessionPassword(masterPasswordService.getOrCreateDefaultPassword())
     }
 
     fun lockSecureMode() {
         secureSessionManager.clearSession()
     }
 
-    /**
-     * Returns a KeyStore cipher to bind the biometric prompt to, or null when biometric unlock is
-     * not possible right now (no password, key invalidated by a new fingerprint, nothing to enroll).
-     * The caller then falls back to the master password.
-     */
-    fun createBiometricCipher(): Cipher? {
-        if (!masterPasswordService.isPasswordSet() || biometricCrypto.isInvalidated()) return null
-        return if (biometricCrypto.hasCredential()) {
-            biometricCrypto.createUnlockCipher()
-        } else if (!masterPasswordService.getStoredPassword().isNullOrEmpty()) {
-            biometricCrypto.createEnrollCipher()
-        } else {
-            null
-        }
-    }
-
-    /** Recovers the master password with an authenticated cipher and checks it is still valid. */
-    private fun passwordFromBiometric(cipher: Cipher): String? {
-        val password = try {
-            if (biometricCrypto.hasCredential()) {
-                biometricCrypto.decrypt(cipher)
-            } else {
-                val stored = masterPasswordService.getStoredPassword()
-                if (stored.isNullOrEmpty()) {
-                    null
-                } else {
-                    biometricCrypto.enroll(cipher, stored)
-                    stored
-                }
-            }
-        } catch (e: Exception) {
-            null
-        } ?: return null
-
-        if (!masterPasswordService.verifyPassword(password)) {
-            // Stored credential is out of date (password changed): drop it, master password re-enrolls.
-            biometricCrypto.reset()
-            return null
-        }
-        return password
-    }
-
-    /** App-lock screen: biometric success only counts when the KeyStore cipher really worked. */
-    fun unlockAppWithBiometricCipher(cipher: Cipher): Boolean {
-        passwordFromBiometric(cipher) ?: return false
-        _error.value = null
-        _isLocked.value = false
-        return true
-    }
-
-    /** Secure folder: unlock the vault session using an authenticated KeyStore cipher. */
-    fun unlockWithBiometricCipher(cipher: Cipher): Boolean {
-        val password = passwordFromBiometric(cipher) ?: return false
-        secureSessionManager.setSessionPassword(password)
-        return true
-    }
-
-    val isSecureModeActive = secureSessionManager.decryptedPassword.map { it != null }
-
-    fun setPassword(password: String) {
-        masterPasswordService.setPassword(password)
-        _isPasswordSet.value = true
-        setSecurityEnabled(true)
-    }
-
-    fun setBiometricEnabled(enabled: Boolean) {
-        secureSettings.saveBoolean("biometric_enabled", enabled)
-        _isBiometricEnabled.value = enabled
-    }
-
-    fun verifyPassword(password: String): Boolean {
-        val isValid = masterPasswordService.verifyPassword(password)
-        if (!isValid) {
-            _error.value = "Incorrect password"
-        } else {
-            _error.value = null
-            _isLocked.value = false
-            // Re-save to ensure biometric has access to the raw key
-            masterPasswordService.setPassword(password)
-            biometricCrypto.clearInvalidation()
-        }
-        return isValid
+    companion object {
+        const val LOCK_AFTER_MS = 60_000L
     }
 }

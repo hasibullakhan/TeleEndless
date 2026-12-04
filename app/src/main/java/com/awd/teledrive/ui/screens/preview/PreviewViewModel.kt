@@ -73,7 +73,7 @@ class PreviewViewModel @Inject constructor(
 
     init {
         if (secureSessionManager.decryptedPassword.value == null) {
-            masterPasswordService.getStoredPassword()?.let { secureSessionManager.setSessionPassword(it) }
+            secureSessionManager.setSessionPassword(masterPasswordService.getOrCreateDefaultPassword())
         }
         // Observe both items and secure session state.
         viewModelScope.launch {
@@ -122,8 +122,7 @@ class PreviewViewModel @Inject constructor(
 
     private fun decryptForPreview(file: DriveItem.File) {
         val password = secureSessionManager.decryptedPassword.value
-            ?: masterPasswordService.getStoredPassword()?.also { secureSessionManager.setSessionPassword(it) }
-            ?: return
+            ?: masterPasswordService.getOrCreateDefaultPassword().also { secureSessionManager.setSessionPassword(it) }
         val localPath = file.localPath ?: return
         if (_isDecrypting.value[file.id] == true) return
 

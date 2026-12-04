@@ -139,7 +139,6 @@ class MainActivity : AppCompatActivity() {
     lateinit var updateRepository: UpdateRepository
 
     private val securityViewModel: SecurityViewModel by viewModels()
-    private var lastPauseTime: Long = 0
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -423,14 +422,12 @@ class MainActivity : AppCompatActivity() {
 
         lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_RESUME) {
-                    title = "TeleNest"
-                    val now = System.currentTimeMillis()
-                    if (lastPauseTime != 0L && (now - lastPauseTime > 30_000)) {
-                        securityViewModel.setLocked(true)
-                    }
-                } else if (event == Lifecycle.Event.ON_PAUSE) {
-                    lastPauseTime = System.currentTimeMillis()
+                when (event) {
+                    // App lock: re-lock after 1 minute in the background (see SecurityViewModel).
+                    Lifecycle.Event.ON_START -> securityViewModel.onAppStarted()
+                    Lifecycle.Event.ON_STOP -> securityViewModel.onAppStopped()
+                    Lifecycle.Event.ON_RESUME -> title = "TeleNest"
+                    else -> Unit
                 }
             },
         )
