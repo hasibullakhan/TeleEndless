@@ -85,13 +85,18 @@ class GalleryRepository @Inject constructor(
         }
     }
 
-    /** Completed Gallery items of the open account (empty until its channel is known). */
+    /**
+     * Completed Gallery items of the open account, from every place they were backed up to (Saved
+     * Messages and the Gallery channel). The same file stored in both places is shown once.
+     */
     val gridRows: Flow<List<GalleryGridRow>> = settingsStore.active
-        .map { it.slot to it.galleryChatId }
+        .map { it.slot }
         .distinctUntilChanged()
-        .flatMapLatest { (slot, chatId) ->
-            if (chatId == 0L) flowOf(emptyList())
-            else accountDatabaseManager.getGalleryDatabase(slot).galleryDao().galleryGridFlow(chatId)
+        .flatMapLatest { slot ->
+            accountDatabaseManager.getGalleryDatabase(slot).galleryDao().galleryGridFlow().map { rows ->
+                val seen = HashSet<String>(rows.size)
+                rows.filter { row -> seen.add(row.sha256?.let { "s:$it:${row.byteLength}" } ?: "m:${row.chatId}:${row.messageId}") }
+            }
         }
 
     val queueCounts: Flow<GalleryQueueCounts> = settingsStore.active
@@ -196,6 +201,9 @@ class GalleryRepository @Inject constructor(
     fun setNetworkMode(mode: GalleryPolicy.NetworkMode) = changeSetting { it.copy(networkMode = mode) }
 
     fun setChargingOnly(only: Boolean) = changeSetting { it.copy(chargingOnly = only) }
+
+    /** Where new uploads go. Items already backed up stay where they are. */
+    fun setLocation(location: GalleryLocation) = changeSetting { it.copy(location = location) }
 
     fun setMediaTypes(types: GalleryPolicy.MediaTypes) = changeSetting { it.copy(mediaTypes = types) }
 
@@ -303,11 +311,9 @@ class GalleryRepository @Inject constructor(
             if (!s.setupDone) return@launch
             // New phone photos show up at once (also offline).
             if (s.enabled && mediaStore.mediaAccess() != MediaAccess.NONE) runCatching { engine.scan(slot, force = false) }
-            val chatId = s.galleryChatId
             if ((force || !s.enabled) && telegram.isAuthorized(slot)) {
-                val id = if (chatId != 0L) chatId else engine.ensureChannel(slot, create = false) ?: 0L
                 // Safe next to a running pass: unfinished sends are left alone here.
-                if (id != 0L) runCatching { engine.refreshIndex(slot, id, force = force, cleanupStalePending = false) }
+                runCatching { engine.refreshAllLocations(slot, force = force, cleanupStalePending = false) }
             }
             // Uploads start (or continue) without waiting for a background job; the pass also reads new cloud items.
             if (s.enabled) startNow(slot, rescan = false)

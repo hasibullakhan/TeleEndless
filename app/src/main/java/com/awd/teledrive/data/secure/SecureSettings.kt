@@ -141,6 +141,16 @@ class SecureSettings @Inject constructor(
         saveBoolean("app_lock_enabled", enabled)
     }
 
+    /** How long TeleNest may stay in the background before App lock asks again (default 1 minute). */
+    fun getAppLockDelayMs(): Long {
+        val v = getLong("app_lock_delay_ms", DEFAULT_APP_LOCK_DELAY_MS)
+        return if (v in APP_LOCK_DELAY_OPTIONS) v else DEFAULT_APP_LOCK_DELAY_MS
+    }
+
+    fun setAppLockDelayMs(ms: Long) {
+        if (ms in APP_LOCK_DELAY_OPTIONS) saveLong("app_lock_delay_ms", ms)
+    }
+
     fun saveDownloadUri(uri: String) {
         saveString("download_uri", uri)
     }
@@ -149,3 +159,7 @@ class SecureSettings @Inject constructor(
         return getString("download_uri")
     }
 }
+
+/** App lock: time in the background before the lock comes back (30 s, 1, 2, 5, 10 minutes). */
+const val DEFAULT_APP_LOCK_DELAY_MS = 60_000L
+val APP_LOCK_DELAY_OPTIONS = listOf(30_000L, 60_000L, 120_000L, 300_000L, 600_000L)

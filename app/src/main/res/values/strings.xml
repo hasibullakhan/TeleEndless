@@ -409,7 +409,7 @@
     <string name="app_lock_title">App lock</string>
     <string name="app_lock_desc_on">On · uses your phone\'s screen lock</string>
     <string name="app_lock_desc_off">Lock TeleNest with your fingerprint, face, PIN or pattern</string>
-    <string name="app_lock_footer">TeleNest uses the same lock as your phone, so there is no extra password to remember. It locks again after 1 minute in the background. Encrypted files still open automatically inside TeleNest.</string>
+    <string name="app_lock_footer">TeleNest uses the same lock as your phone, so there is no extra password to remember. It locks again after the time you choose in \"Lock again after\". Encrypted files still open automatically inside TeleNest.</string>
     <string name="app_lock_prompt_title">Unlock TeleNest</string>
     <string name="app_lock_prompt_subtitle">Use your phone\'s screen lock</string>
     <string name="app_lock_locked_title">TeleNest is locked</string>
@@ -459,7 +459,7 @@
     <string name="gallery_backup">Gallery backup</string>
     <string name="gallery_backup_title">Gallery backup</string>
     <string name="gallery_backup_settings">Gallery backup settings</string>
-    <string name="gallery_backup_intro">Back up photos and videos from your phone to a private Telegram channel, \"TeleNest Gallery\". Files are uploaded as originals: same bytes, same quality, EXIF data kept.</string>
+    <string name="gallery_backup_intro">Back up photos and videos from your phone to your Telegram: Saved Messages, or a private channel if you prefer. Files are uploaded as originals: same bytes, same quality, EXIF data kept.</string>
     <string name="gallery_backup_toggle">Back up automatically</string>
     <string name="gallery_backup_toggle_on">On: new photos and videos are backed up</string>
     <string name="gallery_backup_toggle_off">Paused: your backups stay visible in Gallery</string>
@@ -594,10 +594,10 @@
     <string name="gallery_network_mobile_only_desc">Uploads only over mobile data, never over Wi-Fi.</string>
     <string name="gallery_network_separate_note">Only for Gallery backup. Folder Sync keeps its own setting in Settings.</string>
     <string name="gallery_phase_connecting">Connecting to Telegram…</string>
-    <string name="gallery_phase_preparing">Preparing your Gallery channel…</string>
+    <string name="gallery_phase_preparing">Preparing your backup place…</string>
     <string name="gallery_phase_scanning">Looking for new photos and videos…</string>
     <string name="gallery_problem_account">another account is open (only the open account backs up)</string>
-    <string name="gallery_problem_channel">the Gallery channel could not be reached, trying again soon</string>
+    <string name="gallery_problem_channel">the backup place in Telegram could not be reached, trying again soon</string>
     <string name="gallery_problem_error">something went wrong, trying again soon</string>
     <string name="gallery_problem_permission">no access to photos and videos</string>
     <string name="gallery_problem_signed_out">Telegram is not signed in or not connected yet</string>

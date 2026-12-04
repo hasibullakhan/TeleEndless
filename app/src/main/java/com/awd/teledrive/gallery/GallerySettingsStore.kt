@@ -14,6 +14,9 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** Where new Gallery uploads go. Items already backed up stay where they are. */
+enum class GalleryLocation { SAVED_MESSAGES, CHANNEL }
+
 /** Gallery Backup settings of one account. */
 data class GallerySlotSettings(
     val slot: String,
@@ -36,7 +39,9 @@ data class GallerySlotSettings(
     val chargingOnly: Boolean = false,
     val mediaTypes: GalleryPolicy.MediaTypes = GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS,
     /** 0: back up everything. Otherwise only media added to the phone at or after this time (epoch seconds). */
-    val onlyNewSinceSec: Long = 0L
+    val onlyNewSinceSec: Long = 0L,
+    /** Where new uploads go: the account's Saved Messages (default) or the private Gallery channel. */
+    val location: GalleryLocation = GalleryLocation.SAVED_MESSAGES
 ) {
     val selection: GalleryPolicy.FolderSelection get() = GalleryPolicy.FolderSelection(mode, selectedBuckets)
 
@@ -91,7 +96,10 @@ class GallerySettingsStore @Inject constructor(
             chargingOnly = p.getBoolean(K_CHARGING_ONLY, false),
             mediaTypes = p.getString(K_MEDIA_TYPES, null)?.let { v -> GalleryPolicy.MediaTypes.entries.firstOrNull { it.name == v } }
                 ?: GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS,
-            onlyNewSinceSec = p.getLong(K_ONLY_NEW_SINCE, 0L)
+            onlyNewSinceSec = p.getLong(K_ONLY_NEW_SINCE, 0L),
+            // Accounts that already back up to a channel keep it until the user picks another place.
+            location = p.getString(K_LOCATION, null)?.let { v -> GalleryLocation.entries.firstOrNull { it.name == v } }
+                ?: if (p.getLong(K_CHAT_ID, 0L) != 0L) GalleryLocation.CHANNEL else GalleryLocation.SAVED_MESSAGES
         )
     }
 
@@ -115,6 +123,7 @@ class GallerySettingsStore @Inject constructor(
             .putBoolean(K_CHARGING_ONLY, new.chargingOnly)
             .putString(K_MEDIA_TYPES, new.mediaTypes.name)
             .putLong(K_ONLY_NEW_SINCE, new.onlyNewSinceSec)
+            .putString(K_LOCATION, new.location.name)
             .apply()
         if (clean == activeSlot) _active.value = new
         return new
@@ -128,6 +137,10 @@ class GallerySettingsStore @Inject constructor(
     fun putInt(slot: String, key: String, value: Int) { prefs(slot).edit().putInt(key, value).apply() }
     fun getString(slot: String, key: String): String? = prefs(slot).getString(key, null)
     fun putString(slot: String, key: String, value: String?) { prefs(slot).edit().putString(key, value).apply() }
+    fun getStringSet(slot: String, key: String): Set<String> = prefs(slot).getStringSet(key, emptySet())?.toSet() ?: emptySet()
+    fun putStringSet(slot: String, key: String, value: Set<String>) { prefs(slot).edit().putStringSet(key, HashSet(value)).apply() }
+    fun getBoolean(slot: String, key: String): Boolean = prefs(slot).getBoolean(key, false)
+    fun putBoolean(slot: String, key: String, value: Boolean) { prefs(slot).edit().putBoolean(key, value).apply() }
 
     /** Removes every Gallery setting of an account that was signed out and removed from the app. */
     fun clear(slot: String) {
@@ -148,5 +161,6 @@ class GallerySettingsStore @Inject constructor(
         private const val K_CHARGING_ONLY = "charging_only"
         private const val K_MEDIA_TYPES = "media_types"
         private const val K_ONLY_NEW_SINCE = "only_new_since_sec"
+        private const val K_LOCATION = "upload_location"
     }
 }

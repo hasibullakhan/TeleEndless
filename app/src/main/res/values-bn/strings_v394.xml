@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App lock timer -->
+    <string name="app_lock_delay_title">আবার লক হবে</string>
+    <string name="app_lock_delay_subtitle">বাইরে %1$s থাকলে</string>
+    <string name="app_lock_delay_hint">TeleNest কতক্ষণ বন্ধ বা পেছনে থাকলে আবার আনলক করতে বলবে, সেটা বেছে নিন।</string>
+    <plurals name="app_lock_delay_seconds">
+        <item quantity="one">%d সেকেন্ড</item>
+        <item quantity="other">%d সেকেন্ড</item>
+    </plurals>
+    <plurals name="app_lock_delay_minutes">
+        <item quantity="one">%d মিনিট</item>
+        <item quantity="other">%d মিনিট</item>
+    </plurals>
+    <!-- Sort button -->
+    <string name="sort_by">সাজানো</string>
+    <string name="sort_order">ক্রম</string>
+    <string name="sort_order_newest">নতুনগুলো আগে</string>
+    <string name="sort_order_oldest">পুরোনোগুলো আগে</string>
+    <string name="sort_order_a_z">A → Z</string>
+    <string name="sort_order_z_a">Z → A</string>
+    <string name="sort_order_largest">বড়গুলো আগে</string>
+    <string name="sort_order_smallest">ছোটগুলো আগে</string>
+    <!-- Gallery settings: folded folder list -->
+    <string name="gallery_folders_list_title">ফোনের ফোল্ডার (%1$d)</string>
+    <string name="gallery_folders_tap_show">ফোল্ডার দেখতে ও বাছাই করতে ট্যাপ করুন</string>
+    <string name="gallery_folders_tap_hide">ফোল্ডারগুলো লুকাতে ট্যাপ করুন</string>
+
+    <!-- Gallery settings: where backups are kept -->
+    <string name="gallery_location_title">ব্যাকআপ কোথায় থাকবে</string>
+    <string name="gallery_location_saved">Saved Messages (সাজেস্টেড)</string>
+    <string name="gallery_location_saved_desc">আপনার Telegram-এর Saved Messages-এ থাকবে। Telegram-এ Saved Messages খুললে ফাইলগুলো ওখানেও দেখা যাবে।</string>
+    <string name="gallery_location_channel">প্রাইভেট চ্যানেল</string>
+    <string name="gallery_location_channel_desc">একটা প্রাইভেট চ্যানেলে থাকবে, যেটা শুধু আপনি দেখতে পাবেন। আপনার অন্য মেসেজের সাথে মিশবে না।</string>
+    <string name="gallery_location_note">এটা বদলালে শুধু নতুন ব্যাকআপ নতুন জায়গায় যাবে। আগে যেগুলো ব্যাকআপ হয়েছে সেগুলো আগের জায়গাতেই থাকবে, আর Gallery-তেও দেখাবে। আগের জায়গাটা ডিলিট হয়ে গেলে, যে ফাইলগুলো এখনো ফোনে আছে সেগুলো আবার নতুন জায়গায় ব্যাকআপ হবে।</string>
+
+    <!-- Cloud usage: whole account -->
+    <string name="cloud_where_title">কোথায় কতটা</string>
+    <string name="cloud_part_drive">Drive</string>
+    <string name="cloud_part_drive_desc">Home আর আপনার ফোল্ডারের ফাইল</string>
+    <string name="cloud_part_gallery">Gallery ব্যাকআপ</string>
+    <string name="cloud_part_gallery_desc">ফোন থেকে ব্যাকআপ হওয়া ছবি আর ভিডিও</string>
+    <string name="cloud_part_vault">Vault</string>
+    <string name="cloud_part_vault_desc">এনক্রিপ্টেড ফাইল। Vault খুললে প্রতিবার আপডেট হয়।</string>
+    <string name="cloud_drive_types_title">Drive-এর ফাইল, ধরন অনুযায়ী</string>
+
+    <!-- Camera upload -->
+    <string name="camera_unavailable">ক্যামেরা অ্যাপ খোলা গেল না।</string>
+    <string name="camera_permission_needed">Drive-এ ছবি তুলতে ক্যামেরার অনুমতি দিন।</string>
+</resources>

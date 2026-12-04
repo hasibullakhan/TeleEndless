@@ -109,8 +109,13 @@ class VaultManager @Inject constructor(
 ) {
     companion object {
         private const val TAG = "VaultManager"
-        /** Telegram's file limit is 2 GB for normal accounts; leave room for the encryption overhead. */
-        const val MAX_FILE_BYTES = 2_000_000_000L
+        /**
+         * Biggest file the Vault takes. Telegram allows 2 GB per message for normal accounts, so a
+         * bigger encrypted file is sent in parts of [PART_BYTES] and shown as one file.
+         */
+        const val MAX_FILE_BYTES = 8_000_000_000L
+        /** Same part size as the Drive and Gallery use (works for normal and Premium accounts). */
+        private const val PART_BYTES = com.awd.teledrive.core.utils.FileUtils.MAX_FILE_SIZE
         private const val UPLOAD_WORKERS = 3
         private const val UPLOAD_DIR = "vault_up"
     }
@@ -389,6 +394,12 @@ class VaultManager @Inject constructor(
     }
 
     private fun completeUnlock(vaultKey: ByteArray) {
+        // A fingerprint or password answer that arrives after the owner left the Vault must not
+        // open it again in the background (that kept screenshots blocked in the whole app).
+        if (!session.isScreenOpen()) {
+            vaultKey.fill(0)
+            return
+        }
         val slot = slot()
         session.unlock(vaultKey)
         val keys = session.currentKeys()
@@ -590,7 +601,7 @@ class VaultManager @Inject constructor(
     private fun captionFor(keys: VaultKeys, entry: VaultEntry): String = when (entry) {
         is VaultEntry.File -> VaultMeta.sealFile(
             keys.metaKey,
-            VaultFileMeta(entry.id, entry.name, entry.mime, entry.size, entry.folder, entry.created, entry.trashedAt)
+            VaultFileMeta(entry.id, entry.name, entry.mime, entry.size, entry.folder, entry.created, entry.trashedAt, entry.partCount)
         )
         is VaultEntry.Folder -> VaultMeta.sealFolder(
             keys.metaKey,
@@ -710,7 +721,7 @@ class VaultManager @Inject constructor(
             doomed[e.id] = e
             if (e is VaultEntry.Folder) VaultTree.descendants(all, e.id).forEach { doomed[it.id] = it }
         }
-        cloud.delete(slot, chat, doomed.values.map { it.messageId })
+        cloud.delete(slot, chat, doomed.values.flatMap { if (it is VaultEntry.File) it.allMessageIds else listOf(it.messageId) })
         doomed.keys.forEach { id ->
             store.deleteThumb(slot, id)
             recentAdds.remove(id)
@@ -819,7 +830,12 @@ class VaultManager @Inject constructor(
                 setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.TOO_BIG) }
                 return
             }
-            if (info.size > 0 && dir.usableSpace < VaultCrypto.encryptedLength(info.size) + 64L * 1024 * 1024) {
+            val needed = if (info.size > 0) {
+                val encrypted = VaultCrypto.encryptedLength(info.size)
+                // A split upload also needs room for one part copy at a time.
+                encrypted + (if (encrypted > PART_BYTES) PART_BYTES else 0L) + 64L * 1024 * 1024
+            } else 0L
+            if (info.size > 0 && dir.usableSpace < needed) {
                 setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.NO_SPACE) }
                 return
             }
@@ -855,36 +871,74 @@ class VaultManager @Inject constructor(
                 return
             }
 
-            // 3. Send. The name, size and folder travel inside the encrypted caption.
+            // 3. Send. The name, size and folder travel inside the encrypted caption. A file over 2 GB
+            // goes in parts: parts 2, 3 ... first, part 1 (with the file's caption) last, so the
+            // Vault never lists a file whose parts are not all stored.
             val entryId = VaultMeta.newId()
             val created = nowSec()
-            val meta = VaultFileMeta(entryId, info.name, info.mime, plainSize, job.folderId, created, 0)
+            val encryptedSize = tmp.length()
+            val partCount = ((encryptedSize + PART_BYTES - 1) / PART_BYTES).toInt().coerceAtLeast(1)
+            val meta = VaultFileMeta(entryId, info.name, info.mime, plainSize, job.folderId, created, 0, partCount)
             val caption = VaultMeta.sealFile(metaKey, meta)
-            setTransfer(id) { it.copy(phase = TransferPhase.UPLOADING, doneBytes = 0, totalBytes = tmp.length()) }
-            var attempt = 0
-            var message: TdApi.Message? = null
-            while (message == null) {
+            setTransfer(id) { it.copy(phase = TransferPhase.UPLOADING, doneBytes = 0, totalBytes = encryptedSize) }
+
+            suspend fun send(file: File, text: String, before: Long): TdApi.Message {
+                var attempt = 0
+                while (true) {
+                    try {
+                        return cloud.upload(
+                            slot, chat, file, text,
+                            { bytes -> setTransfer(id) { it.copy(doneBytes = before + bytes) } },
+                            { if (cancelled.contains(id)) "cancelled" else null }
+                        )
+                    } catch (e: GalleryTelegram.UploadAborted) {
+                        throw CancellationException("cancelled")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        attempt++
+                        if (attempt >= 3) throw e
+                        val wait = (e as? GalleryTelegram.TelegramError)?.retryAfterSec?.let { it * 1000L } ?: (attempt * 4000L)
+                        delay(wait.coerceAtMost(60_000L))
+                    }
+                }
+            }
+
+            val partIds = ArrayList<Long>()
+            val message: TdApi.Message = if (partCount == 1) {
+                send(tmp, caption, 0L)
+            } else {
                 try {
-                    message = cloud.upload(
-                        slot, chat, tmp, caption,
-                        { bytes -> setTransfer(id) { it.copy(doneBytes = bytes) } },
-                        { if (cancelled.contains(id)) "cancelled" else null }
-                    )
-                } catch (e: GalleryTelegram.UploadAborted) {
-                    throw CancellationException("cancelled")
-                } catch (e: CancellationException) {
+                    for (index in 1 until partCount) {
+                        val start = index * PART_BYTES
+                        val slice = File(dir, "tnv-$id.p$index")
+                        try {
+                            copyRange(tmp, start, minOf(PART_BYTES, encryptedSize - start), slice)
+                            val partCaption = VaultMeta.sealPart(metaKey, VaultPartMeta(entryId, index, partCount))
+                            partIds += send(slice, partCaption, start).id
+                        } finally {
+                            slice.delete()
+                        }
+                    }
+                    val first = File(dir, "tnv-$id.p0")
+                    try {
+                        copyRange(tmp, 0L, PART_BYTES, first)
+                        // Progress of part 1 is shown after the other parts.
+                        send(first, caption, encryptedSize - PART_BYTES)
+                    } finally {
+                        first.delete()
+                    }
+                } catch (e: Throwable) {
+                    // Nothing half-stored stays behind in Saved Messages.
+                    if (partIds.isNotEmpty()) {
+                        withContext(kotlinx.coroutines.NonCancellable) { runCatching { cloud.delete(slot, chat, partIds) } }
+                    }
                     throw e
-                } catch (e: Exception) {
-                    attempt++
-                    if (attempt >= 3) throw e
-                    val wait = (e as? GalleryTelegram.TelegramError)?.retryAfterSec?.let { it * 1000L } ?: (attempt * 4000L)
-                    delay(wait.coerceAtMost(60_000L))
                 }
             }
 
             // 4. Remember it.
-            val sent = message ?: throw java.io.IOException("No message after upload")
-            val entry = VaultEntry.File(sent.id, entryId, info.name, info.mime, plainSize, job.folderId, created, 0)
+            val entry = VaultEntry.File(message.id, entryId, info.name, info.mime, plainSize, job.folderId, created, 0, partCount, partIds.toList())
             if (thumb != null) store.writeThumb(slot, thumbKeys, entryId, thumb)
             if (session.currentKeys() != null && slot() == slot) {
                 putEntry(entry)
@@ -907,15 +961,40 @@ class VaultManager @Inject constructor(
         }
     }
 
+    /** Copies [length] bytes of [src] from [offset] into a new file [dst] (one part of a split upload). */
+    private fun copyRange(src: File, offset: Long, length: Long, dst: File) {
+        java.io.FileInputStream(src).channel.use { input ->
+            FileOutputStream(dst).channel.use { out ->
+                var position = offset
+                var left = length
+                while (left > 0) {
+                    val n = input.transferTo(position, left, out)
+                    if (n <= 0) break
+                    position += n
+                    left -= n
+                }
+            }
+        }
+        if (dst.length() != length) throw java.io.IOException("Could not prepare a part of the file")
+    }
+
     // ---- open, export, previews -------------------------------------------------------------------------------
 
     /** Downloads the encrypted copy, decrypts it into [output] and frees Telegram's cached copy. */
     private suspend fun downloadAndDecrypt(keys: VaultKeys, entry: VaultEntry.File, output: java.io.OutputStream): Boolean {
         val slot = slot()
         val chat = chatId(slot) ?: return false
-        val downloaded = cloud.download(slot, chat, entry.messageId, entry.size) ?: return false
+        if (!entry.partsComplete) return false
+        // A split file: every part is downloaded, then the parts are read in order as one stream.
+        val pieces = ArrayList<VaultCloud.DownloadedCipher>()
         return try {
-            downloaded.file.inputStream().buffered().use { ins -> VaultCrypto.decryptStream(keys.fileKey, ins, output) }
+            for (messageId in entry.allMessageIds) {
+                pieces += cloud.download(slot, chat, messageId, minOf(entry.size, PART_BYTES)) ?: return false
+            }
+            val streams = pieces.map { it.file.inputStream() }
+            java.io.SequenceInputStream(java.util.Collections.enumeration(streams)).buffered().use { ins ->
+                VaultCrypto.decryptStream(keys.fileKey, ins, output)
+            }
             true
         } catch (e: CancellationException) {
             throw e
@@ -923,7 +1002,7 @@ class VaultManager @Inject constructor(
             Log.w(TAG, "decrypt failed: ${e.message}")
             false
         } finally {
-            cloud.forget(slot, downloaded.fileId)
+            withContext(kotlinx.coroutines.NonCancellable) { pieces.forEach { cloud.forget(slot, it.fileId) } }
         }
     }
 
@@ -962,17 +1041,30 @@ class VaultManager @Inject constructor(
         ok
     }
 
-    /** The preview picture of a file, from this phone or (for small pictures and videos) made from the cloud copy. */
-    suspend fun thumbnail(entry: VaultEntry.File): ByteArray? = withContext(Dispatchers.IO) {
+    /**
+     * The preview stored on this phone right away (null when there is none), and whether it is an
+     * older small one that [thumbnail] can replace with a sharp one.
+     */
+    suspend fun storedThumbnail(entry: VaultEntry.File): Pair<ByteArray, Boolean>? = withContext(Dispatchers.IO) {
+        val keys = session.currentKeys() ?: return@withContext null
+        store.readThumbWithKind(slot(), keys, entry.id)
+    }
+
+    /**
+     * The preview picture of a file, from this phone or (for small pictures and videos) made from
+     * the cloud copy. With [sharpen], an older small preview is made again from the file, once.
+     */
+    suspend fun thumbnail(entry: VaultEntry.File, sharpen: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
         val keys = session.currentKeys() ?: return@withContext null
         val slot = slot()
-        store.readThumb(slot, keys, entry.id)?.let { return@withContext it }
+        val stored = store.readThumbWithKind(slot, keys, entry.id)
+        if (stored != null && (stored.second || !sharpen || entry.id in noThumb)) return@withContext stored.first
         if (entry.id in noThumb) return@withContext null
         val eligible = (entry.isImage && entry.size <= VaultThumbnails.MAX_AUTO_IMAGE_BYTES) ||
             (entry.isVideo && entry.size <= VaultThumbnails.MAX_AUTO_VIDEO_BYTES)
         if (!eligible) {
             noThumb.add(entry.id)
-            return@withContext null
+            return@withContext stored?.first
         }
         var result: ByteArray? = null
         thumbGate.withPermit {
@@ -995,6 +1087,7 @@ class VaultManager @Inject constructor(
             }
         }
         if (result == null) noThumb.add(entry.id)
-        result
+        // Could not make a sharp one: keep showing the older preview.
+        result ?: stored?.first
     }
 }

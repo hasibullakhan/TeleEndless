@@ -28,6 +28,10 @@ class SecurityViewModel @Inject constructor(
     private val _isLocked = MutableStateFlow(_isAppLockEnabled.value)
     val isLocked = _isLocked.asStateFlow()
 
+    private val _lockDelayMs = MutableStateFlow(secureSettings.getAppLockDelayMs())
+    /** Chosen time in the background before the app locks again. */
+    val lockDelayMs = _lockDelayMs.asStateFlow()
+
     private var backgroundedAt = 0L
 
     // While the system unlock sheet (or PIN screen) is open the app counts as stopped;
@@ -41,6 +45,11 @@ class SecurityViewModel @Inject constructor(
         secureSettings.setAppLockEnabled(enabled)
         _isAppLockEnabled.value = enabled
         if (!enabled) _isLocked.value = false
+    }
+
+    fun setLockDelayMs(ms: Long) {
+        secureSettings.setAppLockDelayMs(ms)
+        _lockDelayMs.value = secureSettings.getAppLockDelayMs()
     }
 
     fun onAuthStarted() {
@@ -65,7 +74,7 @@ class SecurityViewModel @Inject constructor(
         val since = backgroundedAt
         backgroundedAt = 0L
         if (authInProgress || since == 0L) return
-        if (_isAppLockEnabled.value && now - since >= LOCK_AFTER_MS) {
+        if (_isAppLockEnabled.value && now - since >= _lockDelayMs.value) {
             _isLocked.value = true
             secureSessionManager.clearSession()
         }
@@ -80,7 +89,4 @@ class SecurityViewModel @Inject constructor(
         secureSessionManager.clearSession()
     }
 
-    companion object {
-        const val LOCK_AFTER_MS = 60_000L
-    }
 }

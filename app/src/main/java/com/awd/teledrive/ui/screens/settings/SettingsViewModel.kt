@@ -32,7 +32,8 @@ class SettingsViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val updateRepository: UpdateRepository,
     private val secureSettings: SecureSettings,
-    @param:ApplicationContext private val context: Context
+    @param:ApplicationContext private val context: Context,
+    cloudUsageRepository: com.awd.teledrive.data.repository.CloudUsageRepository
 ) : ViewModel() {
 
     private val _cloudBackups = MutableStateFlow<List<CloudBackup>>(emptyList())
@@ -53,6 +54,10 @@ class SettingsViewModel @Inject constructor(
 
     val cloudStats = driveRepository.getCloudFileTypeStats()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    /** Drive + Gallery + Vault. */
+    val cloudUsage = cloudUsageRepository.usage
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.awd.teledrive.data.repository.CloudUsage())
 
     private val _cacheStatistics = MutableStateFlow(SettingsRepository.CacheStatistics())
     val cacheStatistics = _cacheStatistics.asStateFlow()

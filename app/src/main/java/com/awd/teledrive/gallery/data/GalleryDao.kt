@@ -123,6 +123,14 @@ interface GalleryDao {
     @Upsert
     suspend fun upsertRemote(items: List<GalleryRemoteEntity>)
 
+    /** Bytes the Gallery backups take in the cloud (every part, every place). */
+    @Query("SELECT COALESCE(SUM(partSize), 0) FROM gallery_remote")
+    fun cloudBytesFlow(): Flow<Long>
+
+    /** Backed-up files in the cloud (a split file counts once). */
+    @Query("SELECT COUNT(*) FROM gallery_remote WHERE partIndex = 0")
+    fun cloudItemCountFlow(): Flow<Int>
+
     @Query("SELECT * FROM gallery_remote WHERE chatId = :chatId AND messageId = :messageId")
     suspend fun getRemote(chatId: Long, messageId: Long): GalleryRemoteEntity?
 
@@ -138,8 +146,13 @@ interface GalleryDao {
     @Query("DELETE FROM gallery_remote WHERE chatId = :chatId AND lastSeenRefresh < :refreshId")
     suspend fun deleteRemoteNotSeen(chatId: Long, refreshId: Long): Int
 
-    @Query("DELETE FROM gallery_remote WHERE chatId != :chatId")
-    suspend fun deleteRemoteOtherChats(chatId: Long): Int
+    /** Forgets every indexed item of a chat that no longer exists (a deleted Gallery channel). */
+    @Query("DELETE FROM gallery_remote WHERE chatId = :chatId")
+    suspend fun deleteRemoteChat(chatId: Long): Int
+
+    /** Items recorded as backed up in [chatId] (used when that chat was deleted). */
+    @Query("SELECT * FROM gallery_queue WHERE status = 'DONE' AND remoteChatId = :chatId")
+    suspend fun getDoneInChat(chatId: Long): List<GalleryQueueEntity>
 
     @Query("DELETE FROM gallery_remote WHERE chatId = :chatId AND messageId IN (:messageIds)")
     suspend fun deleteRemote(chatId: Long, messageIds: List<Long>)
@@ -162,7 +175,7 @@ interface GalleryDao {
                   (SELECT q.isVideo || '|' || q.mediaId || '|' || q.volumeName FROM gallery_queue q
                    WHERE r.sha256 IS NOT NULL AND q.sha256 = r.sha256 AND q.status = 'DONE' LIMIT 1) AS localKey
            FROM gallery_remote r
-           WHERE chatId = :chatId AND partIndex = 0 AND (
+           WHERE partIndex = 0 AND (
                partCount = 1 OR (
                    groupId IS NOT NULL AND
                    (SELECT COUNT(DISTINCT r2.partIndex) FROM gallery_remote r2
@@ -170,7 +183,7 @@ interface GalleryDao {
                )
            )"""
     )
-    fun galleryGridFlow(chatId: Long): Flow<List<GalleryGridRow>>
+    fun galleryGridFlow(): Flow<List<GalleryGridRow>>
 
     @Query(
         """SELECT COUNT(*) FROM gallery_remote r

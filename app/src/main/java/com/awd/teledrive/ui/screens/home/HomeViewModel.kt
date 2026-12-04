@@ -54,7 +54,8 @@ class HomeViewModel @Inject constructor(
     private val transferRepository: TransferRepository,
     private val connectivityObserver: ConnectivityObserver,
     private val masterPasswordService: MasterPasswordService,
-    private val secureSessionManager: SecureSessionManager
+    private val secureSessionManager: SecureSessionManager,
+    private val cloudUsageRepository: com.awd.teledrive.data.repository.CloudUsageRepository
 ) : ViewModel() {
 
     val userProfile: StateFlow<TelegramUserProfile?> = authRepository.userProfile
@@ -98,7 +99,8 @@ class HomeViewModel @Inject constructor(
     private val _isSyncingMetadata = MutableStateFlow(false)
     val isSyncingMetadata = _isSyncingMetadata.asStateFlow()
 
-    val totalStorageUsed: StateFlow<Long> = driveRepository.getTotalStorageUsed()
+    /** The whole account's cloud usage: Drive + Gallery + Vault. */
+    val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.usage.map { it.totalBytes }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
     val allFolders: StateFlow<List<DriveItem.Folder>> = driveRepository.getAllAvailableFolders()
