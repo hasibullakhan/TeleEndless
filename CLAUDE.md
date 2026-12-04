@@ -14,7 +14,7 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 2. Open a PR to `main` and merge it (the owner authorised Claude to do this).
 3. To publish an update, bump `versionName` AND `versionCode` in `app/build.gradle.kts` in that PR. A change to that file on `main` triggers `Build & Release APK` (`release.yml`), which builds the signed APK and creates the GitHub Release `vX.Y.Z` with `TeleNest-vX.Y.Z.apk`.
 4. Installed apps read `releases/latest` and offer "Update Now" when the tag is newer. Android only accepts the update if `versionCode` is higher and the APK is signed with the same key.
-- Current version: 3.8.1-beta (versionCode 52), a pre-release. A stable 3.8.x needs the owner's explicit approval first. Next release must use a higher versionCode.
+- Current version: 3.9.0-beta (versionCode 53), a pre-release. A stable 3.8.x needs the owner's explicit approval first. Next release must use a higher versionCode.
 - A versionName with a `-` (e.g. `3.6.0-beta`) is published as a GitHub **pre-release**: installed apps read `releases/latest`, which skips pre-releases, so only testers who download it get it. The final version (e.g. `3.6.0`, higher versionCode) then reaches everyone; `UpdateRepository.isNewerVersion` treats a final release as newer than its beta.
 - Signing secrets live in GitHub Actions Secrets: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD` (alias `upload`). Claude cannot read or set Secrets (the proxy blocks that API).
 - **Never commit a keystore, password or token.** `*.jks`, `debug.keystore*` are git-ignored.
@@ -46,6 +46,15 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 - Visible status: `GalleryEngineState.phase/lastError/speedBps`, last result persisted in the Gallery prefs (`status_last_*`), shown in the Gallery card and in "Status details" in Gallery backup settings. When a user reports "stuck", ask for a screenshot of that section.
 - Gallery grid (3.8.1) mixes cloud items and phone items that are not backed up yet (badge), sorted by capture date. Previews of files on this phone use the system thumbnail (`PhoneThumbnails`, Android 10+); cloud-only items use Telegram's 320 px thumbnail. Long-press shows details (taken, camera `cam=`, backup phone `dev=`, folder `fd=` from the caption tag; DB v2 migration adds these columns).
 - Pure logic tested in `app/src/test/.../gallery` (GalleryTag, CaptureTimeParser, GalleryPolicy, GalleryTimeline).
+
+## Vault (since 3.9.0-beta)
+- Drawer item "Vault" (always visible) -> own screen `ui/screens/vault/`, code in `vault/`. Separate from the old hidden Secure Storage (long-press Home tab), which is untouched.
+- Everything lives in the account's **Saved Messages** as documents (no channels). Folders are tiny encrypted documents; names/metadata are sealed in captions (`TNVF1:` file, `TNVD1:` folder, `TNVKEY1` key file). `DriveRepository.mapMessageToEntity` ignores them (`VaultTag.isVaultText`). Cloud is the source of truth (`VaultCloud.scan`), local encrypted index snapshot + encrypted thumbnails in `noBackupFilesDir/vault[_slot]`.
+- Crypto: random 32-byte vault key; files = chunked AES-256-GCM (1 MiB, truncation detected, header `TNVF`); sub-keys by HMAC labels. The vault key is wrapped twice in a **Key Blob** (`KeyBlob`, "TNVK"): by the password and by a 25-char recovery code. KDF Argon2id (Argon2Kt) with PBKDF2 fallback; params stored per slot. Password and recovery code are never stored. Blob is in Saved Messages + local copy + exportable key file.
+- Password: >= 8 chars with letter+digit+symbol, common ones refused (`VaultPasswordPolicy`). Wrong attempts: 4 free, then 30 s doubling up to 1 h. Fingerprint = shortcut only (Keystore key with BIOMETRIC_STRONG CryptoObject, per phone). Intruder alert: front camera photo (CameraX) after every 3 wrong tries, stored with a Keystore key. Auto-lock 1 min in background, lock when leaving. FLAG_SECURE via `VaultSession.windowSecure` (MainActivity); screenshots allowed only on the recovery-code screen. Trash 30 days.
+- Recovery-code picture saves to Pictures/TeleNest Recovery; Gallery backup scan skips that folder (`GalleryMediaStore.scan`).
+- Limits (do not claim otherwise): upload queue is in-process (lost if the app is killed), files > 2 GB are refused, no resumable download. A Telegram account takeover plus a weak password exposes the vault (offline guessing is slowed by Argon2id). The old "same default key in every install" weakness of Secure Storage/Drive encryption is NOT fixed by the Vault.
+- Tests: `app/src/test/.../vault` (crypto, key blob, recovery code, password policy, policy, tree). Needs a phone test of: setup, recovery code screen, unlock (password, fingerprint, recovery), upload/open of photo/video/audio/pdf/other, move/rename/trash, intruder alert, auto-lock.
 
 ## Known gaps (do not claim these exist)
 - Room cache is not encrypted (SQLCipher is a dependency but unused); Lazysodium is unused.

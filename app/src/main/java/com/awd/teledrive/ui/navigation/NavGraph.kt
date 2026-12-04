@@ -83,6 +83,7 @@ sealed class Screen(val route: String, val icon: ImageVector? = null, val labelR
     object Feedback : Screen("feedback")
     object BackupSettings : Screen("backup_settings")
     object SecureStorage : Screen("secure_storage")
+    object Vault : Screen("vault")
     object Preview : Screen("preview/{chatId}/{fileId}?isMediaOnly={isMediaOnly}&virtualParentId={virtualParentId}") {
         fun createRoute(chatId: Long, fileId: Long, isMediaOnly: Boolean = false, virtualParentId: String = "0") = 
             "preview/$chatId/$fileId?isMediaOnly=$isMediaOnly&virtualParentId=$virtualParentId"
@@ -257,6 +258,7 @@ fun NavGraph(navController: NavHostController) {
                     onNavigateToSettings = { navController.navigate(Screen.Settings.route) },
                     onNavigateToProfile = { navController.navigate(Screen.Profile.route) },
                     onNavigateToCloudAnalysis = { navController.navigate(Screen.CloudAnalysis.route) },
+                    onNavigateToVault = { navController.navigate(Screen.Vault.route) { launchSingleTop = true } },
                     onNavigateToPreview = { file -> 
                         navController.navigate(Screen.Preview.createRoute(file.parentChatId, file.id, virtualParentId = file.virtualParentId ?: "0"))
                     }
@@ -337,6 +339,14 @@ fun NavGraph(navController: NavHostController) {
             }
             composable(Screen.Feedback.route) {
                 com.awd.teledrive.ui.screens.feedback.FeedbackScreen(onBack = { navController.popBackStack() })
+            }
+            composable(Screen.Vault.route) {
+                com.awd.teledrive.ui.screens.vault.VaultScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenVideo = { path -> navController.navigate(Screen.VideoPlayer.createRoute(path)) },
+                    onOpenPdf = { path -> navController.navigate(Screen.PdfViewer.createRoute(path)) },
+                    onOpenText = { path -> navController.navigate(Screen.TextViewer.createRoute(path)) }
+                )
             }
             composable(Screen.SecureStorage.route) {
                 com.awd.teledrive.ui.screens.security.SecureStorageScreen(

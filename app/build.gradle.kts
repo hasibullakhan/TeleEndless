@@ -14,8 +14,8 @@ android {
     applicationId = "com.awd.teledrive"
     minSdk = 24
     targetSdk = 36
-    versionCode = 52
-    versionName = "3.8.1-beta"
+    versionCode = 53
+    versionName = "3.9.0-beta"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
@@ -127,6 +127,9 @@ dependencies {
   implementation(libs.androidx.security.crypto)
   implementation(libs.argon2kt)
   implementation(libs.androidx.biometric)
+  implementation(libs.androidx.camera.core)
+  implementation(libs.androidx.camera.camera2)
+  implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.documentfile)
 
   // WorkManager

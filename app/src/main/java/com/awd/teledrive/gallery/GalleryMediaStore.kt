@@ -162,6 +162,12 @@ class GalleryMediaStore @Inject constructor(
             val args = ArrayList<String>()
             if (Build.VERSION.SDK_INT >= 29) where.append(" AND ${MediaStore.MediaColumns.IS_PENDING} = 0")
             if (Build.VERSION.SDK_INT >= 30) where.append(" AND ${MediaStore.MediaColumns.IS_TRASHED} = 0")
+            // The Vault's recovery-code picture must never be backed up (it is the key to the Vault).
+            if (Build.VERSION.SDK_INT >= 29) {
+                where.append(" AND (${MediaStore.MediaColumns.RELATIVE_PATH} IS NULL OR ${MediaStore.MediaColumns.RELATIVE_PATH} NOT LIKE '%TeleNest Recovery%')")
+            } else {
+                where.append(" AND (${MediaStore.MediaColumns.DATA} IS NULL OR ${MediaStore.MediaColumns.DATA} NOT LIKE '%/TeleNest Recovery/%')")
+            }
             if (Build.VERSION.SDK_INT >= 30 && sinceGeneration > 0L) {
                 where.append(" AND ${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?")
                 args += sinceGeneration.toString()

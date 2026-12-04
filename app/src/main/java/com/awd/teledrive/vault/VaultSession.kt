@@ -1,0 +1,116 @@
+package com.awd.teledrive.vault
+
+import android.content.Context
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** The keys of an open vault. Only alive while the vault is unlocked. */
+class VaultKeys(val vaultKey: ByteArray) {
+    val fileKey: ByteArray = VaultCrypto.subKey(vaultKey, "file")
+    val metaKey: ByteArray = VaultCrypto.subKey(vaultKey, "meta")
+    val indexKey: ByteArray = VaultCrypto.subKey(vaultKey, "index")
+    val thumbKey: ByteArray = VaultCrypto.subKey(vaultKey, "thumb")
+
+    fun wipe() {
+        vaultKey.fill(0)
+        fileKey.fill(0)
+        metaKey.fill(0)
+        indexKey.fill(0)
+        thumbKey.fill(0)
+    }
+}
+
+/**
+ * Whether the vault is open, and for how long it stays open. Keys live only in memory.
+ *
+ * The vault locks when the user leaves it, and when the app has been in the background for
+ * [LOCK_AFTER_MS]. Decrypted temporary files are deleted at every lock and at every app start.
+ */
+@Singleton
+class VaultSession @Inject constructor(
+    @param:ApplicationContext private val context: Context
+) {
+    companion object {
+        const val LOCK_AFTER_MS = 60_000L
+        private const val TEMP_DIR = "vault_tmp"
+    }
+
+    @Volatile
+    private var keys: VaultKeys? = null
+
+    private val _unlocked = MutableStateFlow(false)
+    val unlocked: StateFlow<Boolean> = _unlocked.asStateFlow()
+
+    private var backgroundedAt = 0L
+
+    /** While a picker or the system sheet is open the app is stopped, but the vault must stay open. */
+    @Volatile
+    var holdAutoLock = false
+
+    @Volatile
+    private var screenOpen = false
+
+    @Volatile
+    private var allowScreenshots = false
+
+    private val _windowSecure = MutableStateFlow(false)
+    /** True when screenshots and the recent-apps preview must be blocked right now. */
+    val windowSecure: StateFlow<Boolean> = _windowSecure.asStateFlow()
+
+    fun currentKeys(): VaultKeys? = keys
+
+    fun unlock(vaultKey: ByteArray) {
+        keys?.wipe()
+        keys = VaultKeys(vaultKey)
+        _unlocked.value = true
+        recomputeSecure()
+    }
+
+    fun lock() {
+        keys?.wipe()
+        keys = null
+        _unlocked.value = false
+        deleteTempFiles()
+        recomputeSecure()
+    }
+
+    fun setScreenOpen(open: Boolean) {
+        screenOpen = open
+        recomputeSecure()
+    }
+
+    /** Only the recovery code screen allows screenshots (the owner can save the code as a picture). */
+    fun setAllowScreenshots(allow: Boolean) {
+        allowScreenshots = allow
+        recomputeSecure()
+    }
+
+    private fun recomputeSecure() {
+        _windowSecure.value = (screenOpen || keys != null) && !allowScreenshots
+    }
+
+    fun onAppStopped(now: Long = System.currentTimeMillis()) {
+        if (!holdAutoLock) backgroundedAt = now
+    }
+
+    fun onAppStarted(now: Long = System.currentTimeMillis()) {
+        val since = backgroundedAt
+        backgroundedAt = 0L
+        if (holdAutoLock || since == 0L) return
+        if (keys != null && now - since >= LOCK_AFTER_MS) lock()
+    }
+
+    fun tempDir(): File = File(context.cacheDir, TEMP_DIR).also { it.mkdirs() }
+
+    fun deleteTempFiles() {
+        try {
+            File(context.cacheDir, TEMP_DIR).deleteRecursively()
+        } catch (_: Exception) {
+        }
+    }
+}
