@@ -14,8 +14,8 @@ android {
     applicationId = "com.awd.teledrive"
     minSdk = 24
     targetSdk = 36
-    versionCode = 50
-    versionName = "3.7.0-beta"
+    versionCode = 51
+    versionName = "3.8.0-beta"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
@@ -131,6 +131,7 @@ dependencies {
 
   // WorkManager
   implementation(libs.androidx.work.runtime.ktx)
+  implementation(libs.androidx.exifinterface)
 
   // Kotlin Serialization
   implementation(libs.kotlinx.serialization.json)

@@ -37,7 +37,10 @@ class MediaBackupWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         try {
-            setForeground(createForegroundInfo(0, 0, ""))
+            // Android 12+ refuses to start a foreground service from the background (for example a
+            // periodic run while the app is closed). The sync itself can still run, so a refused
+            // notification must not turn every background run into a retry.
+            runCatching { setForeground(createForegroundInfo(0, 0, "")) }
 
             val entryPoint = EntryPointAccessors.fromApplication(
                 applicationContext,
@@ -70,6 +73,8 @@ class MediaBackupWorker(
             autosyncManager.runScheduledSync(isManual = isManual, onlyInstantPairs = false)
             progressJob.cancel()
             Result.success()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.retry()
         }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TeleNest copies photos and videos byte for byte, so every format is "supported" (no transcoding). -->
+<media-capabilities xmlns:android="http://schemas.android.com/apk/res/android">
+    <format android:name="HEVC" supported="true" />
+    <format android:name="HDR10" supported="true" />
+    <format android:name="HDR10Plus" supported="true" />
+    <format android:name="Dolby-Vision" supported="true" />
+    <format android:name="HLG" supported="true" />
+    <format android:name="SlowMotion" supported="true" />
+</media-capabilities>

@@ -9,6 +9,10 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Android 14+: lets the user share only some photos/videos ("Select photos"). -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <!-- Gallery backup reads originals byte-exact (EXIF/GPS kept, never read or shown by the app). -->
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -32,6 +36,11 @@
         android:localeConfig="@xml/locales_config"
         android:theme="@style/Theme.Teledrive"
         tools:replace="android:label">
+
+        <!-- Modern formats are handled, so Android never transcodes the originals we back up. -->
+        <property
+            android:name="android.media.PROPERTY_MEDIA_CAPABILITIES"
+            android:resource="@xml/media_capabilities" />
 
         <service
             android:name=".data.service.TransferService"

@@ -55,6 +55,7 @@ class AuthRepository @Inject constructor(
     private val secureSettings: SecureSettings,
     private val settingsRepository: SettingsRepository,
     private val accountDatabaseManager: AccountDatabaseManager,
+    private val gallerySettingsStore: com.awd.teledrive.gallery.GallerySettingsStore,
     @param:ApplicationContext private val context: Context,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -547,6 +548,12 @@ class AuthRepository @Inject constructor(
         codeSubmissionInFlightBySlot.remove(clean)
         passwordSubmissionInFlightBySlot.remove(clean)
         telegramClient.removeSlotClient(clean)
+        // Gallery Backup of the removed account: stop its jobs and forget its local settings.
+        // Its backups stay in its Telegram channel and come back if the account signs in again.
+        try {
+            com.awd.teledrive.gallery.GalleryWorkScheduler.cancelAll(context, clean)
+            gallerySettingsStore.clear(clean)
+        } catch (_: Exception) {}
         accountDatabaseManager.deleteAccountDatabase(clean)
         try {
             secureSettings.saveInt("api_id_$clean", 0)

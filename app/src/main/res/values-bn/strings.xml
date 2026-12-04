@@ -208,4 +208,115 @@
     <string name="app_lock_use_pin">ফোনের পিন / পাসওয়ার্ড দিয়ে খুলুন</string>
     <string name="feedback_too_large">সব স্ক্রিনশট মিলিয়ে সর্বোচ্চ ১০ MB দেওয়া যাবে। ছোট বা কম ছবি দিন।</string>
     <string name="feedback_size_hint">সর্বোচ্চ %1$dটি স্ক্রিনশট, মোট ১০ MB</string>
+
+    <!-- Gallery backup (3.8.0) -->
+    <string name="gallery">গ্যালারি</string>
+    <string name="gallery_backup">গ্যালারি ব্যাকআপ</string>
+    <string name="gallery_backup_title">গ্যালারি ব্যাকআপ</string>
+    <string name="gallery_backup_settings">গ্যালারি ব্যাকআপ সেটিংস</string>
+    <string name="gallery_backup_intro">ফোনের ছবি আর ভিডিও একটা প্রাইভেট Telegram চ্যানেলে (\"TeleNest Gallery\") ব্যাকআপ হবে। ফাইল আসল অবস্থায় আপলোড হয়: একই বাইট, একই কোয়ালিটি, EXIF তথ্যও থাকে।</string>
+    <string name="gallery_backup_toggle">নিজে থেকে ব্যাকআপ</string>
+    <string name="gallery_backup_toggle_on">চালু: নতুন ছবি আর ভিডিও ব্যাকআপ হবে</string>
+    <string name="gallery_backup_toggle_off">বন্ধ আছে: আগের ব্যাকআপ গ্যালারিতে দেখা যাবে</string>
+    <string name="gallery_backup_channel_name">গ্যালারি ব্যাকআপ</string>
+    <string name="gallery_backup_notification_title">গ্যালারি ব্যাকআপ হচ্ছে</string>
+    <string name="gallery_backup_notification_text">ছবি আর ভিডিও আসল অবস্থায় আপলোড হচ্ছে</string>
+    <string name="gallery_allow_access">অনুমতি দিন</string>
+    <string name="gallery_open_app_settings">অ্যাপ সেটিংস খুলুন</string>
+    <string name="gallery_manage_access">অনুমতি ঠিক করুন</string>
+    <string name="gallery_original_access_explain">ছবির লোকেশনের অনুমতি দিন, তাহলে TeleNest ফাইলগুলো না বদলে পড়তে পারবে। অনুমতি না দিলে Android ছবি থেকে লোকেশন মুছে দেয়, তাই কিছুই আপলোড হবে না। TeleNest কখনো লোকেশন পড়ে না বা দেখায় না।</string>
+    <string name="gallery_partial_access">শুধু কিছু ছবির অনুমতি দেওয়া আছে</string>
+    <string name="gallery_partial_access_text">আপনি শুধু বাছাই করা ছবির অনুমতি দিয়েছেন, তাই শুধু ওগুলোই ব্যাকআপ হবে। বাছাই করা ফোল্ডারের সব ব্যাকআপ করতে সব ছবির অনুমতি দিন।</string>
+    <string name="gallery_mode_selected">বাছাই করা ফোল্ডার</string>
+    <string name="gallery_mode_selected_desc">নিচে যেগুলোতে টিক দেবেন শুধু সেগুলো</string>
+    <string name="gallery_mode_all">সব ফোল্ডার</string>
+    <string name="gallery_mode_all_desc">ছবি বা ভিডিও আছে এমন সব ফোল্ডার, নতুনগুলোও</string>
+    <string name="gallery_folders_title">এই ফোনের ফোল্ডার</string>
+    <string name="gallery_no_folders_found">ছবি বা ভিডিও আছে এমন কোনো ফোল্ডার পাওয়া যায়নি।</string>
+    <string name="gallery_coverage">ব্যাকআপ হবে %1$s: %2$s আর %3$s</string>
+    <string name="gallery_coverage_no_access">ছবি আর ভিডিওর অনুমতি এখনো নেই, তাই কিছু ব্যাকআপ হবে না।</string>
+    <string name="gallery_network_title">নেটওয়ার্ক</string>
+    <string name="gallery_network_wifi_only">শুধু Wi-Fi। Wi-Fi চলে গেলে আপলোড থামবে, ফিরে এলে আবার চলবে। মোবাইল ডাটা কখনো খরচ হবে না। এই সেটিং Folder Sync-এর সাথে একই (সেটিংস &gt; শুধুমাত্র Wi-Fi দিয়ে ব্যাকআপ)।</string>
+    <string name="gallery_network_any">Wi-Fi আর মোবাইল ডাটা দুটোই। মোবাইল ডাটা বাঁচাতে সেটিংসে \"শুধুমাত্র Wi-Fi দিয়ে ব্যাকআপ\" চালু করুন। এই সেটিং Folder Sync-এর সাথে একই।</string>
+    <string name="gallery_one_way_note">একদিকের ব্যাকআপ: ফোনের ছবি কখনো মোছা বা বদলানো হয় না, আর ফোন থেকে ছবি মুছলে তার ব্যাকআপ মোছে না।</string>
+    <string name="gallery_not_now">এখন না</string>
+    <string name="gallery_start_backup">ব্যাকআপ শুরু করুন</string>
+    <string name="gallery_back_up_now">এখনই ব্যাকআপ</string>
+    <string name="gallery_retry">আবার চেষ্টা</string>
+    <string name="gallery_resume">আবার চালু করুন</string>
+    <string name="gallery_choose_folders">ফোল্ডার বাছুন</string>
+    <string name="gallery_change_grid">গ্রিডের সাইজ বদলান</string>
+    <string name="gallery_open">খুলুন</string>
+    <string name="gallery_photo_label">ছবি %1$s</string>
+    <string name="gallery_video_label">ভিডিও %1$s</string>
+    <string name="gallery_today">আজ</string>
+    <string name="gallery_yesterday">গতকাল</string>
+    <string name="gallery_date_unknown">তারিখ জানা নেই</string>
+    <string name="gallery_date_unknown_hint">এই ফাইলগুলোতে তোলার তারিখ নেই। ফাইল বদলানোর সময় অনুযায়ী সাজানো।</string>
+    <string name="gallery_empty">এখনো কোনো ছবি বা ভিডিও ব্যাকআপ হয়নি।</string>
+    <string name="gallery_empty_paused">ব্যাকআপ বন্ধ আছে। ব্যাকআপ করা ছবি এখানে দেখা যাবে।</string>
+    <string name="gallery_setup_title">ছবির ব্যাকআপ নিন</string>
+    <string name="gallery_setup_text">কোন ফোল্ডার ব্যাকআপ হবে বাছুন। ফাইল আসল অবস্থায় থাকে, ফোনের কিছুই বদলায় না।</string>
+    <string name="gallery_setup_button">সেটআপ করুন</string>
+    <string name="gallery_status_paused">ব্যাকআপ বন্ধ</string>
+    <string name="gallery_status_paused_text">আগের ব্যাকআপগুলো এখানেই আছে।</string>
+    <string name="gallery_status_no_permission">অনুমতি লাগবে</string>
+    <string name="gallery_status_no_permission_text">TeleNest আপনার ছবি আর ভিডিও দেখতে পাচ্ছে না। চালিয়ে যেতে অনুমতি দিন।</string>
+    <string name="gallery_status_original_access">আসল ফাইলের জন্য অনুমতি লাগবে</string>
+    <string name="gallery_status_original_access_text">ছবির লোকেশনের অনুমতি দিন, তাহলে ফাইল না বদলে ব্যাকআপ হবে।</string>
+    <string name="gallery_status_no_folders">কোনো ফোল্ডার বাছা হয়নি</string>
+    <string name="gallery_status_no_folders_text">অন্তত একটা ফোল্ডার বাছুন।</string>
+    <string name="gallery_status_signed_out">সাইন আউট করা আছে</string>
+    <string name="gallery_status_signed_out_text">ব্যাকআপ চালাতে Telegram-এ সাইন ইন করুন।</string>
+    <string name="gallery_status_waiting_wifi">Wi-Fi-এর অপেক্ষায়</string>
+    <string name="gallery_status_waiting_wifi_text">মোবাইল ডাটা ব্যবহার হবে না (শুধু Wi-Fi)</string>
+    <string name="gallery_status_offline">ইন্টারনেট নেই</string>
+    <string name="gallery_status_backing_up">ব্যাকআপ হচ্ছে</string>
+    <string name="gallery_status_pending_text">আপলোডের অপেক্ষায়</string>
+    <string name="gallery_status_failed_text">নিজে থেকে আবার চেষ্টা হবে। চাইলে এখনই চেষ্টা করতে পারেন।</string>
+    <string name="gallery_status_up_to_date">সব ব্যাকআপ হয়ে গেছে</string>
+    <string name="gallery_split_message">এই ফাইলটা %1$dটা অংশে রাখা আছে। দেখতে হলে ফোনে সেভ করুন; আগে অংশগুলো জোড়া লাগিয়ে মিলিয়ে দেখা হবে।</string>
+    <string name="gallery_restore_to_phone">ফোনে সেভ করুন</string>
+    <string name="gallery_restoring">ফোনে সেভ হচ্ছে…</string>
+    <string name="gallery_restore_done">সেভ হয়েছে</string>
+    <string name="gallery_restore_done_text">সেভ হয়েছে: %1$s</string>
+    <string name="gallery_restore_failed">সেভ করা যায়নি</string>
+    <string name="gallery_restore_failed_text">ডাউনলোড হয়নি। কানেকশন দেখে আবার চেষ্টা করুন।</string>
+    <string name="gallery_restore_mismatch">জোড়া লাগানো ফাইল আসলটার সাথে মেলেনি, তাই রাখা হয়নি। পরে আবার চেষ্টা করুন।</string>
+    <string name="gallery_settings_row_not_set_up">সেটআপ করা হয়নি। ফোনের ছবি আর ভিডিও ব্যাকআপ নিন</string>
+    <string name="gallery_settings_row_paused">বন্ধ আছে</string>
+    <string name="gallery_settings_row_on_all">চালু: সব ফোল্ডার</string>
+    <string name="backup_wifi_only_shared_desc">Folder Sync আর গ্যালারি ব্যাকআপ দুটোই এটা মানে। চালু থাকলে মোবাইল ডাটা কখনো খরচ হবে না।</string>
+    <plurals name="gallery_item_count">
+        <item quantity="one">%dটি আইটেম</item>
+        <item quantity="other">%dটি আইটেম</item>
+    </plurals>
+    <plurals name="gallery_waiting_count">
+        <item quantity="one">%dটি অপেক্ষায়</item>
+        <item quantity="other">%dটি অপেক্ষায়</item>
+    </plurals>
+    <plurals name="gallery_failed_count">
+        <item quantity="one">%dটি ব্যাকআপ হয়নি</item>
+        <item quantity="other">%dটি ব্যাকআপ হয়নি</item>
+    </plurals>
+    <plurals name="gallery_done_count">
+        <item quantity="one">%dটি ব্যাকআপ হয়েছে</item>
+        <item quantity="other">%dটি ব্যাকআপ হয়েছে</item>
+    </plurals>
+    <plurals name="gallery_folder_count">
+        <item quantity="one">%dটি ফোল্ডার</item>
+        <item quantity="other">%dটি ফোল্ডার</item>
+    </plurals>
+    <plurals name="gallery_photo_count">
+        <item quantity="one">%dটি ছবি</item>
+        <item quantity="other">%dটি ছবি</item>
+    </plurals>
+    <plurals name="gallery_video_count">
+        <item quantity="one">%dটি ভিডিও</item>
+        <item quantity="other">%dটি ভিডিও</item>
+    </plurals>
+    <plurals name="gallery_settings_row_on_selected">
+        <item quantity="one">চালু: %dটি ফোল্ডার</item>
+        <item quantity="other">চালু: %dটি ফোল্ডার</item>
+    </plurals>
 </resources>

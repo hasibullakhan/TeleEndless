@@ -35,7 +35,8 @@ class BackupViewModel @Inject constructor(
     private val autosyncManager: AutosyncManager,
     private val driveRepository: DriveRepository,
     private val settingsRepository: SettingsRepository,
-    private val workerManager: TeleDriveWorkerManager
+    private val workerManager: TeleDriveWorkerManager,
+    private val galleryRepository: com.awd.teledrive.gallery.GalleryRepository
 ) : ViewModel() {
 
     val folderPairs: StateFlow<List<SyncFolderPair>> = autosyncManager.folderPairs
@@ -147,6 +148,8 @@ class BackupViewModel @Inject constructor(
     fun setBackupWifiOnly(enabled: Boolean) {
         settingsRepository.setBackupWifiOnlyEnabled(enabled)
         autosyncManager.updateGlobalSettings { it.copy(wifiOnly = enabled) }
+        // The same setting applies to Gallery Backup: update its jobs' network rule too.
+        galleryRepository.onNetworkPreferenceChanged()
     }
 
     fun updateGlobalSettings(transform: (AutosyncGlobalSettings) -> AutosyncGlobalSettings) {
@@ -154,6 +157,7 @@ class BackupViewModel @Inject constructor(
         val current = autosyncManager.globalSettings.value
         settingsRepository.setAutoBackupEnabled(current.enableAutosync)
         settingsRepository.setBackupWifiOnlyEnabled(current.wifiOnly)
+        galleryRepository.onNetworkPreferenceChanged()
     }
 
     fun saveFolderPair(pair: SyncFolderPair) {

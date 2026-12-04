@@ -1,0 +1,288 @@
+package com.awd.teledrive.gallery
+
+import android.util.Log
+import com.awd.teledrive.data.remote.TelegramClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import org.drinkless.tdlib.TdApi
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.coroutines.resume
+
+/**
+ * Telegram calls used by Gallery Backup. Always addressed to one account slot, and independent of
+ * the Drive upload code, so Gallery uploads never appear in the Drive lists or the Transfers screen.
+ */
+@Singleton
+class GalleryTelegram @Inject constructor(
+    private val telegramClient: TelegramClient
+) {
+    companion object {
+        private const val TAG = "GalleryTelegram"
+        const val CHANNEL_TITLE = "TeleNest Gallery"
+        /**
+         * Marks the Gallery channel. Deliberately does not contain "TeleNest" or "TeleDrive": the
+         * Drive treats channels whose description has those words as Drive folders, and older app
+         * versions must keep ignoring the Gallery channel.
+         */
+        const val CHANNEL_MARKER = "#tngallery1"
+        const val CHANNEL_DESCRIPTION = "Photo and video backup made by the TN app. Do not post here. $CHANNEL_MARKER"
+        private const val REQUEST_TIMEOUT_MS = 60_000L
+        /** No upload progress for this long means the transfer is stuck. */
+        private const val STALL_TIMEOUT_MS = 180_000L
+    }
+
+    class UploadAborted(val reason: String) : Exception(reason)
+    class TelegramError(val code: Int, message: String) : Exception(message) {
+        /** Seconds Telegram asked to wait ("Too Many Requests: retry after N"), if any. */
+        val retryAfterSec: Int? = Regex("retry after (\\d+)", RegexOption.IGNORE_CASE).find(message)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Send results by old (temporary) message id, recorded for every send as it arrives (a result
+     * can arrive before the caller knows the temporary id). Entries older than 15 minutes are dropped.
+     */
+    private val sendResults = ConcurrentHashMap<Long, Pair<Long, TdApi.Object>>()
+    /** Last known upload bytes by file id, only while a Gallery upload watches that file. */
+    private val uploadBytes = ConcurrentHashMap<Int, Long>()
+    private val watchedFileIds = ConcurrentHashMap<Int, Boolean>()
+
+    init {
+        scope.launch {
+            telegramClient.slotUpdates.collect { slotUpdate ->
+                when (val u = slotUpdate.update) {
+                    is TdApi.UpdateMessageSendSucceeded -> recordResult(u.oldMessageId, u.message)
+                    is TdApi.UpdateMessageSendFailed -> recordResult(u.oldMessageId, u.error ?: TdApi.Error(400, "Send failed"))
+                    is TdApi.UpdateFile -> if (watchedFileIds.containsKey(u.file.id)) uploadBytes[u.file.id] = u.file.remote.uploadedSize
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun recordResult(oldId: Long, result: TdApi.Object) {
+        val now = System.currentTimeMillis()
+        sendResults[oldId] = now to result
+        if (sendResults.size > 200) sendResults.entries.removeIf { now - it.value.first > 15 * 60_000L }
+    }
+
+    private fun takeResult(tempId: Long): TdApi.Object? = sendResults.remove(tempId)?.second
+
+    suspend fun send(slot: String, function: TdApi.Function<out TdApi.Object>, timeoutMs: Long = REQUEST_TIMEOUT_MS): TdApi.Object? =
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                telegramClient.sendToSlot(slot, function) { result ->
+                    if (cont.isActive) cont.resume(result)
+                }
+            }
+        }
+
+    suspend fun isAuthorized(slot: String): Boolean =
+        send(slot, TdApi.GetAuthorizationState(), 15_000L) is TdApi.AuthorizationStateReady
+
+    // ---- Gallery channel ------------------------------------------------------------------------
+
+    /** True when [chatId] is a channel this account owns and that carries the Gallery marker. */
+    suspend fun isGalleryChannel(slot: String, chatId: Long): Boolean {
+        if (chatId == 0L) return false
+        val chat = send(slot, TdApi.GetChat(chatId)) as? TdApi.Chat ?: return false
+        return isGalleryChannel(slot, chat)
+    }
+
+    private suspend fun isGalleryChannel(slot: String, chat: TdApi.Chat): Boolean {
+        val type = chat.type as? TdApi.ChatTypeSupergroup ?: return false
+        if (!type.isChannel) return false
+        val sg = send(slot, TdApi.GetSupergroup(type.supergroupId)) as? TdApi.Supergroup ?: return false
+        if (sg.status !is TdApi.ChatMemberStatusCreator) return false
+        val full = send(slot, TdApi.GetSupergroupFullInfo(type.supergroupId)) as? TdApi.SupergroupFullInfo ?: return false
+        return full.description.contains(CHANNEL_MARKER)
+    }
+
+    /**
+     * Looks for an existing Gallery channel of this account (after a reinstall or on a new phone),
+     * so backups continue in the same channel instead of a second one. Returns the oldest match.
+     * Null means none was found; [Result.failure] means the chat list could not be read.
+     */
+    suspend fun findExistingGalleryChannel(slot: String): Result<Long?> {
+        val ids = LinkedHashSet<Long>()
+        var anyListRead = false
+        for (list in listOf(TdApi.ChatListMain(), TdApi.ChatListArchive())) {
+            // Make sure TDLib has loaded the list, then read it.
+            send(slot, TdApi.LoadChats(list, 1000), 30_000L)
+            val chats = send(slot, TdApi.GetChats(list, 1000)) as? TdApi.Chats
+            if (chats != null) {
+                anyListRead = true
+                chats.chatIds.forEach { ids += it }
+            }
+        }
+        if (!anyListRead) return Result.failure(IllegalStateException("Chat list unavailable"))
+        var best: Pair<Long, Int>? = null
+        for (id in ids) {
+            val chat = send(slot, TdApi.GetChat(id)) as? TdApi.Chat ?: continue
+            if (!chat.title.startsWith(CHANNEL_TITLE)) continue
+            if (!isGalleryChannel(slot, chat)) continue
+            val type = chat.type as TdApi.ChatTypeSupergroup
+            val date = (send(slot, TdApi.GetSupergroup(type.supergroupId)) as? TdApi.Supergroup)?.date ?: Int.MAX_VALUE
+            if (best == null || date < best.second) best = id to date
+        }
+        return Result.success(best?.first)
+    }
+
+    suspend fun createGalleryChannel(slot: String): Long? {
+        val result = send(
+            slot,
+            TdApi.CreateNewSupergroupChat(CHANNEL_TITLE, false, true, CHANNEL_DESCRIPTION, null, 0, false)
+        )
+        if (result is TdApi.Error) Log.w(TAG, "Could not create the Gallery channel: ${result.code} ${result.message}")
+        return (result as? TdApi.Chat)?.id
+    }
+
+    // ---- cloud index --------------------------------------------------------------------------
+
+    data class HistoryPage(val messages: List<TdApi.Message>, val complete: Boolean)
+
+    /**
+     * Reads the channel history newest-first, calling [onPage] for each page. Stops early when
+     * [onPage] returns false. [HistoryPage.complete] is true only when the whole history was read.
+     */
+    suspend fun readHistory(slot: String, chatId: Long, onPage: suspend (List<TdApi.Message>) -> Boolean): Boolean {
+        var fromId = 0L
+        var guard = 0
+        while (guard++ < 100_000) {
+            val res = send(slot, TdApi.GetChatHistory(chatId, fromId, 0, 100, false))
+            val msgs = (res as? TdApi.Messages)?.messages ?: return false
+            if (msgs.isEmpty()) return true
+            if (!onPage(msgs.toList())) return false
+            val last = msgs.last().id
+            if (last == fromId) return true
+            fromId = last
+        }
+        return false
+    }
+
+    suspend fun deleteMessages(slot: String, chatId: Long, ids: List<Long>) {
+        if (ids.isEmpty()) return
+        ids.chunked(100).forEach { chunk ->
+            send(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true))
+        }
+    }
+
+    // ---- upload --------------------------------------------------------------------------------
+
+    /**
+     * Sends one file as a document (the exact original bytes: no compression, no conversion) and
+     * waits until Telegram has stored it. [shouldAbort] is checked about twice a second; when it
+     * returns a reason the send is cancelled and [UploadAborted] is thrown.
+     */
+    suspend fun uploadDocument(
+        slot: String,
+        chatId: Long,
+        filePath: String,
+        thumbnail: TdApi.InputThumbnail?,
+        caption: String,
+        onProgress: (Long) -> Unit,
+        shouldAbort: () -> String?
+    ): TdApi.Message {
+        val content = TdApi.InputMessageDocument(
+            TdApi.InputFileLocal(filePath),
+            thumbnail,
+            true,
+            TdApi.FormattedText(caption, emptyArray())
+        )
+        val sent = send(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
+        if (sent is TdApi.Error) throw TelegramError(sent.code, sent.message)
+        if (sent !is TdApi.Message) throw TelegramError(0, "No answer from Telegram")
+        if (sent.sendingState == null) return sent
+
+        val tempId = sent.id
+        val fileId = (sent.content as? TdApi.MessageDocument)?.document?.document?.id ?: 0
+        if (fileId != 0) watchedFileIds[fileId] = true
+        try {
+            var lastBytes = -1L
+            var lastChange = System.currentTimeMillis()
+            var lastPoll = System.currentTimeMillis()
+            while (true) {
+                takeResult(tempId)?.let { result ->
+                    when (result) {
+                        is TdApi.Message -> return result
+                        is TdApi.Error -> throw TelegramError(result.code, result.message)
+                        else -> throw TelegramError(0, "Send failed")
+                    }
+                }
+                shouldAbort()?.let { reason ->
+                    cancelSend(slot, chatId, tempId, fileId)
+                    throw UploadAborted(reason)
+                }
+                val bytes = if (fileId != 0) uploadBytes[fileId] ?: 0L else 0L
+                if (bytes > lastBytes) {
+                    lastBytes = bytes
+                    lastChange = System.currentTimeMillis()
+                    onProgress(bytes)
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastChange > STALL_TIMEOUT_MS) {
+                    cancelSend(slot, chatId, tempId, fileId)
+                    throw TelegramError(0, "Upload stalled")
+                }
+                // The update can be missed (for example while the slot was switching): check directly.
+                if (now - lastPoll > 5_000L) {
+                    lastPoll = now
+                    when (val check = send(slot, TdApi.GetMessage(chatId, tempId), 15_000L)) {
+                        is TdApi.Message -> if (check.sendingState is TdApi.MessageSendingStateFailed) {
+                            takeResult(tempId)?.let { if (it is TdApi.Message) return it }
+                            throw TelegramError(0, "Send failed")
+                        }
+                        is TdApi.Error -> {
+                            // The temporary message is gone: either it was sent (update on its way) or removed.
+                            repeat(20) {
+                                takeResult(tempId)?.let { result ->
+                                    if (result is TdApi.Message) return result
+                                    if (result is TdApi.Error) throw TelegramError(result.code, result.message)
+                                }
+                                delay(500L)
+                            }
+                            // Unknown outcome: the caller checks the channel before trying again.
+                            throw TelegramError(0, "Message disappeared while sending")
+                        }
+                        else -> Unit
+                    }
+                }
+                delay(400L)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            cancelSend(slot, chatId, tempId, fileId)
+            throw e
+        } finally {
+            sendResults.remove(tempId)
+            if (fileId != 0) {
+                watchedFileIds.remove(fileId)
+                uploadBytes.remove(fileId)
+            }
+        }
+    }
+
+    private fun cancelSend(slot: String, chatId: Long, tempId: Long, fileId: Int) {
+        telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, longArrayOf(tempId), true)) {}
+        if (fileId != 0) telegramClient.sendToSlot(slot, TdApi.CancelPreliminaryUploadFile(fileId)) {}
+    }
+
+    // ---- download ------------------------------------------------------------------------------
+
+    /** Downloads a file completely and returns its local path, or null. */
+    suspend fun downloadFile(slot: String, fileId: Int, priority: Int, timeoutMs: Long): String? {
+        if (fileId == 0) return null
+        val res = send(slot, TdApi.DownloadFile(fileId, priority, 0, 0, true), timeoutMs) as? TdApi.File ?: return null
+        return res.local.path.takeIf { res.local.isDownloadingCompleted && it.isNotEmpty() }
+    }
+
+    suspend fun getMessage(slot: String, chatId: Long, messageId: Long): TdApi.Message? =
+        send(slot, TdApi.GetMessage(chatId, messageId)) as? TdApi.Message
+}

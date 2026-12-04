@@ -1,0 +1,88 @@
+package com.awd.teledrive.gallery
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+import java.util.TimeZone
+
+class CaptureTimeParserTest {
+
+    private val utc = TimeZone.getTimeZone("UTC")
+
+    @Test
+    fun exifWithOffsetGivesInstantAndLocalTime() {
+        val c = CaptureTimeParser.fromExif("2026:06:15 23:30:00", "5", "+02:00")!!
+        assertEquals(CaptureSource.EXIF_WITH_OFFSET, c.source)
+        assertEquals(120, c.offsetMinutes)
+        assertEquals("20260615T233000.500", CaptureTimeParser.formatWallClock(c.localWallClockMs!!))
+        // 23:30 at +02:00 is 21:30 UTC
+        assertEquals(CaptureTimeParser.parseWallClock("20260615T213000.500"), c.instantMs)
+    }
+
+    @Test
+    fun placeholderDatesAreMissing() {
+        assertNull(CaptureTimeParser.fromExif("0000:00:00 00:00:00", null, null))
+        assertNull(CaptureTimeParser.fromExif("    :  :     :  :  ", null, null))
+        assertNull(CaptureTimeParser.fromExif("", null, null))
+        assertNull(CaptureTimeParser.fromExif("2026:02:30 10:00:00", null, null))
+        assertNull(CaptureTimeParser.fromVideoDate("19040101T000000.000Z"))
+        assertNull(CaptureTimeParser.fromDeviceTaken(0L, 0L, 33))
+    }
+
+    @Test
+    fun videoDateIsUtc() {
+        val c = CaptureTimeParser.fromVideoDate("20260615T213000.000Z")!!
+        assertEquals(CaptureTimeParser.parseWallClock("20260615T213000"), c.instantMs)
+        val iso = CaptureTimeParser.fromVideoDate("2026-06-15T23:30:00+02:00")!!
+        assertEquals(c.instantMs, iso.instantMs)
+    }
+
+    @Test
+    fun oldAndroidModifiedTimeIsNotACaptureDate() {
+        val mtimeSec = 1_780_000_000L
+        assertNull(CaptureTimeParser.fromDeviceTaken(mtimeSec * 1000, mtimeSec, 28))
+        assertNotNull(CaptureTimeParser.fromDeviceTaken(mtimeSec * 1000, mtimeSec, 29))
+        assertNotNull(CaptureTimeParser.fromDeviceTaken(mtimeSec * 1000 - 86_400_000L, mtimeSec, 28))
+    }
+
+    @Test
+    fun resolveOrder() {
+        val exif = CaptureTimeParser.fromExif("2026:06:15 10:00:00", null, null)
+        val video = CaptureTimeParser.fromVideoDate("20260101T000000Z")
+        val device = CaptureTimeParser.fromDeviceTaken(1_780_000_000_000L, 0, 33)
+        assertEquals(exif, CaptureTimeParser.resolve(exif, video, device))
+        assertEquals(video, CaptureTimeParser.resolve(null, video, device))
+        assertEquals(device, CaptureTimeParser.resolve(null, null, device))
+        assertEquals(CaptureTime.UNKNOWN, CaptureTimeParser.resolve(null, null, null))
+    }
+
+    @Test
+    fun lateNightPhotoStaysOnItsDay() {
+        // Taken 15 June 23:30 at +02:00, viewed on a phone in New York or Tokyo: still 15 June.
+        val c = CaptureTimeParser.fromExif("2026:06:15 23:30:00", null, "+02:00")!!
+        val expected = CaptureTimeParser.Day(2026, 6, 15)
+        assertEquals(expected, CaptureTimeParser.dayOf(c, TimeZone.getTimeZone("America/New_York")))
+        assertEquals(expected, CaptureTimeParser.dayOf(c, TimeZone.getTimeZone("Asia/Tokyo")))
+    }
+
+    @Test
+    fun instantOnlyUsesViewerZone() {
+        val c = CaptureTimeParser.fromVideoDate("20260615T233000Z")!!
+        assertEquals(CaptureTimeParser.Day(2026, 6, 15), CaptureTimeParser.dayOf(c, utc))
+        assertEquals(CaptureTimeParser.Day(2026, 6, 16), CaptureTimeParser.dayOf(c, TimeZone.getTimeZone("Asia/Dhaka")))
+        assertNull(CaptureTimeParser.dayOf(CaptureTime.UNKNOWN, utc))
+    }
+
+    @Test
+    fun offsets() {
+        assertEquals(330, CaptureTimeParser.parseOffsetMinutes("+05:30"))
+        assertEquals(-300, CaptureTimeParser.parseOffsetMinutes("-0500"))
+        assertEquals(0, CaptureTimeParser.parseOffsetMinutes("Z"))
+        assertEquals(120, CaptureTimeParser.parseOffsetMinutes("+2"))
+        assertNull(CaptureTimeParser.parseOffsetMinutes("+15:00"))
+        assertNull(CaptureTimeParser.parseOffsetMinutes("abc"))
+        assertEquals("+0530", CaptureTimeParser.formatOffset(330))
+        assertEquals("-0045", CaptureTimeParser.formatOffset(-45))
+    }
+}

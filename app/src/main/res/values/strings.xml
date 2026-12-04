@@ -453,4 +453,115 @@
     <string name="app_lock_use_pin">Use phone PIN / password</string>
     <string name="feedback_too_large">Screenshots can be 10 MB at most in total. Pick smaller or fewer images.</string>
     <string name="feedback_size_hint">Up to %1$d screenshots, 10 MB in total</string>
+
+    <!-- Gallery backup (3.8.0) -->
+    <string name="gallery">Gallery</string>
+    <string name="gallery_backup">Gallery backup</string>
+    <string name="gallery_backup_title">Gallery backup</string>
+    <string name="gallery_backup_settings">Gallery backup settings</string>
+    <string name="gallery_backup_intro">Back up photos and videos from your phone to a private Telegram channel, \"TeleNest Gallery\". Files are uploaded as originals: same bytes, same quality, EXIF data kept.</string>
+    <string name="gallery_backup_toggle">Back up automatically</string>
+    <string name="gallery_backup_toggle_on">On: new photos and videos are backed up</string>
+    <string name="gallery_backup_toggle_off">Paused: your backups stay visible in Gallery</string>
+    <string name="gallery_backup_channel_name">Gallery backup</string>
+    <string name="gallery_backup_notification_title">Backing up your gallery</string>
+    <string name="gallery_backup_notification_text">Uploading photos and videos as originals</string>
+    <string name="gallery_allow_access">Allow access</string>
+    <string name="gallery_open_app_settings">Open app settings</string>
+    <string name="gallery_manage_access">Manage access</string>
+    <string name="gallery_original_access_explain">Allow access to photo locations so TeleNest can read your files unchanged. Without it Android removes the location from photos and nothing is uploaded. TeleNest never reads or shows locations.</string>
+    <string name="gallery_partial_access">Only some photos are shared</string>
+    <string name="gallery_partial_access_text">You allowed access to selected photos only, so only those can be backed up. Allow all to back up everything in the chosen folders.</string>
+    <string name="gallery_mode_selected">Selected folders</string>
+    <string name="gallery_mode_selected_desc">Only the folders you tick below</string>
+    <string name="gallery_mode_all">All folders</string>
+    <string name="gallery_mode_all_desc">Every folder with photos or videos, including new ones</string>
+    <string name="gallery_folders_title">Folders on this phone</string>
+    <string name="gallery_no_folders_found">No folders with photos or videos found.</string>
+    <string name="gallery_coverage">Backing up %1$s: %2$s and %3$s</string>
+    <string name="gallery_coverage_no_access">No access to photos and videos yet, so nothing can be backed up.</string>
+    <string name="gallery_network_title">Network</string>
+    <string name="gallery_network_wifi_only">Wi-Fi only. Uploads pause when Wi-Fi drops and continue when it returns. Mobile data is never used. This setting is shared with Folder Sync (Settings &gt; Backup over Wi-Fi only).</string>
+    <string name="gallery_network_any">Wi-Fi and mobile data. Turn on \"Backup over Wi-Fi only\" in Settings to save mobile data. That setting is shared with Folder Sync.</string>
+    <string name="gallery_one_way_note">One-way backup: photos on your phone are never deleted or changed, and deleting a photo on the phone does not delete its backup.</string>
+    <string name="gallery_not_now">Not now</string>
+    <string name="gallery_start_backup">Start backup</string>
+    <string name="gallery_back_up_now">Back up now</string>
+    <string name="gallery_retry">Retry</string>
+    <string name="gallery_resume">Resume</string>
+    <string name="gallery_choose_folders">Choose folders</string>
+    <string name="gallery_change_grid">Change grid size</string>
+    <string name="gallery_open">Open</string>
+    <string name="gallery_photo_label">Photo %1$s</string>
+    <string name="gallery_video_label">Video %1$s</string>
+    <string name="gallery_today">Today</string>
+    <string name="gallery_yesterday">Yesterday</string>
+    <string name="gallery_date_unknown">Date unknown</string>
+    <string name="gallery_date_unknown_hint">No capture date in these files. Ordered by file modified time.</string>
+    <string name="gallery_empty">No backed-up photos or videos yet.</string>
+    <string name="gallery_empty_paused">Backup is paused. Photos you back up will appear here.</string>
+    <string name="gallery_setup_title">Back up your photos</string>
+    <string name="gallery_setup_text">Choose which folders to back up. Originals are kept, nothing on your phone is changed.</string>
+    <string name="gallery_setup_button">Set up</string>
+    <string name="gallery_status_paused">Backup paused</string>
+    <string name="gallery_status_paused_text">Your existing backups are still here.</string>
+    <string name="gallery_status_no_permission">Permission needed</string>
+    <string name="gallery_status_no_permission_text">TeleNest can\'t see your photos and videos. Allow access to continue.</string>
+    <string name="gallery_status_original_access">Original files need permission</string>
+    <string name="gallery_status_original_access_text">Allow access to photo locations so files are backed up unchanged.</string>
+    <string name="gallery_status_no_folders">No folders chosen</string>
+    <string name="gallery_status_no_folders_text">Pick at least one folder to back up.</string>
+    <string name="gallery_status_signed_out">Signed out</string>
+    <string name="gallery_status_signed_out_text">Sign in to Telegram to continue the backup.</string>
+    <string name="gallery_status_waiting_wifi">Waiting for Wi-Fi</string>
+    <string name="gallery_status_waiting_wifi_text">Mobile data is not used (Wi-Fi only)</string>
+    <string name="gallery_status_offline">No internet connection</string>
+    <string name="gallery_status_backing_up">Backing up</string>
+    <string name="gallery_status_pending_text">Waiting to upload</string>
+    <string name="gallery_status_failed_text">Will retry automatically. You can also retry now.</string>
+    <string name="gallery_status_up_to_date">All backed up</string>
+    <string name="gallery_split_message">This file is stored in %1$d parts. Save it to your phone to view it; the parts are joined and checked first.</string>
+    <string name="gallery_restore_to_phone">Save to phone</string>
+    <string name="gallery_restoring">Saving to phone…</string>
+    <string name="gallery_restore_done">Saved</string>
+    <string name="gallery_restore_done_text">Saved to %1$s</string>
+    <string name="gallery_restore_failed">Couldn\'t save</string>
+    <string name="gallery_restore_failed_text">The download failed. Check your connection and try again.</string>
+    <string name="gallery_restore_mismatch">The joined file didn\'t match the original, so it was not kept. Try again later.</string>
+    <string name="gallery_settings_row_not_set_up">Not set up. Back up your phone\'s photos and videos</string>
+    <string name="gallery_settings_row_paused">Paused</string>
+    <string name="gallery_settings_row_on_all">On: all folders</string>
+    <string name="backup_wifi_only_shared_desc">Used by Folder Sync and Gallery backup. When on, mobile data is never used.</string>
+    <plurals name="gallery_item_count">
+        <item quantity="one">%d item</item>
+        <item quantity="other">%d items</item>
+    </plurals>
+    <plurals name="gallery_waiting_count">
+        <item quantity="one">%d waiting</item>
+        <item quantity="other">%d waiting</item>
+    </plurals>
+    <plurals name="gallery_failed_count">
+        <item quantity="one">%d couldn\'t be backed up</item>
+        <item quantity="other">%d couldn\'t be backed up</item>
+    </plurals>
+    <plurals name="gallery_done_count">
+        <item quantity="one">%d backed up</item>
+        <item quantity="other">%d backed up</item>
+    </plurals>
+    <plurals name="gallery_folder_count">
+        <item quantity="one">%d folder</item>
+        <item quantity="other">%d folders</item>
+    </plurals>
+    <plurals name="gallery_photo_count">
+        <item quantity="one">%d photo</item>
+        <item quantity="other">%d photos</item>
+    </plurals>
+    <plurals name="gallery_video_count">
+        <item quantity="one">%d video</item>
+        <item quantity="other">%d videos</item>
+    </plurals>
+    <plurals name="gallery_settings_row_on_selected">
+        <item quantity="one">On: %d folder</item>
+        <item quantity="other">On: %d folders</item>
+    </plurals>
 </resources>

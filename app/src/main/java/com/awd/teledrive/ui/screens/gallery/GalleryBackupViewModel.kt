@@ -1,0 +1,115 @@
+package com.awd.teledrive.ui.screens.gallery
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.awd.teledrive.gallery.GalleryPolicy
+import com.awd.teledrive.gallery.GalleryQueueCounts
+import com.awd.teledrive.gallery.GalleryRepository
+import com.awd.teledrive.gallery.GallerySlotSettings
+import com.awd.teledrive.gallery.MediaAccess
+import com.awd.teledrive.gallery.PhoneFolder
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+/**
+ * Gallery backup settings. Before setup is finished the choices are a draft that is saved only
+ * with "Start backup" (Back or "Not now" leave nothing behind). After setup, changes apply at once.
+ */
+@HiltViewModel
+class GalleryBackupViewModel @Inject constructor(
+    private val repository: GalleryRepository
+) : ViewModel() {
+
+    val settings: StateFlow<GallerySlotSettings> = repository.settings
+
+    val counts: StateFlow<GalleryQueueCounts> = repository.queueCounts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), GalleryQueueCounts())
+
+    private val _folders = MutableStateFlow<List<PhoneFolder>>(emptyList())
+    val folders: StateFlow<List<PhoneFolder>> = _folders.asStateFlow()
+
+    private val _loadingFolders = MutableStateFlow(false)
+    val loadingFolders: StateFlow<Boolean> = _loadingFolders.asStateFlow()
+
+    private val _access = MutableStateFlow(repository.mediaAccess())
+    val access: StateFlow<MediaAccess> = _access.asStateFlow()
+
+    private val _originalAccess = MutableStateFlow(repository.hasOriginalAccess())
+    val originalAccess: StateFlow<Boolean> = _originalAccess.asStateFlow()
+
+    private val _wifiOnly = MutableStateFlow(repository.wifiOnly())
+    val wifiOnly: StateFlow<Boolean> = _wifiOnly.asStateFlow()
+
+    // Draft used only while setup is not finished.
+    private val _draftMode = MutableStateFlow(repository.settings.value.mode)
+    val draftMode: StateFlow<GalleryPolicy.FolderMode> = _draftMode.asStateFlow()
+    private val _draftSelection = MutableStateFlow(repository.settings.value.selectedBuckets)
+    val draftSelection: StateFlow<Set<String>> = _draftSelection.asStateFlow()
+    private var draftTouched = false
+
+    val isSetup: Boolean get() = repository.settings.value.setupDone
+
+    init {
+        refreshPermissions()
+    }
+
+    fun refreshPermissions() {
+        _access.value = repository.mediaAccess()
+        _originalAccess.value = repository.hasOriginalAccess()
+        _wifiOnly.value = repository.wifiOnly()
+    }
+
+    fun permissionsToRequest(): Array<String> = repository.permissionsToRequest()
+
+    /** Re-reads permissions and folders (after a permission dialog or coming back from system settings). */
+    fun refresh() {
+        refreshPermissions()
+        viewModelScope.launch {
+            _loadingFolders.value = true
+            val list = runCatching { repository.listFolders() }.getOrDefault(emptyList())
+            _folders.value = list
+            _loadingFolders.value = false
+            if (!isSetup && !draftTouched && _draftSelection.value.isEmpty()) {
+                // Suggest the camera folder; nothing is saved until the user starts the backup.
+                _draftSelection.value = repository.defaultCameraBuckets(list)
+            }
+        }
+    }
+
+    fun setMode(mode: GalleryPolicy.FolderMode) {
+        if (isSetup) {
+            val s = settings.value
+            repository.saveSetup(s.enabled, mode, s.selectedBuckets)
+        } else {
+            draftTouched = true
+            _draftMode.value = mode
+        }
+    }
+
+    fun toggleFolder(bucketKey: String) {
+        if (isSetup) {
+            val s = settings.value
+            val next = if (bucketKey in s.selectedBuckets) s.selectedBuckets - bucketKey else s.selectedBuckets + bucketKey
+            repository.saveSetup(s.enabled, s.mode, next)
+        } else {
+            draftTouched = true
+            val cur = _draftSelection.value
+            _draftSelection.value = if (bucketKey in cur) cur - bucketKey else cur + bucketKey
+        }
+    }
+
+    /** Finishes setup and turns backup on. */
+    fun startBackup() {
+        repository.saveSetup(enabled = true, mode = _draftMode.value, buckets = _draftSelection.value)
+    }
+
+    fun setEnabled(enabled: Boolean) = repository.setEnabled(enabled)
+    fun retryFailed() = repository.retryFailed()
+    fun backUpNow() = repository.backUpNow()
+}

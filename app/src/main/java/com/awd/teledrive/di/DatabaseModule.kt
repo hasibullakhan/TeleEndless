@@ -29,6 +29,7 @@ class AccountDatabaseManager @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     private val databases = ConcurrentHashMap<String, TeleDriveDatabase>()
+    private val galleryDatabases = ConcurrentHashMap<String, com.awd.teledrive.gallery.data.GalleryDatabase>()
     private val prefs = context.getSharedPreferences("teledrive_accounts_store", Context.MODE_PRIVATE)
 
     private val _activeSlotId = MutableStateFlow(
@@ -93,6 +94,38 @@ class AccountDatabaseManager @Inject constructor(
         return built
     }
 
+    private fun getGalleryDatabaseName(slotId: String): String {
+        val clean = slotId.ifBlank { "default" }
+        return if (clean == "default") "teledrive_gallery.db" else "teledrive_gallery_$clean.db"
+    }
+
+    /**
+     * Kept in no_backup: an Android backup restored on another phone (or after a reinstall) would
+     * carry queue rows keyed by the old phone's media IDs. The queue is rebuilt from the phone and
+     * the cloud index from the Gallery channel instead.
+     */
+    private fun getGalleryDatabaseFile(slotId: String): java.io.File =
+        java.io.File(context.noBackupFilesDir, getGalleryDatabaseName(slotId))
+
+    /** Gallery Backup's own database for one account (queue + cloud index), separate from Drive. */
+    @Synchronized
+    fun getGalleryDatabase(slotId: String = _activeSlotId.value): com.awd.teledrive.gallery.data.GalleryDatabase {
+        val clean = slotId.ifBlank { "default" }
+        galleryDatabases[clean]?.let { return it }
+        val built = Room.databaseBuilder(
+            context,
+            com.awd.teledrive.gallery.data.GalleryDatabase::class.java,
+            getGalleryDatabaseFile(clean).absolutePath
+        )
+            .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+            // Only a local cache: the cloud index is rebuilt from the Gallery channel and the
+            // queue from the phone's media, so a schema reset loses nothing that matters.
+            .fallbackToDestructiveMigration(true)
+            .build()
+        galleryDatabases[clean] = built
+        return built
+    }
+
     fun switchAccountSlot(slotId: String) {
         val clean = slotId.ifBlank { "default" }
         getDatabase(clean)
@@ -109,6 +142,13 @@ class AccountDatabaseManager @Inject constructor(
         } catch (_: Exception) {}
         try {
             context.deleteDatabase(dbName)
+        } catch (_: Exception) {}
+        // Gallery Backup's local data for this account (the cloud copies stay in Telegram).
+        try {
+            galleryDatabases.remove(clean)?.close()
+        } catch (_: Exception) {}
+        try {
+            android.database.sqlite.SQLiteDatabase.deleteDatabase(getGalleryDatabaseFile(clean))
         } catch (_: Exception) {}
     }
 }

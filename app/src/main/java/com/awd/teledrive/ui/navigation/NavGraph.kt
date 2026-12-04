@@ -8,7 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.PermMedia
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.SwapVert
@@ -46,7 +46,8 @@ import com.awd.teledrive.R
 import com.awd.teledrive.core.DeviceLock
 import com.awd.teledrive.ui.screens.auth.LoginScreen
 import com.awd.teledrive.ui.screens.home.HomeScreen
-import com.awd.teledrive.ui.screens.media.MediaScreen
+import com.awd.teledrive.ui.screens.gallery.GalleryBackupSettingsScreen
+import com.awd.teledrive.ui.screens.gallery.GalleryScreen
 import com.awd.teledrive.ui.screens.preview.PdfViewerScreen
 import com.awd.teledrive.ui.screens.preview.PreviewScreen
 import com.awd.teledrive.ui.screens.preview.TextViewerScreen
@@ -69,7 +70,10 @@ sealed class Screen(val route: String, val icon: ImageVector? = null, val labelR
     object Login : Screen("login")
     object Home : Screen("home", Icons.Default.Home, R.string.home)
     object Starred : Screen("starred", Icons.Default.Star, R.string.starred)
-    object Media : Screen("media", Icons.Default.PermMedia, R.string.media)
+    object Gallery : Screen("gallery", Icons.Default.PhotoLibrary, R.string.gallery)
+    object GalleryBackupSettings : Screen("gallery_backup_settings")
+    /** Settings opened once on the first Gallery visit, scrolled to the "Gallery backup" row. */
+    object SettingsGallery : Screen("settings_gallery")
     object Transfers : Screen("transfers", Icons.Default.SwapVert, R.string.transfers)
     object Settings : Screen("settings", Icons.Default.Settings, R.string.settings)
     object Profile : Screen("profile")
@@ -143,7 +147,7 @@ fun NavGraph(navController: NavHostController) {
         }
     }
 
-    val bottomNavScreens = listOf(Screen.Home, Screen.Media, Screen.Starred)
+    val bottomNavScreens = listOf(Screen.Home, Screen.Gallery, Screen.Starred)
     val shouldShowBottomBar = currentRoute in bottomNavScreens.map { it.route } && currentRoute != Screen.SecureStorage.route
 
     Scaffold(
@@ -266,11 +270,39 @@ fun NavGraph(navController: NavHostController) {
                     }
                 )
             }
-            composable(Screen.Media.route) {
-                MediaScreen(
-                    onNavigateToPreview = { file -> 
-                        navController.navigate(Screen.Preview.createRoute(file.parentChatId, file.id, isMediaOnly = true))
+            composable(Screen.Gallery.route) {
+                GalleryScreen(
+                    onOpenItem = { row ->
+                        navController.navigate(Screen.Preview.createRoute(row.chatId, row.messageId, isMediaOnly = true))
+                    },
+                    onOpenBackupSettings = { navController.navigate(Screen.GalleryBackupSettings.route) },
+                    onFirstVisitSetup = {
+                        navController.navigate(Screen.SettingsGallery.route) { launchSingleTop = true }
                     }
+                )
+            }
+            composable(Screen.GalleryBackupSettings.route) {
+                GalleryBackupSettingsScreen(
+                    onBack = { navController.popBackStack() },
+                    onSetupComplete = {
+                        // Back to the Gallery tab (also when setup was reached through Settings).
+                        if (!navController.popBackStack(Screen.Gallery.route, inclusive = false)) {
+                            navController.popBackStack()
+                        }
+                    }
+                )
+            }
+            composable(Screen.SettingsGallery.route) {
+                SettingsScreen(
+                    onBack = { navController.popBackStack() },
+                    onNavigateToBackupFolders = { navController.navigate(Screen.BackupSettings.route) },
+                    onNavigateToFeedback = { navController.navigate(Screen.Feedback.route) },
+                    onNavigateToCacheDetails = { navController.navigate(Screen.CacheDetails.route) },
+                    onNavigateToCloudAnalysis = { navController.navigate(Screen.CloudAnalysis.route) },
+                    onNavigateToAbout = { navController.navigate(Screen.About.route) },
+                    onNavigateToProfile = { navController.navigate(Screen.Profile.route) },
+                    onNavigateToGalleryBackup = { navController.navigate(Screen.GalleryBackupSettings.route) },
+                    focusGallery = true
                 )
             }
             composable(Screen.Transfers.route) {
@@ -284,7 +316,8 @@ fun NavGraph(navController: NavHostController) {
                     onNavigateToCacheDetails = { navController.navigate(Screen.CacheDetails.route) },
                     onNavigateToCloudAnalysis = { navController.navigate(Screen.CloudAnalysis.route) },
                     onNavigateToAbout = { navController.navigate(Screen.About.route) },
-                    onNavigateToProfile = { navController.navigate(Screen.Profile.route) }
+                    onNavigateToProfile = { navController.navigate(Screen.Profile.route) },
+                    onNavigateToGalleryBackup = { navController.navigate(Screen.GalleryBackupSettings.route) }
                 )
             }
             composable(Screen.Profile.route) {
