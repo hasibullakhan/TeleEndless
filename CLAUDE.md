@@ -14,7 +14,7 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 2. Open a PR to `main` and merge it (the owner authorised Claude to do this).
 3. To publish an update, bump `versionName` AND `versionCode` in `app/build.gradle.kts` in that PR. A change to that file on `main` triggers `Build & Release APK` (`release.yml`), which builds the signed APK and creates the GitHub Release `vX.Y.Z` with `TeleNest-vX.Y.Z.apk`.
 4. Installed apps read `releases/latest` and offer "Update Now" when the tag is newer. Android only accepts the update if `versionCode` is higher and the APK is signed with the same key.
-- Current version: 3.7.0-beta (versionCode 50). Next release must use a higher versionCode.
+- Current version: 3.8.0-beta (versionCode 51), a pre-release. The stable 3.8.0 needs the owner's explicit approval first. Next release must use a higher versionCode.
 - A versionName with a `-` (e.g. `3.6.0-beta`) is published as a GitHub **pre-release**: installed apps read `releases/latest`, which skips pre-releases, so only testers who download it get it. The final version (e.g. `3.6.0`, higher versionCode) then reaches everyone; `UpdateRepository.isNewerVersion` treats a final release as newer than its beta.
 - Signing secrets live in GitHub Actions Secrets: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD` (alias `upload`). Claude cannot read or set Secrets (the proxy blocks that API).
 - **Never commit a keystore, password or token.** `*.jks`, `debug.keystore*` are git-ignored.
@@ -34,6 +34,15 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 - Sharp grid thumbnails: `SharpPreviewManager` downloads a visible picture (<= 15 MB), keeps a ~540 px copy in `cacheDir/sharp_previews` (80 MB cap) and deletes the original unless the user requested that file. Photos use Telegram's ~800 px size. Videos are limited to Telegram's own thumbnail (max 320 px).
 - Feedback screenshots: max 3, 10 MB total (checked on the originals).
 - Fonts: Inter (body) + Plus Jakarta Sans (headings) in `res/font`, SIL OFL (see `/licenses`).
+
+## Gallery backup (since 3.8.0)
+- Bottom nav: Home | Gallery | Starred (Media tab removed). Code: `gallery/` (engine, worker, MediaStore, Telegram, settings) and `ui/screens/gallery/`.
+- Uploads go to a private channel "TeleNest Gallery" whose description has the marker `#tngallery1` and must NOT contain "TeleNest"/"TeleDrive" (so Drive and older versions hide it). Each file is a document with caption tag `[GB:v=1;sha=..;len=..;mt=..;ds=..;...]` (`GalleryTag`); the cloud index is rebuilt from these captions. `DriveRepository.mapMessageToEntity` ignores Gallery messages.
+- Own per-account Room DB `teledrive_gallery[_slot].db` in `noBackupFilesDir` (queue + cloud index, destructive migration is OK). Settings per account in prefs `teledrive_gallery_backup[_slot]`. Drive DB is unchanged.
+- Originals byte-exact: `setRequireOriginal` + `ACCESS_MEDIA_LOCATION` + `res/xml/media_capabilities.xml`. Files > 2 GB split into parts; restore joins and checks SHA-256. GPS is never read.
+- Shares "Backup over Wi-Fi only" with Folder Sync (`autosyncManager.globalSettings.wifiOnly`); real transport check, send aborted on Wi-Fi loss. One-way: never deletes phone files or cloud copies, never touches Folder Sync jobs. Only the active account's backup runs.
+- First Gallery visit opens `settings_gallery` once (row highlighted); `firstVisitHandled` / `setupDone` are separate from `enabled`.
+- Pure logic tested in `app/src/test/.../gallery` (GalleryTag, CaptureTimeParser, GalleryPolicy, GalleryTimeline).
 
 ## Known gaps (do not claim these exist)
 - Room cache is not encrypted (SQLCipher is a dependency but unused); Lazysodium is unused.
