@@ -63,4 +63,49 @@ class GalleryPolicyTest {
         assertEquals(GalleryPolicy.Overall.FAILED, GalleryPolicy.overall(base.copy(failedCount = 1)))
         assertEquals(GalleryPolicy.Overall.NO_PERMISSION, GalleryPolicy.overall(base.copy(hasMediaPermission = false, failedCount = 1)))
     }
+
+    @Test
+    fun galleryNetworkModes() {
+        assertEquals(NetworkDecision.ALLOWED, GalleryPolicy.decide(GalleryPolicy.NetworkMode.WIFI_AND_MOBILE, cell))
+        assertEquals(NetworkDecision.ALLOWED, GalleryPolicy.decide(GalleryPolicy.NetworkMode.WIFI_AND_MOBILE, wifi))
+        assertEquals(NetworkDecision.ALLOWED, GalleryPolicy.decide(GalleryPolicy.NetworkMode.WIFI_ONLY, wifi))
+        assertEquals(NetworkDecision.WAIT_FOR_WIFI, GalleryPolicy.decide(GalleryPolicy.NetworkMode.WIFI_ONLY, cell))
+        assertEquals(NetworkDecision.ALLOWED, GalleryPolicy.decide(GalleryPolicy.NetworkMode.MOBILE_ONLY, cell))
+        assertEquals(NetworkDecision.WAIT_FOR_MOBILE, GalleryPolicy.decide(GalleryPolicy.NetworkMode.MOBILE_ONLY, wifi))
+        assertEquals(NetworkDecision.WAIT_FOR_MOBILE, GalleryPolicy.decide(GalleryPolicy.NetworkMode.MOBILE_ONLY, wifi.copy(wifi = false, ethernet = true)))
+        for (m in GalleryPolicy.NetworkMode.entries) assertEquals(NetworkDecision.OFFLINE, GalleryPolicy.decide(m, offline))
+    }
+
+    @Test
+    fun filtersSkipOnlyWhatIsLeftOut() {
+        assertFalse(GalleryPolicy.isSkipped(isVideo = true, dateAddedSec = 100, types = GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS, onlyNewSinceSec = 0))
+        assertTrue(GalleryPolicy.isSkipped(isVideo = true, dateAddedSec = 100, types = GalleryPolicy.MediaTypes.PHOTOS_ONLY, onlyNewSinceSec = 0))
+        assertTrue(GalleryPolicy.isSkipped(isVideo = false, dateAddedSec = 100, types = GalleryPolicy.MediaTypes.VIDEOS_ONLY, onlyNewSinceSec = 0))
+        // "Only new": older files are left out, newer and unknown dates are kept.
+        assertTrue(GalleryPolicy.isSkipped(isVideo = false, dateAddedSec = 100, types = GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS, onlyNewSinceSec = 200))
+        assertFalse(GalleryPolicy.isSkipped(isVideo = false, dateAddedSec = 200, types = GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS, onlyNewSinceSec = 200))
+        assertFalse(GalleryPolicy.isSkipped(isVideo = false, dateAddedSec = 0, types = GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS, onlyNewSinceSec = 200))
+    }
+
+    @Test
+    fun speedAndEta() {
+        assertEquals(500_000L, GalleryPolicy.speedBytesPerSec(1_000_000L, 2_000L))
+        assertEquals(0L, GalleryPolicy.speedBytesPerSec(0L, 1_000L))
+        assertEquals(3L, GalleryPolicy.etaSeconds(1_500_000L, 500_000L))
+        assertEquals(null, GalleryPolicy.etaSeconds(1_000L, 0L))
+    }
+
+    @Test
+    fun waitingStatesForMobileAndCharging() {
+        val base = GalleryPolicy.StatusInput(
+            setupDone = true, enabled = true, hasMediaPermission = true, hasOriginalAccess = true,
+            selectionEmpty = false, signedIn = true, network = NetworkDecision.ALLOWED, isRunning = false,
+            pendingCount = 3, failedCount = 0, blockedOriginalCount = 0
+        )
+        assertEquals(GalleryPolicy.Overall.PENDING, GalleryPolicy.overall(base))
+        assertEquals(GalleryPolicy.Overall.WAITING_FOR_MOBILE, GalleryPolicy.overall(base.copy(network = NetworkDecision.WAIT_FOR_MOBILE)))
+        assertEquals(GalleryPolicy.Overall.WAITING_FOR_CHARGING, GalleryPolicy.overall(base.copy(chargingOnly = true, charging = false)))
+        assertEquals(GalleryPolicy.Overall.PENDING, GalleryPolicy.overall(base.copy(chargingOnly = true, charging = true)))
+        assertEquals(GalleryPolicy.Overall.BACKING_UP, GalleryPolicy.overall(base.copy(isRunning = true, chargingOnly = true, charging = false)))
+    }
 }

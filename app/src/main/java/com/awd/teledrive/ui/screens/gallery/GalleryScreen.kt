@@ -1,8 +1,23 @@
 package com.awd.teledrive.ui.screens.gallery
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.text.format.DateFormat
+import android.text.format.Formatter
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.ui.graphics.asImageBitmap
+import com.awd.teledrive.gallery.CaptureTime
+import com.awd.teledrive.gallery.GalleryPhase
+import com.awd.teledrive.gallery.GalleryStopReason
+import com.awd.teledrive.gallery.data.GalleryStatus
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -109,6 +124,8 @@ fun GalleryScreen(
     val restore by viewModel.restore.collectAsState()
     var columns by rememberSaveable { mutableIntStateOf(4) }
     var splitItem by remember { mutableStateOf<GalleryGridRow?>(null) }
+    var detailsItem by remember { mutableStateOf<GalleryItemUi?>(null) }
+    val context = LocalContext.current
 
     // First visit of an account that was never set up: show where Gallery backup is set up, once.
     LaunchedEffect(Unit) {
@@ -131,6 +148,7 @@ fun GalleryScreen(
         )
     }
     RestoreDialog(restore, onDismiss = viewModel::dismissRestore)
+    detailsItem?.let { item -> GalleryDetailsDialog(item, onDismiss = { detailsItem = null }) }
 
     Scaffold(
         topBar = {
@@ -149,9 +167,9 @@ fun GalleryScreen(
                 },
                 actions = {
                     if (itemCount > 0) {
-                        IconButton(onClick = { columns = if (columns == 4) 3 else 4 }) {
+                        IconButton(onClick = { columns = when (columns) { 3 -> 4; 4 -> 5; else -> 3 } }) {
                             Icon(
-                                if (columns == 4) Icons.Default.GridView else Icons.Default.GridOn,
+                                if (columns >= 4) Icons.Default.GridView else Icons.Default.GridOn,
                                 contentDescription = stringResource(R.string.gallery_change_grid)
                             )
                         }
@@ -193,11 +211,17 @@ fun GalleryScreen(
                 item(key = "h_${section.key}", span = { GridItemSpan(maxLineSpan) }, contentType = "header") {
                     SectionHeader(section.day, section.items.size)
                 }
-                items(items = section.items, key = { "g_${it.chatId}_${it.messageId}" }, contentType = { "tile" }) { row ->
+                items(items = section.items, key = { it.key }, contentType = { "tile" }) { item ->
                     GalleryTile(
-                        row = row,
+                        item = item,
                         loadThumbnail = viewModel::thumbnailPath,
-                        onClick = { if (row.partCount > 1) splitItem = row else onOpenItem(row) }
+                        onClick = {
+                            when (item) {
+                                is GalleryItemUi.Cloud -> if (item.row.partCount > 1) splitItem = item.row else onOpenItem(item.row)
+                                is GalleryItemUi.Local -> openOnPhone(context, item.uri, item.row.mimeType, item.isVideo)
+                            }
+                        },
+                        onLongClick = { detailsItem = item }
                     )
                 }
             }
@@ -259,41 +283,45 @@ private fun dayTitle(day: CaptureTimeParser.Day?): String {
     }
 }
 
+/** Opens a phone photo/video that is not backed up yet in the phone's own viewer. */
+private fun openOnPhone(context: Context, uri: Uri, mime: String?, isVideo: Boolean) {
+    runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, mime ?: if (isVideo) "video/*" else "image/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GalleryTile(
-    row: GalleryGridRow,
+    item: GalleryItemUi,
     loadThumbnail: suspend (GalleryGridRow) -> String?,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
 ) {
-    val context = LocalContext.current
-    val path by produceState<String?>(initialValue = null, row.thumbnailFileId, row.thumbnailPath) {
-        value = loadThumbnail(row)
-    }
-    val label = stringResource(if (row.isVideo) R.string.gallery_video_label else R.string.gallery_photo_label, row.displayName)
+    val label = stringResource(if (item.isVideo) R.string.gallery_video_label else R.string.gallery_photo_label, item.displayName)
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(4.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClickLabel = stringResource(R.string.gallery_open), role = Role.Image, onClick = onClick)
-    ) {
-        val p = path
-        if (p != null) {
-            val request = remember(p) {
-                ImageRequest.Builder(context).data(File(p)).memoryCacheKey("gallery_$p").crossfade(true).build()
-            }
-            AsyncImage(model = request, contentDescription = label, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        } else {
-            Icon(
-                if (row.isVideo) Icons.Default.PlayCircle else Icons.Default.Image,
-                contentDescription = label,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(28.dp)
+            .combinedClickable(
+                onClickLabel = stringResource(R.string.gallery_open),
+                role = Role.Image,
+                onLongClickLabel = stringResource(R.string.gallery_details),
+                onLongClick = onLongClick,
+                onClick = onClick
             )
+    ) {
+        when (item) {
+            is GalleryItemUi.Cloud -> CloudThumb(item, label, loadThumbnail)
+            is GalleryItemUi.Local -> PhoneThumb(item.uri, item.isVideo, label, onFailed = {})
         }
-        if (row.isVideo || row.partCount > 1) {
+        val split = (item as? GalleryItemUi.Cloud)?.row?.partCount?.let { it > 1 } == true
+        if (item.isVideo || split) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -302,14 +330,103 @@ private fun GalleryTile(
                     .padding(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (row.isVideo) Icon(Icons.Default.PlayCircle, null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(18.dp))
-                if (row.partCount > 1) {
+                if (item.isVideo) Icon(Icons.Default.PlayCircle, null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(18.dp))
+                if (split) {
                     Spacer(Modifier.width(4.dp))
                     Icon(Icons.Default.Layers, null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(16.dp))
                 }
             }
         }
+        if (item is GalleryItemUi.Local) LocalBadge(item.row.status, Modifier.align(Alignment.TopEnd))
     }
+}
+
+/** Small corner badge on phone items that are not in the cloud yet. */
+@Composable
+private fun LocalBadge(status: String, modifier: Modifier) {
+    val (icon, tint) = when (status) {
+        GalleryStatus.UPLOADING -> Icons.Default.CloudUpload to Color.White
+        GalleryStatus.FAILED, GalleryStatus.BLOCKED_ORIGINAL -> Icons.Default.ErrorOutline to Color(0xFFFFB4AB)
+        else -> Icons.Default.CloudOff to Color.White
+    }
+    Box(
+        modifier = modifier
+            .padding(4.dp)
+            .size(20.dp)
+            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
+    }
+}
+
+/** Cloud item: the sharp copy on this phone when there is one, else Telegram's small preview. */
+@Composable
+private fun BoxScope.CloudThumb(item: GalleryItemUi.Cloud, label: String, loadThumbnail: suspend (GalleryGridRow) -> String?) {
+    var useLocal by remember(item.key) { mutableStateOf(item.localUri != null) }
+    val local = item.localUri
+    if (useLocal && local != null) {
+        PhoneThumb(local, item.isVideo, label, onFailed = { useLocal = false })
+        return
+    }
+    val row = item.row
+    val context = LocalContext.current
+    val path by produceState<String?>(initialValue = row.thumbnailPath?.takeIf { File(it).exists() }, row.thumbnailFileId, row.thumbnailPath) {
+        if (value == null) value = loadThumbnail(row)
+    }
+    val p = path
+    if (p != null) {
+        val request = remember(p) {
+            ImageRequest.Builder(context).data(File(p)).memoryCacheKey("gallery_$p").crossfade(true).build()
+        }
+        AsyncImage(model = request, contentDescription = label, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+    } else {
+        PlaceholderIcon(item.isVideo, label)
+    }
+}
+
+/** A photo/video on this phone: the system thumbnail (Android 10+) or a decoded preview. */
+@Composable
+private fun BoxScope.PhoneThumb(uri: Uri, isVideo: Boolean, label: String, onFailed: () -> Unit) {
+    val context = LocalContext.current
+    if (PhoneThumbnails.isSupported) {
+        val bitmap by produceState(initialValue = PhoneThumbnails.cached(uri), uri) {
+            if (value == null) {
+                value = PhoneThumbnails.load(context, uri)
+                if (value == null) onFailed()
+            }
+        }
+        val b = bitmap
+        if (b != null) {
+            val image = remember(b) { b.asImageBitmap() }
+            Image(bitmap = image, contentDescription = label, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        } else {
+            PlaceholderIcon(isVideo, label)
+        }
+    } else {
+        val request = remember(uri) {
+            ImageRequest.Builder(context).data(uri).memoryCacheKey("phone_$uri").crossfade(true).build()
+        }
+        AsyncImage(
+            model = request,
+            contentDescription = label,
+            contentScale = ContentScale.Crop,
+            onError = { onFailed() },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
+
+@Composable
+private fun BoxScope.PlaceholderIcon(isVideo: Boolean, label: String) {
+    Icon(
+        if (isVideo) Icons.Default.PlayCircle else Icons.Default.Image,
+        contentDescription = label,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier
+            .align(Alignment.Center)
+            .size(28.dp)
+    )
 }
 
 @Composable
@@ -373,23 +490,47 @@ private fun GalleryStatusCard(
             title = stringResource(R.string.gallery_status_waiting_wifi),
             text = pluralStringResource(R.plurals.gallery_waiting_count, waiting, waiting) + " · " + stringResource(R.string.gallery_status_waiting_wifi_text)
         )
+        GalleryPolicy.Overall.WAITING_FOR_MOBILE -> StatusCard(
+            icon = Icons.Default.SignalCellularAlt,
+            title = stringResource(R.string.gallery_status_waiting_mobile),
+            text = pluralStringResource(R.plurals.gallery_waiting_count, waiting, waiting) + " · " + stringResource(R.string.gallery_status_waiting_mobile_text)
+        )
+        GalleryPolicy.Overall.WAITING_FOR_CHARGING -> StatusCard(
+            icon = Icons.Default.BatteryChargingFull,
+            title = stringResource(R.string.gallery_status_waiting_charging),
+            text = pluralStringResource(R.plurals.gallery_waiting_count, waiting, waiting) + " · " + stringResource(R.string.gallery_status_waiting_charging_text)
+        )
         GalleryPolicy.Overall.OFFLINE -> StatusCard(
             icon = Icons.Default.CloudOff,
             title = stringResource(R.string.gallery_status_offline),
             text = pluralStringResource(R.plurals.gallery_waiting_count, waiting, waiting)
         )
-        GalleryPolicy.Overall.BACKING_UP -> StatusCard(
-            icon = Icons.Default.CloudUpload,
-            title = stringResource(R.string.gallery_status_backing_up),
-            text = listOfNotNull(header.currentName, pluralStringResource(R.plurals.gallery_waiting_count, waiting, waiting)).joinToString(" · "),
-            progress = header.currentProgress
-        )
+        GalleryPolicy.Overall.BACKING_UP -> {
+            val done = header.counts.done
+            val total = done + waiting
+            val line = when {
+                header.currentName != null -> listOfNotNull(
+                    header.currentName,
+                    "${(header.currentProgress * 100).toInt().coerceIn(0, 99)}%",
+                    header.speedBps.takeIf { it > 0L }?.let { stringResource(R.string.gallery_speed, Formatter.formatShortFileSize(LocalContext.current, it)) }
+                ).joinToString(" · ")
+                else -> stringResource(phaseText(header.phase))
+            }
+            StatusCard(
+                icon = Icons.Default.CloudUpload,
+                title = stringResource(R.string.gallery_progress_count, done, total),
+                text = line,
+                progress = if (header.currentName != null) header.currentProgress else null
+            )
+        }
         GalleryPolicy.Overall.PENDING -> StatusCard(
             icon = Icons.Default.Schedule,
             title = pluralStringResource(R.plurals.gallery_waiting_count, waiting, waiting),
-            text = stringResource(R.string.gallery_status_pending_text),
+            text = header.lastProblem?.let { stringResource(R.string.gallery_last_problem, stringResource(problemText(it))) + (header.lastError?.let { e -> " ($e)" } ?: "") }
+                ?: stringResource(R.string.gallery_status_pending_text),
             action = stringResource(R.string.gallery_back_up_now),
-            onAction = onBackUpNow
+            onAction = onBackUpNow,
+            warning = header.lastProblem != null
         )
         GalleryPolicy.Overall.FAILED -> StatusCard(
             icon = Icons.Default.ErrorOutline,
@@ -540,5 +681,93 @@ private fun RestoreDialog(state: GalleryViewModel.RestoreUi, onDismiss: () -> Un
             text = { Text(stringResource(R.string.gallery_restore_failed_text)) },
             confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } }
         )
+    }
+}
+
+/** What a running pass is doing, before the first file uploads. */
+internal fun phaseText(phase: GalleryPhase): Int = when (phase) {
+    GalleryPhase.CONNECTING -> R.string.gallery_phase_connecting
+    GalleryPhase.PREPARING -> R.string.gallery_phase_preparing
+    GalleryPhase.SCANNING -> R.string.gallery_phase_scanning
+    GalleryPhase.UPLOADING, GalleryPhase.IDLE -> R.string.gallery_status_backing_up
+}
+
+/** Plain-language reason why the last pass stopped. */
+internal fun problemText(stop: GalleryStopReason): Int = when (stop) {
+    GalleryStopReason.SIGNED_OUT -> R.string.gallery_problem_signed_out
+    GalleryStopReason.CHANNEL_UNAVAILABLE -> R.string.gallery_problem_channel
+    GalleryStopReason.ACCOUNT_NOT_ACTIVE -> R.string.gallery_problem_account
+    GalleryStopReason.NO_PERMISSION -> R.string.gallery_problem_permission
+    GalleryStopReason.WAITING_FOR_WIFI -> R.string.gallery_status_waiting_wifi
+    GalleryStopReason.WAITING_FOR_MOBILE -> R.string.gallery_status_waiting_mobile
+    GalleryStopReason.WAITING_FOR_CHARGING -> R.string.gallery_status_waiting_charging
+    GalleryStopReason.OFFLINE -> R.string.gallery_status_offline
+    GalleryStopReason.PAUSED -> R.string.gallery_status_paused
+    GalleryStopReason.NONE -> R.string.gallery_result_ok
+    GalleryStopReason.ERROR -> R.string.gallery_problem_error
+}
+
+/** Name, date and time taken, camera, phone, folder, size and backup state of one item. */
+@Composable
+private fun GalleryDetailsDialog(item: GalleryItemUi, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val rows = ArrayList<Pair<String, String>>()
+    when (item) {
+        is GalleryItemUi.Cloud -> {
+            val r = item.row
+            rows += stringResource(R.string.gallery_details_taken) to takenText(GalleryViewModel.captureOf(r))
+            r.cameraModel?.let { rows += stringResource(R.string.gallery_details_camera) to it }
+            r.folderName?.let { rows += stringResource(R.string.gallery_details_folder) to it }
+            rows += stringResource(R.string.gallery_details_size) to Formatter.formatFileSize(context, r.byteLength)
+            r.deviceModel?.let { rows += stringResource(R.string.gallery_details_device) to it }
+            rows += stringResource(R.string.gallery_details_status) to stringResource(R.string.gallery_state_backed_up)
+        }
+        is GalleryItemUi.Local -> {
+            val r = item.row
+            rows += stringResource(R.string.gallery_details_taken) to takenText(GalleryViewModel.captureOf(r))
+            rows += stringResource(R.string.gallery_details_folder) to r.bucketName
+            rows += stringResource(R.string.gallery_details_size) to Formatter.formatFileSize(context, r.sizeBytes)
+            val state = when (r.status) {
+                GalleryStatus.UPLOADING -> R.string.gallery_state_uploading
+                GalleryStatus.FAILED -> R.string.gallery_state_failed
+                GalleryStatus.BLOCKED_ORIGINAL -> R.string.gallery_state_blocked
+                GalleryStatus.SKIPPED -> R.string.gallery_state_skipped
+                else -> R.string.gallery_state_waiting
+            }
+            rows += stringResource(R.string.gallery_details_status) to stringResource(state) + (r.lastError?.takeIf { r.status == GalleryStatus.FAILED }?.let { " ($it)" } ?: "")
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(item.displayName, maxLines = 3, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                rows.forEach { (k, v) ->
+                    Column {
+                        Text(k, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(v, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } }
+    )
+}
+
+/** "Sat, 15 Jun 2024, 23:30" in the camera's local time when known (with its UTC offset), else the phone's. */
+@Composable
+private fun takenText(capture: CaptureTime): String {
+    if (!capture.isKnown) return stringResource(R.string.gallery_date_unknown)
+    val locale = Locale.getDefault()
+    return remember(capture, locale) {
+        val pattern = DateFormat.getBestDateTimePattern(locale, "EEEdMMMyyyy jmm")
+        val local = capture.localWallClockMs
+        val text = if (local != null) {
+            java.text.SimpleDateFormat(pattern, locale).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(java.util.Date(local))
+        } else {
+            java.text.SimpleDateFormat(pattern, locale).format(java.util.Date(capture.instantMs ?: 0L))
+        }
+        val offset = capture.offsetMinutes?.let { " (UTC" + CaptureTimeParser.formatOffset(it) + ")" } ?: ""
+        text + offset
     }
 }

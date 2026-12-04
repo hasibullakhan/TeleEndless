@@ -1,6 +1,9 @@
 package com.awd.teledrive.gallery
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -34,4 +37,16 @@ class GalleryNetwork @Inject constructor(
     }
 
     fun decide(wifiOnly: Boolean): GalleryPolicy.NetworkDecision = GalleryPolicy.decide(wifiOnly, current())
+
+    fun decide(mode: GalleryPolicy.NetworkMode): GalleryPolicy.NetworkDecision = GalleryPolicy.decide(mode, current())
+
+    /** True while the phone is plugged in (charging or full). */
+    fun isCharging(): Boolean = try {
+        val status = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val plugged = status?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+        val state = status?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        plugged != 0 || state == BatteryManager.BATTERY_STATUS_CHARGING || state == BatteryManager.BATTERY_STATUS_FULL
+    } catch (_: Exception) {
+        true
+    }
 }

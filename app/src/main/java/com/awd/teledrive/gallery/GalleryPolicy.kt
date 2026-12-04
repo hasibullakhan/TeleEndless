@@ -13,18 +13,59 @@ object GalleryPolicy {
         val cellular: Boolean
     )
 
-    enum class NetworkDecision { ALLOWED, WAIT_FOR_WIFI, OFFLINE }
+    enum class NetworkDecision { ALLOWED, WAIT_FOR_WIFI, WAIT_FOR_MOBILE, OFFLINE }
+
+    /** Which networks Gallery Backup may use (its own setting, separate from Folder Sync). */
+    enum class NetworkMode { WIFI_AND_MOBILE, WIFI_ONLY, MOBILE_ONLY }
 
     /**
      * "Wi-Fi only" means Wi-Fi (or a wired connection), never mobile data. An "unmetered" mobile
      * network is still mobile data, so the scheduler's UNMETERED constraint alone is not enough:
      * the active transport is checked as well. With Wi-Fi only off, any connected network is fine.
      */
-    fun decide(wifiOnly: Boolean, net: NetworkState): NetworkDecision {
+    fun decide(wifiOnly: Boolean, net: NetworkState): NetworkDecision =
+        decide(if (wifiOnly) NetworkMode.WIFI_ONLY else NetworkMode.WIFI_AND_MOBILE, net)
+
+    /** "Mobile data only" uploads only over a cellular network, never over Wi-Fi or Ethernet. */
+    fun decide(mode: NetworkMode, net: NetworkState): NetworkDecision {
         if (!net.connected) return NetworkDecision.OFFLINE
-        if (!wifiOnly) return NetworkDecision.ALLOWED
-        return if ((net.wifi || net.ethernet) && !net.cellular) NetworkDecision.ALLOWED else NetworkDecision.WAIT_FOR_WIFI
+        return when (mode) {
+            NetworkMode.WIFI_AND_MOBILE -> NetworkDecision.ALLOWED
+            NetworkMode.WIFI_ONLY ->
+                if ((net.wifi || net.ethernet) && !net.cellular) NetworkDecision.ALLOWED else NetworkDecision.WAIT_FOR_WIFI
+            NetworkMode.MOBILE_ONLY ->
+                if (net.cellular && !net.wifi && !net.ethernet) NetworkDecision.ALLOWED else NetworkDecision.WAIT_FOR_MOBILE
+        }
     }
+
+    /** Which kinds of media are backed up. */
+    enum class MediaTypes {
+        PHOTOS_AND_VIDEOS, PHOTOS_ONLY, VIDEOS_ONLY;
+
+        fun includes(isVideo: Boolean): Boolean = when (this) {
+            PHOTOS_AND_VIDEOS -> true
+            PHOTOS_ONLY -> !isVideo
+            VIDEOS_ONLY -> isVideo
+        }
+    }
+
+    /**
+     * True when an item is left out by the user's filters: a media type that is not backed up, or
+     * (with "only new photos and videos") something already on the phone before [onlyNewSinceSec].
+     * Skipped items are never deleted; changing the filters brings them back into the queue.
+     */
+    fun isSkipped(isVideo: Boolean, dateAddedSec: Long, types: MediaTypes, onlyNewSinceSec: Long): Boolean {
+        if (!types.includes(isVideo)) return true
+        return onlyNewSinceSec > 0L && dateAddedSec in 1 until onlyNewSinceSec
+    }
+
+    /** Upload speed in bytes per second from a moving window, or 0 when not known yet. */
+    fun speedBytesPerSec(bytesDelta: Long, millisDelta: Long): Long =
+        if (bytesDelta <= 0L || millisDelta <= 0L) 0L else bytesDelta * 1000L / millisDelta
+
+    /** Seconds left at [bytesPerSec], or null when it cannot be estimated. */
+    fun etaSeconds(remainingBytes: Long, bytesPerSec: Long): Long? =
+        if (remainingBytes <= 0L || bytesPerSec <= 0L) null else (remainingBytes + bytesPerSec - 1) / bytesPerSec
 
     enum class FolderMode { SELECTED, ALL }
 
@@ -73,6 +114,8 @@ object GalleryPolicy {
         NO_FOLDERS,
         SIGNED_OUT,
         WAITING_FOR_WIFI,
+        WAITING_FOR_MOBILE,
+        WAITING_FOR_CHARGING,
         OFFLINE,
         BACKING_UP,
         PENDING,
@@ -91,7 +134,9 @@ object GalleryPolicy {
         val isRunning: Boolean,
         val pendingCount: Int,
         val failedCount: Int,
-        val blockedOriginalCount: Int
+        val blockedOriginalCount: Int,
+        val chargingOnly: Boolean = false,
+        val charging: Boolean = true
     )
 
     fun overall(s: StatusInput): Overall = when {
@@ -103,7 +148,9 @@ object GalleryPolicy {
         !s.signedIn -> Overall.SIGNED_OUT
         s.isRunning -> Overall.BACKING_UP
         s.pendingCount > 0 && s.network == NetworkDecision.WAIT_FOR_WIFI -> Overall.WAITING_FOR_WIFI
+        s.pendingCount > 0 && s.network == NetworkDecision.WAIT_FOR_MOBILE -> Overall.WAITING_FOR_MOBILE
         s.pendingCount > 0 && s.network == NetworkDecision.OFFLINE -> Overall.OFFLINE
+        s.pendingCount > 0 && s.chargingOnly && !s.charging -> Overall.WAITING_FOR_CHARGING
         s.pendingCount > 0 -> Overall.PENDING
         s.failedCount > 0 -> Overall.FAILED
         else -> Overall.UP_TO_DATE

@@ -814,7 +814,8 @@ fun SettingsContent(
                     title = stringResource(R.string.backup_wifi_only),
                     subtitle = stringResource(R.string.backup_wifi_only_shared_desc),
                     checked = isBackupWifiOnly,
-                    enabled = uiState.isAutoBackupEnabled || galleryActive,
+                    // Gallery backup has its own network choice (in its settings).
+                    enabled = uiState.isAutoBackupEnabled,
                     accent = SettingsAccent.Blue,
                     onCheckedChange = onSetBackupWifiOnly
                 )

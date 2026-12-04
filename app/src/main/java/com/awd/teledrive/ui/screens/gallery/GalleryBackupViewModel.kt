@@ -2,6 +2,8 @@ package com.awd.teledrive.ui.screens.gallery
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.awd.teledrive.gallery.GalleryEngineState
+import com.awd.teledrive.gallery.GalleryLastRun
 import com.awd.teledrive.gallery.GalleryPolicy
 import com.awd.teledrive.gallery.GalleryQueueCounts
 import com.awd.teledrive.gallery.GalleryRepository
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -46,6 +49,18 @@ class GalleryBackupViewModel @Inject constructor(
     private val _wifiOnly = MutableStateFlow(repository.wifiOnly())
     val wifiOnly: StateFlow<Boolean> = _wifiOnly.asStateFlow()
 
+    /** Live state of the backup (current file, speed, phase). */
+    val engineState: StateFlow<GalleryEngineState> = repository.engineState
+
+    val lastBackupAt: StateFlow<Long> = repository.lastBackupAt
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+
+    private val _lastRun = MutableStateFlow(repository.lastRun())
+    val lastRun: StateFlow<GalleryLastRun> = _lastRun.asStateFlow()
+
+    private val _remainingBytes = MutableStateFlow(0L)
+    val remainingBytes: StateFlow<Long> = _remainingBytes.asStateFlow()
+
     // Draft used only while setup is not finished.
     private val _draftMode = MutableStateFlow(repository.settings.value.mode)
     val draftMode: StateFlow<GalleryPolicy.FolderMode> = _draftMode.asStateFlow()
@@ -57,6 +72,13 @@ class GalleryBackupViewModel @Inject constructor(
 
     init {
         refreshPermissions()
+        viewModelScope.launch {
+            while (true) {
+                _remainingBytes.value = repository.remainingBytes()
+                _lastRun.value = repository.lastRun()
+                delay(5_000L)
+            }
+        }
     }
 
     fun refreshPermissions() {
@@ -110,6 +132,13 @@ class GalleryBackupViewModel @Inject constructor(
     }
 
     fun setEnabled(enabled: Boolean) = repository.setEnabled(enabled)
+    fun setNetworkMode(mode: GalleryPolicy.NetworkMode) = repository.setNetworkMode(mode)
+    fun setChargingOnly(only: Boolean) = repository.setChargingOnly(only)
+    fun setMediaTypes(types: GalleryPolicy.MediaTypes) = repository.setMediaTypes(types)
+    fun setOnlyNew(only: Boolean) = repository.setOnlyNew(only)
+
+    /** The network choice in effect (the old shared Wi-Fi setting until one is picked here). */
+    fun networkMode(s: GallerySlotSettings): GalleryPolicy.NetworkMode = s.effectiveNetworkMode(repository.wifiOnly())
     fun retryFailed() = repository.retryFailed()
     fun backUpNow() = repository.backUpNow()
 }

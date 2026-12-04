@@ -13,6 +13,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,17 +32,39 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /** Why the last backup pass stopped early. */
-enum class GalleryStopReason { NONE, WAITING_FOR_WIFI, OFFLINE, SIGNED_OUT, NO_PERMISSION, PAUSED, ACCOUNT_NOT_ACTIVE, CHANNEL_UNAVAILABLE, ERROR }
+enum class GalleryStopReason {
+    NONE, WAITING_FOR_WIFI, WAITING_FOR_MOBILE, WAITING_FOR_CHARGING, OFFLINE, SIGNED_OUT, NO_PERMISSION,
+    PAUSED, ACCOUNT_NOT_ACTIVE, CHANNEL_UNAVAILABLE, ERROR;
+
+    companion object {
+        fun parse(name: String?): GalleryStopReason? = entries.firstOrNull { it.name == name }
+    }
+}
+
+/** What a running pass is doing right now (shown in the Gallery and its settings). */
+enum class GalleryPhase { IDLE, CONNECTING, PREPARING, SCANNING, UPLOADING }
 
 data class GalleryEngineState(
     val slot: String = "",
     val running: Boolean = false,
+    val phase: GalleryPhase = GalleryPhase.IDLE,
     val scanning: Boolean = false,
     val currentName: String? = null,
     val currentProgress: Float = 0f,
+    val currentBytes: Long = 0L,
+    val currentSize: Long = 0L,
+    /** Upload speed of the current file, bytes per second (0 = not known yet). */
+    val speedBps: Long = 0L,
+    val doneThisRun: Int = 0,
+    val failedThisRun: Int = 0,
     val lastStop: GalleryStopReason = GalleryStopReason.NONE,
+    /** Short technical reason of the last problem (for example "telegram:400 CHAT_WRITE_FORBIDDEN"). */
+    val lastError: String? = null,
     val lastRunAt: Long = 0L
 )
+
+/** The last finished pass of an account, kept across app restarts. */
+data class GalleryLastRun(val stop: GalleryStopReason?, val error: String?, val at: Long)
 
 /**
  * Gallery Backup: finds photos/videos in the chosen phone folders and uploads each original, byte
@@ -60,7 +83,8 @@ class GalleryBackupEngine @Inject constructor(
     private val metadata: GalleryMetadata,
     private val telegram: GalleryTelegram,
     private val network: GalleryNetwork,
-    private val autosyncManager: dagger.Lazy<AutosyncManager>
+    private val autosyncManager: dagger.Lazy<AutosyncManager>,
+    private val authRepository: dagger.Lazy<com.awd.teledrive.data.repository.AuthRepository>
 ) {
     companion object {
         private const val TAG = "GalleryBackup"
@@ -80,6 +104,15 @@ class GalleryBackupEngine @Inject constructor(
         private const val ABORT_OFFLINE = "offline"
         private const val ABORT_ACCOUNT = "account"
         private const val ABORT_PAUSED = "paused"
+        private const val ABORT_MOBILE = "mobile"
+        private const val ABORT_CHARGING = "charging"
+        private const val K_LAST_STOP = "status_last_stop"
+        private const val K_LAST_ERROR = "status_last_error"
+        private const val K_LAST_RUN_END = "status_last_run_end"
+        /** How long a pass waits for Telegram to finish signing in (cold start in the background). */
+        private const val AUTH_WAIT_MS = 45_000L
+        /** Short pause between two uploads, so thousands of files never flood Telegram or the phone. */
+        private const val ITEM_PAUSE_MS = 250L
     }
 
     private val runLocks = ConcurrentHashMap<String, Mutex>()
@@ -106,20 +139,42 @@ class GalleryBackupEngine @Inject constructor(
         return true
     }
 
+    /** The last finished pass of [slot] (survives app restarts). */
+    fun lastRun(slot: String): GalleryLastRun {
+        val s = clean(slot)
+        return GalleryLastRun(
+            stop = GalleryStopReason.parse(settingsStore.getString(s, K_LAST_STOP)),
+            error = settingsStore.getString(s, K_LAST_ERROR),
+            at = settingsStore.getLong(s, K_LAST_RUN_END)
+        )
+    }
+
+    private fun setPhase(phase: GalleryPhase) = _state.update { it.copy(phase = phase) }
+
+    private fun noteError(error: String?) {
+        if (error != null) _state.update { it.copy(lastError = error) }
+    }
+
     /**
      * Runs one backup pass for [slot]. Returns why it stopped. [beforeUpload] is called once,
      * just before the first upload (the worker shows its notification there).
+     * While another pass of the same account runs: with [waitIfBusy] this call waits for it and then
+     * runs its own pass; otherwise it only asks the running pass to go round once more.
      */
-    suspend fun run(slot: String, beforeUpload: suspend () -> Unit = {}): GalleryStopReason = withContext(Dispatchers.IO) {
+    suspend fun run(slot: String, waitIfBusy: Boolean = false, beforeUpload: suspend () -> Unit = {}): GalleryStopReason = withContext(Dispatchers.IO) {
         val s = clean(slot)
         val mutex = lock(runLocks, s)
         if (!mutex.tryLock()) {
-            rerun.getOrPut(s) { AtomicBoolean(false) }.set(true)
-            return@withContext GalleryStopReason.NONE
+            if (!waitIfBusy) {
+                rerun.getOrPut(s) { AtomicBoolean(false) }.set(true)
+                return@withContext GalleryStopReason.NONE
+            }
+            runCatching { beforeUpload() }
+            mutex.lock()
         }
         var result = GalleryStopReason.NONE
         try {
-            _state.update { GalleryEngineState(slot = s, running = true, lastRunAt = it.lastRunAt) }
+            _state.update { GalleryEngineState(slot = s, running = true, phase = GalleryPhase.CONNECTING, lastRunAt = it.lastRunAt) }
             var notified = false
             val notifyOnce: suspend () -> Unit = {
                 if (!notified) {
@@ -135,28 +190,47 @@ class GalleryBackupEngine @Inject constructor(
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Backup pass failed: ${e.javaClass.simpleName}")
+            noteError("error:${e.javaClass.simpleName}" + (e.message?.let { ": " + it.take(80) } ?: ""))
             result = GalleryStopReason.ERROR
         } finally {
-            _state.update { it.copy(slot = s, running = false, scanning = false, currentName = null, currentProgress = 0f, lastRunAt = System.currentTimeMillis()) }
+            _state.update {
+                it.copy(slot = s, running = false, phase = GalleryPhase.IDLE, scanning = false, currentName = null, currentProgress = 0f,
+                    currentBytes = 0L, currentSize = 0L, speedBps = 0L, lastRunAt = System.currentTimeMillis())
+            }
             mutex.unlock()
         }
-        _state.update { it.copy(lastStop = result) }
+        val error = _state.value.lastError.takeIf { result != GalleryStopReason.NONE || _state.value.failedThisRun > 0 }
+        _state.update { it.copy(lastStop = result, lastError = error) }
+        settingsStore.putString(s, K_LAST_STOP, result.name)
+        settingsStore.putString(s, K_LAST_ERROR, error)
+        settingsStore.putLong(s, K_LAST_RUN_END, System.currentTimeMillis())
         result
     }
 
     private suspend fun pass(slot: String, beforeUpload: suspend () -> Unit): GalleryStopReason {
+        setPhase(GalleryPhase.CONNECTING)
         var settings = settingsStore.read(slot)
         if (!settings.setupDone) return GalleryStopReason.PAUSED
+        // A background start in a fresh process: make sure Telegram gets its parameters and the
+        // open account is known before anything is checked.
+        runCatching { authRepository.get() }
         // Uploads use the account that is open in the app; other accounts wait their turn.
         if (settingsStore.activeSlot != slot) return GalleryStopReason.ACCOUNT_NOT_ACTIVE
-        if (!telegram.isAuthorized(slot)) return GalleryStopReason.SIGNED_OUT
+        if (!waitUntilAuthorized(slot)) {
+            noteError("telegram:not_signed_in")
+            return GalleryStopReason.SIGNED_OUT
+        }
 
+        setPhase(GalleryPhase.PREPARING)
         val chatId = ensureChannel(slot, create = settings.enabled) ?: return if (settings.enabled) GalleryStopReason.CHANNEL_UNAVAILABLE else GalleryStopReason.PAUSED
-        refreshIndex(slot, chatId, force = false, cleanupStalePending = true)
+        runCatching { refreshIndex(slot, chatId, force = false, cleanupStalePending = true) }
+            .onFailure { if (it is CancellationException) throw it }
         if (!settings.enabled) return GalleryStopReason.PAUSED
         if (mediaStore.mediaAccess() == MediaAccess.NONE) return GalleryStopReason.NO_PERMISSION
 
+        setPhase(GalleryPhase.SCANNING)
         scan(slot, force = false)
+        applyFilters(slot)
         reconcileUploading(slot, chatId)
 
         val dao = dao(slot)
@@ -173,20 +247,73 @@ class GalleryBackupEngine @Inject constructor(
                 }
             }
             if (batch.isEmpty()) return GalleryStopReason.NONE
-            when (network.decide(wifiOnly())) {
-                GalleryPolicy.NetworkDecision.WAIT_FOR_WIFI -> return GalleryStopReason.WAITING_FOR_WIFI
-                GalleryPolicy.NetworkDecision.OFFLINE -> return GalleryStopReason.OFFLINE
-                GalleryPolicy.NetworkDecision.ALLOWED -> Unit
-            }
+            conditionStop(settings)?.let { return it }
             beforeUpload()
+            setPhase(GalleryPhase.UPLOADING)
             for (row in batch) {
                 val stop = processItem(slot, chatId, row)
                 if (stop != GalleryStopReason.NONE) return stop
+                delay(ITEM_PAUSE_MS)
             }
         }
     }
 
-    private fun wifiOnly(): Boolean = autosyncManager.get().globalSettings.value.wifiOnly
+    private fun sharedWifiOnly(): Boolean = runCatching { autosyncManager.get().globalSettings.value.wifiOnly }.getOrDefault(true)
+
+    /** The networks this account's Gallery Backup may use right now. */
+    fun networkMode(slot: String): GalleryPolicy.NetworkMode = settingsStore.read(clean(slot)).effectiveNetworkMode(sharedWifiOnly())
+
+    @Volatile private var chargingCache: Pair<Long, Boolean> = 0L to true
+
+    private fun isCharging(): Boolean {
+        val now = System.currentTimeMillis()
+        val cached = chargingCache
+        if (now - cached.first < 10_000L) return cached.second
+        return network.isCharging().also { chargingCache = now to it }
+    }
+
+    /** Network and charging rules: why uploads must wait now, or null when they may go on. */
+    private fun conditionStop(settings: GallerySlotSettings): GalleryStopReason? {
+        when (network.decide(settings.effectiveNetworkMode(sharedWifiOnly()))) {
+            GalleryPolicy.NetworkDecision.WAIT_FOR_WIFI -> return GalleryStopReason.WAITING_FOR_WIFI
+            GalleryPolicy.NetworkDecision.WAIT_FOR_MOBILE -> return GalleryStopReason.WAITING_FOR_MOBILE
+            GalleryPolicy.NetworkDecision.OFFLINE -> return GalleryStopReason.OFFLINE
+            GalleryPolicy.NetworkDecision.ALLOWED -> Unit
+        }
+        if (settings.chargingOnly && !isCharging()) return GalleryStopReason.WAITING_FOR_CHARGING
+        return null
+    }
+
+    /**
+     * Waits (up to [AUTH_WAIT_MS]) until Telegram is signed in. In a process started in the
+     * background TDLib first needs its parameters, which can take a few seconds.
+     */
+    private suspend fun waitUntilAuthorized(slot: String): Boolean {
+        val deadline = System.currentTimeMillis() + AUTH_WAIT_MS
+        while (true) {
+            when (telegram.authorizationState(slot)) {
+                is TdApi.AuthorizationStateReady -> return true
+                // Still starting (or restarting): keep waiting.
+                null, is TdApi.AuthorizationStateWaitTdlibParameters, is TdApi.AuthorizationStateClosing, is TdApi.AuthorizationStateClosed -> Unit
+                // Waiting for a phone number, code or password: really signed out.
+                else -> return false
+            }
+            if (System.currentTimeMillis() > deadline) return false
+            delay(1_000L)
+        }
+    }
+
+    /** Puts items left out by the media-type and "only new" filters aside, and brings back the rest. */
+    suspend fun applyFilters(slot: String) {
+        val s = clean(slot)
+        val settings = settingsStore.read(s)
+        val dao = dao(s)
+        val now = System.currentTimeMillis()
+        val photos = settings.mediaTypes.includes(false)
+        val videos = settings.mediaTypes.includes(true)
+        dao.unskipIncluded(photos, videos, settings.onlyNewSinceSec, now)
+        dao.skipFiltered(photos, videos, settings.onlyNewSinceSec, now)
+    }
 
     // ---- Gallery channel ------------------------------------------------------------------------
 
@@ -197,7 +324,17 @@ class GalleryBackupEngine @Inject constructor(
     suspend fun ensureChannel(slot: String, create: Boolean): Long? {
         val s = clean(slot)
         val stored = settingsStore.read(s).galleryChatId
-        if (stored != 0L && telegram.isGalleryChannel(s, stored)) return stored
+        if (stored != 0L) {
+            when (telegram.checkGalleryChannel(s, stored)) {
+                GalleryTelegram.ChannelCheck.OK -> return stored
+                // No answer now: never look for (or create) another channel because of a slow network.
+                GalleryTelegram.ChannelCheck.UNKNOWN -> {
+                    noteError("channel:no_answer")
+                    return null
+                }
+                GalleryTelegram.ChannelCheck.GONE -> Unit
+            }
+        }
         val found = telegram.findExistingGalleryChannel(s)
         val existing = found.getOrNull()
         if (existing != null) {
@@ -205,10 +342,19 @@ class GalleryBackupEngine @Inject constructor(
             return existing
         }
         // Never create a second channel when the chat list could not be read.
-        if (found.isFailure || !create) return null
-        val created = telegram.createGalleryChannel(s) ?: return null
-        settingsStore.update(s) { it.copy(galleryChatId = created) }
-        return created
+        if (found.isFailure) {
+            noteError("channel:chat_list_unavailable")
+            return null
+        }
+        if (!create) return null
+        val created = telegram.createGalleryChannel(s)
+        val id = created.getOrNull()
+        if (id == null) {
+            noteError("channel:create_failed " + (created.exceptionOrNull()?.message ?: "").take(80))
+            return null
+        }
+        settingsStore.update(s) { it.copy(galleryChatId = id) }
+        return id
     }
 
     // ---- cloud index ----------------------------------------------------------------------------
@@ -294,7 +440,10 @@ class GalleryBackupEngine @Inject constructor(
             partCount = tag.partCount,
             groupId = tag.groupId,
             uploadedAt = m.date.toLong() * 1000L,
-            lastSeenRefresh = refreshId
+            lastSeenRefresh = refreshId,
+            cameraModel = tag.camera,
+            deviceModel = tag.device,
+            folderName = tag.folder
         )
     }
 
@@ -386,6 +535,7 @@ class GalleryBackupEngine @Inject constructor(
                 }
             }
             if (okVolumes.size == volumes.size) settingsStore.putLong(s, K_SCAN_SINCE_SEC, now / 1000 - 10)
+            applyFilters(s)
             true
         } finally {
             _state.update { if (it.slot == s) it.copy(scanning = false) else it }
@@ -456,7 +606,7 @@ class GalleryBackupEngine @Inject constructor(
             return fail(dao, row, "no_space", null)
         }
         val stage = File(root, sha1(row.sourceKey)).apply { deleteRecursively(); mkdirs() }
-        _state.update { it.copy(currentName = item.displayName, currentProgress = 0f) }
+        _state.update { it.copy(currentName = item.displayName, currentProgress = 0f, currentBytes = 0L, currentSize = item.sizeBytes, speedBps = 0L) }
         activeUploadSlot = slot
         try {
             // 1. Copy the original byte for byte, hashing it on the way.
@@ -484,6 +634,8 @@ class GalleryBackupEngine @Inject constructor(
             // 3. Capture date and preview (from the copy, never from upload time).
             val single = staged.parts.size == 1
             val capture = metadata.readCapture(item, if (single) staged.parts[0] else null)
+            val camera = metadata.readCamera(item, if (single) staged.parts[0] else null)
+            val device = GalleryMetadata.thisDevice()
             val thumbFile = File(stage, "thumb.jpg")
             val thumbSize = metadata.makeThumbnail(item, if (single) staged.parts[0] else null, thumbFile)
             val thumb = thumbSize?.let { (w, h) -> TdApi.InputThumbnail(TdApi.InputFileLocal(thumbFile.absolutePath), w, h) }
@@ -498,6 +650,8 @@ class GalleryBackupEngine @Inject constructor(
             val ids = LongArray(n)
             val alreadyThere = if (groupId != null) dao.getGroupParts(chatId, groupId).filter { it.sha256 == staged.sha256 && it.partCount == n }.associateBy { it.partIndex } else emptyMap()
             var doneBytes = 0L
+            var speedAt = System.currentTimeMillis()
+            var speedBytes = 0L
             for (i in 0 until n) {
                 val part = staged.parts[i]
                 alreadyThere[i]?.let {
@@ -513,7 +667,10 @@ class GalleryBackupEngine @Inject constructor(
                     fileModifiedMs = item.dateModifiedSec.takeIf { it > 0L }?.times(1000L),
                     partIndex = i,
                     partCount = n,
-                    groupId = groupId
+                    groupId = groupId,
+                    camera = camera,
+                    device = device,
+                    folder = item.bucketName.takeIf { it.isNotBlank() }
                 )
                 val base = doneBytes
                 val msg = telegram.uploadDocument(
@@ -523,8 +680,18 @@ class GalleryBackupEngine @Inject constructor(
                     thumbnail = if (i == 0) thumb else null,
                     caption = GalleryTag.buildCaption(item.displayName, tag),
                     onProgress = { bytes ->
-                        val frac = if (staged.length > 0) ((base + bytes).toFloat() / staged.length).coerceIn(0f, 0.99f) else 0f
-                        _state.update { it.copy(currentProgress = frac) }
+                        val total = base + bytes
+                        val frac = if (staged.length > 0) (total.toFloat() / staged.length).coerceIn(0f, 0.99f) else 0f
+                        val now2 = System.currentTimeMillis()
+                        val speed = if (now2 - speedAt >= 1_000L) {
+                            GalleryPolicy.speedBytesPerSec(total - speedBytes, now2 - speedAt).also {
+                                speedAt = now2
+                                speedBytes = total
+                            }
+                        } else -1L
+                        _state.update { st ->
+                            st.copy(currentProgress = frac, currentBytes = total, currentSize = staged.length, speedBps = if (speed >= 0L) speed else st.speedBps)
+                        }
                     },
                     shouldAbort = { abortReason(slot) }
                 )
@@ -546,6 +713,7 @@ class GalleryBackupEngine @Inject constructor(
                     updatedAt = System.currentTimeMillis()
                 )
             )
+            _state.update { it.copy(doneThisRun = it.doneThisRun + 1) }
             return GalleryStopReason.NONE
         } catch (e: GalleryTelegram.UploadAborted) {
             // Paused, account switched or Wi-Fi lost: back to the queue without counting a failure.
@@ -554,13 +722,15 @@ class GalleryBackupEngine @Inject constructor(
             }
             return when (e.reason) {
                 ABORT_WIFI -> GalleryStopReason.WAITING_FOR_WIFI
+                ABORT_MOBILE -> GalleryStopReason.WAITING_FOR_MOBILE
+                ABORT_CHARGING -> GalleryStopReason.WAITING_FOR_CHARGING
                 ABORT_OFFLINE -> GalleryStopReason.OFFLINE
                 ABORT_ACCOUNT -> GalleryStopReason.ACCOUNT_NOT_ACTIVE
                 else -> GalleryStopReason.PAUSED
             }
         } catch (e: GalleryTelegram.TelegramError) {
             val current = dao.getQueueItem(row.sourceKey) ?: row
-            return fail(dao, current, "telegram:${e.code}", e.retryAfterSec)
+            return fail(dao, current, "telegram:${e.code} ${e.message.orEmpty().take(80)}".trim(), e.retryAfterSec)
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
                 dao.getQueueItem(row.sourceKey)?.let { if (it.status == GalleryStatus.UPLOADING) dao.upsertQueue(it.copy(status = GalleryStatus.PENDING, updatedAt = System.currentTimeMillis())) }
@@ -568,27 +738,32 @@ class GalleryBackupEngine @Inject constructor(
             throw e
         } catch (e: Exception) {
             val current = dao.getQueueItem(row.sourceKey) ?: row
-            return fail(dao, current, "error:${e.javaClass.simpleName}", null)
+            return fail(dao, current, "error:${e.javaClass.simpleName}" + (e.message?.let { ": " + it.take(60) } ?: ""), null)
         } finally {
             activeUploadSlot = null
             stage.deleteRecursively()
-            _state.update { it.copy(currentName = null, currentProgress = 0f) }
+            _state.update { it.copy(currentName = null, currentProgress = 0f, currentBytes = 0L, currentSize = 0L, speedBps = 0L) }
         }
     }
 
 
     /** Checked about twice a second during an upload. */
     private fun abortReason(slot: String): String? {
-        if (!settingsStore.read(slot).enabled) return ABORT_PAUSED
+        val settings = settingsStore.read(slot)
+        if (!settings.enabled) return ABORT_PAUSED
         if (settingsStore.activeSlot != slot) return ABORT_ACCOUNT
-        return when (network.decide(wifiOnly())) {
-            GalleryPolicy.NetworkDecision.ALLOWED -> null
-            GalleryPolicy.NetworkDecision.WAIT_FOR_WIFI -> ABORT_WIFI
-            GalleryPolicy.NetworkDecision.OFFLINE -> ABORT_OFFLINE
+        return when (conditionStop(settings)) {
+            null -> null
+            GalleryStopReason.WAITING_FOR_WIFI -> ABORT_WIFI
+            GalleryStopReason.WAITING_FOR_MOBILE -> ABORT_MOBILE
+            GalleryStopReason.WAITING_FOR_CHARGING -> ABORT_CHARGING
+            else -> ABORT_OFFLINE
         }
     }
 
     private suspend fun fail(dao: GalleryDao, row: GalleryQueueEntity, error: String, retryAfterSec: Int?): GalleryStopReason {
+        Log.w(TAG, "Item failed: $error")
+        _state.update { it.copy(failedThisRun = it.failedThisRun + 1, lastError = error) }
         val attempts = row.attempts + 1
         val wait = maxOf(GalleryPolicy.retryDelayMs(attempts), (retryAfterSec ?: 0) * 1000L)
         dao.upsertQueue(
