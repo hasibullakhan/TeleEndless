@@ -1,5 +1,7 @@
 package com.awd.teledrive.ui.navigation
 
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
@@ -151,7 +153,7 @@ fun NavGraph(navController: NavHostController) {
     val bottomNavScreens = listOf(Screen.Home, Screen.Gallery, Screen.Starred)
     // The bottom bar hides while the keyboard is open, so the screen keeps its room for typing.
     @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-    val imeVisible = androidx.compose.foundation.layout.WindowInsets.isImeVisible
+    val imeVisible = WindowInsets.isImeVisible
     val shouldShowBottomBar = currentRoute in bottomNavScreens.map { it.route } && currentRoute != Screen.SecureStorage.route && !imeVisible
 
     Scaffold(
