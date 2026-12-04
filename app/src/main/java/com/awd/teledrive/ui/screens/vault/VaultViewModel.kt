@@ -3,6 +3,8 @@ package com.awd.teledrive.ui.screens.vault
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.awd.teledrive.ui.screens.home.FilterType
+import com.awd.teledrive.ui.screens.home.SortOrder
 import com.awd.teledrive.vault.SetupDraft
 import com.awd.teledrive.vault.SetupResult
 import com.awd.teledrive.vault.UnlockResult
@@ -21,7 +23,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-enum class VaultSort { DATE, NAME, SIZE }
+/** Files and folders inside one folder of the Vault, with what each folder holds (count and size). */
+data class VaultFolderStats(val files: Int, val bytes: Long)
 
 /** What the unlock screen shows under the password field. */
 sealed interface UnlockMessage {
@@ -51,8 +54,17 @@ class VaultViewModel @Inject constructor(
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
 
-    private val _sort = MutableStateFlow(VaultSort.DATE)
-    val sort: StateFlow<VaultSort> = _sort.asStateFlow()
+    private val _sort = MutableStateFlow(SortOrder.DATE)
+    val sort: StateFlow<SortOrder> = _sort.asStateFlow()
+
+    private val _ascending = MutableStateFlow(false)
+    val ascending: StateFlow<Boolean> = _ascending.asStateFlow()
+
+    private val _filter = MutableStateFlow(FilterType.ALL)
+    val filter: StateFlow<FilterType> = _filter.asStateFlow()
+
+    private val _searchOpen = MutableStateFlow(false)
+    val searchOpen: StateFlow<Boolean> = _searchOpen.asStateFlow()
 
     private val _grid = MutableStateFlow(true)
     val grid: StateFlow<Boolean> = _grid.asStateFlow()
@@ -66,23 +78,60 @@ class VaultViewModel @Inject constructor(
     private val _showSettings = MutableStateFlow(false)
     val showSettings: StateFlow<Boolean> = _showSettings.asStateFlow()
 
-    val visible: StateFlow<List<VaultEntry>> = combine(manager.entries, _folderId, _query, _sort) { all, folder, q, sort ->
+    private data class ViewSettings(val sort: SortOrder, val ascending: Boolean, val filter: FilterType)
+
+    private val viewSettings = combine(_sort, _ascending, _filter) { sort, asc, filter -> ViewSettings(sort, asc, filter) }
+
+    /** What the open folder shows, sorted and filtered the same way as the Drive (Home) screen. */
+    val visible: StateFlow<List<VaultEntry>> = combine(manager.entries, _folderId, _query, viewSettings) { all, folder, q, view ->
         val base = if (q.isBlank()) {
             VaultTree.children(all, folder)
         } else {
             val needle = q.trim()
             all.filter { VaultTree.isLive(it, all) && it.name.contains(needle, ignoreCase = true) }
         }
-        val folders = base.filterIsInstance<VaultEntry.Folder>().sortedBy { it.name.lowercase() }
-        val files = base.filterIsInstance<VaultEntry.File>().let { list ->
-            when (sort) {
-                VaultSort.NAME -> list.sortedBy { it.name.lowercase() }
-                VaultSort.SIZE -> list.sortedByDescending { it.size }
-                VaultSort.DATE -> list.sortedByDescending { it.created }
+        val filtered = when (view.filter) {
+            FilterType.ALL -> base
+            FilterType.PHOTOS -> base.filter { it is VaultEntry.File && it.isImage }
+            FilterType.VIDEOS -> base.filter { it is VaultEntry.File && it.isVideo }
+            FilterType.AUDIO -> base.filter { it is VaultEntry.File && it.isAudio }
+            FilterType.DOCUMENTS -> base.filter { it is VaultEntry.File && !it.isImage && !it.isVideo && !it.isAudio && !it.isApk() }
+            FilterType.APKS -> base.filter { it is VaultEntry.File && it.isApk() }
+        }
+        val stats = folderStatsOf(all)
+        val folders = filtered.filterIsInstance<VaultEntry.Folder>().let { list ->
+            val sorted = when (view.sort) {
+                SortOrder.NAME -> list.sortedBy { it.name.lowercase() }
+                SortOrder.SIZE -> list.sortedBy { stats[it.id]?.bytes ?: 0L }
+                SortOrder.DATE -> list.sortedBy { it.created }
             }
+            if (view.ascending) sorted else sorted.reversed()
+        }
+        val files = filtered.filterIsInstance<VaultEntry.File>().let { list ->
+            val sorted = when (view.sort) {
+                SortOrder.NAME -> list.sortedBy { it.name.lowercase() }
+                SortOrder.SIZE -> list.sortedBy { it.size }
+                SortOrder.DATE -> list.sortedBy { it.created }
+            }
+            if (view.ascending) sorted else sorted.reversed()
         }
         folders + files
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Files and total size inside every folder (sub-folders included, trash not counted). */
+    val folderStats: StateFlow<Map<String, VaultFolderStats>> = manager.entries
+        .let { flow -> combine(flow, _folderId) { all, _ -> folderStatsOf(all) } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    private fun folderStatsOf(all: List<VaultEntry>): Map<String, VaultFolderStats> {
+        val out = HashMap<String, VaultFolderStats>()
+        all.filterIsInstance<VaultEntry.Folder>().forEach { folder ->
+            if (!VaultTree.isLive(folder, all)) return@forEach
+            val files = VaultTree.descendants(all, folder.id).filterIsInstance<VaultEntry.File>().filter { !it.isTrashed }
+            out[folder.id] = VaultFolderStats(files.size, files.sumOf { it.size })
+        }
+        return out
+    }
 
     val trash: StateFlow<List<VaultEntry>> = manager.entries
         .let { flow -> combine(flow, _showTrash) { all, _ -> VaultTree.trashRoots(all) } }
@@ -90,6 +139,7 @@ class VaultViewModel @Inject constructor(
 
     fun openFolder(id: String) {
         _folderId.value = id
+        _searchOpen.value = false
         _query.value = ""
         _selection.value = emptySet()
     }
@@ -100,8 +150,9 @@ class VaultViewModel @Inject constructor(
             _selection.value = emptySet()
             return true
         }
-        if (_query.value.isNotEmpty()) {
+        if (_searchOpen.value || _query.value.isNotEmpty()) {
             _query.value = ""
+            _searchOpen.value = false
             return true
         }
         if (_showSettings.value) {
@@ -120,7 +171,13 @@ class VaultViewModel @Inject constructor(
     }
 
     fun setQuery(q: String) { _query.value = q }
-    fun setSort(s: VaultSort) { _sort.value = s }
+    fun setSort(s: SortOrder) { _sort.value = s }
+    fun toggleAscending() { _ascending.update { !it } }
+    fun setFilter(f: FilterType) { _filter.value = f }
+    fun setSearchOpen(open: Boolean) {
+        _searchOpen.value = open
+        if (!open) _query.value = ""
+    }
     fun toggleGrid() { _grid.update { !it } }
     fun setShowTrash(show: Boolean) { _showTrash.value = show; _selection.value = emptySet() }
     fun setShowSettings(show: Boolean) { _showSettings.value = show }
@@ -158,6 +215,7 @@ class VaultViewModel @Inject constructor(
         manager.lock()
         _folderId.value = VaultTree.ROOT
         _query.value = ""
+        _searchOpen.value = false
         _selection.value = emptySet()
         _showTrash.value = false
         _showSettings.value = false
@@ -304,6 +362,17 @@ class VaultViewModel @Inject constructor(
         val items = selectedEntries()
         _selection.value = emptySet()
         viewModelScope.launch { manager.moveToTrash(items) }
+    }
+
+    /** Move these items (from a card's menu or the selection) into [target]. */
+    fun move(items: List<VaultEntry>, target: String) {
+        _selection.value = emptySet()
+        if (items.isNotEmpty()) viewModelScope.launch { manager.move(items, target) }
+    }
+
+    fun trash(items: List<VaultEntry>) {
+        _selection.value = emptySet()
+        if (items.isNotEmpty()) viewModelScope.launch { manager.moveToTrash(items) }
     }
 
     fun restore(items: List<VaultEntry>) {

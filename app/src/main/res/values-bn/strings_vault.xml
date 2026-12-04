@@ -133,4 +133,16 @@
     <string name="vault_notice_key_file_invalid">এটা ঠিক Vault key ফাইল না</string>
     <string name="vault_notice_already_exists">ভল্ট আগে থেকেই আছে</string>
     <string name="vault_screenshot_warning">স্ক্রিনশট নিলে বা ছবি সেভ করলে শুধু নিজের কাছে রাখ। কাউকে পাঠাবি না, কোথাও পোস্ট করবি না।</string>
+    <string name="vault_folders_count">ফোল্ডার (%1$d)</string>
+    <string name="vault_files_count">ফাইল (%1$d)</string>
+    <string name="vault_files_size">%1$dটা ফাইল • %2$s</string>
+    <string name="vault_open">খোল</string>
+    <string name="vault_move_to_trash">ট্র্যাশে সরাও</string>
+    <string name="vault_photos_videos">ছবি ও ভিডিও</string>
+    <string name="vault_uploading_name">আপলোড হচ্ছে: %1$s</string>
+    <string name="vault_more_count"> (+আরও %1$dটা)</string>
+    <string name="vault_banner_progress">%1$d%% • %2$s</string>
+    <string name="vault_uploads_failed">%1$dটা আপলোড হয়নি। আবার চেষ্টা করতে ট্যাপ কর</string>
+    <string name="vault_uploads_summary">%1$dটা শেষ • %2$dটা বাকি • %3$dটা ব্যর্থ</string>
+    <string name="vault_no_uploads">এখনো কোনো আপলোড নেই</string>
 </resources>

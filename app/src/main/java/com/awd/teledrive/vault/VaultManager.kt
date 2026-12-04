@@ -64,8 +64,26 @@ data class VaultTransfer(
     val totalBytes: Long,
     val doneBytes: Long,
     val phase: TransferPhase,
-    val error: VaultNotice? = null
-)
+    val error: VaultNotice? = null,
+    /** Folder the file goes into, so the folder can show it while it is on its way. */
+    val folderId: String = "0",
+    val mime: String = ""
+) {
+    val isActive: Boolean get() = phase == TransferPhase.QUEUED || phase == TransferPhase.ENCRYPTING || phase == TransferPhase.UPLOADING
+
+    /** 0..1 over the whole job: locking on the phone is the first 10 %, sending the other 90 %. */
+    val progress: Float
+        get() {
+            val part = if (totalBytes > 0) (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
+            return when (phase) {
+                TransferPhase.QUEUED -> 0f
+                TransferPhase.ENCRYPTING -> part * 0.1f
+                TransferPhase.UPLOADING -> 0.1f + part * 0.9f
+                TransferPhase.DONE -> 1f
+                else -> 0f
+            }
+        }
+}
 
 enum class VaultNotice {
     OFFLINE_LIST, UPLOAD_FAILED, TOO_BIG, NO_SPACE, ACTION_FAILED, OPEN_FAILED, EXPORT_DONE, EXPORT_FAILED,
@@ -93,6 +111,7 @@ class VaultManager @Inject constructor(
         private const val TAG = "VaultManager"
         /** Telegram's file limit is 2 GB for normal accounts; leave room for the encryption overhead. */
         const val MAX_FILE_BYTES = 2_000_000_000L
+        private const val UPLOAD_WORKERS = 3
         private const val UPLOAD_DIR = "vault_up"
     }
 
@@ -126,21 +145,26 @@ class VaultManager @Inject constructor(
     private class UploadJob(val transferId: String, val uri: Uri, val folderId: String, val slot: String)
 
     private val uploadQueue = Channel<UploadJob>(Channel.UNLIMITED)
+    /** Jobs by transfer id, kept so a failed or cancelled upload can be tried again. */
+    private val jobs = ConcurrentHashMap<String, UploadJob>()
 
     init {
         // Leftovers of a killed app: decrypted temp files and half-made uploads.
         session.deleteTempFiles()
         try { File(context.cacheDir, UPLOAD_DIR).deleteRecursively() } catch (_: Exception) {}
 
-        scope.launch {
-            for (job in uploadQueue) {
-                try {
-                    processUpload(job)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "upload crashed: ${e.message}")
-                    setTransfer(job.transferId) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
+        // A few files go up at the same time (like the Drive uploads); Telegram shares the bandwidth.
+        repeat(UPLOAD_WORKERS) {
+            scope.launch {
+                for (job in uploadQueue) {
+                    try {
+                        processUpload(job)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "upload crashed: ${e.message}")
+                        setTransfer(job.transferId) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
+                    }
                 }
             }
         }
@@ -712,8 +736,10 @@ class VaultManager @Inject constructor(
         for (uri in uris) {
             val info = describe(uri)
             val id = VaultMeta.newId()
-            _transfers.update { it + VaultTransfer(id, info.name, info.size.coerceAtLeast(0), 0, TransferPhase.QUEUED) }
-            uploadQueue.trySend(UploadJob(id, uri, folderId, slot))
+            _transfers.update { it + VaultTransfer(id, info.name, info.size.coerceAtLeast(0), 0, TransferPhase.QUEUED, folderId = folderId, mime = info.mime) }
+            val job = UploadJob(id, uri, folderId, slot)
+            jobs[id] = job
+            uploadQueue.trySend(job)
         }
     }
 
@@ -722,10 +748,21 @@ class VaultManager @Inject constructor(
         setTransfer(id) { if (it.phase == TransferPhase.QUEUED) it.copy(phase = TransferPhase.CANCELLED) else it }
     }
 
+    /** Sends a failed or cancelled file again (the phone must still have it). */
+    fun retryTransfer(id: String) {
+        val job = jobs[id] ?: return
+        val current = _transfers.value.firstOrNull { it.id == id } ?: return
+        if (current.phase != TransferPhase.FAILED && current.phase != TransferPhase.CANCELLED) return
+        if (session.currentKeys() == null) return
+        cancelled.remove(id)
+        setTransfer(id) { it.copy(phase = TransferPhase.QUEUED, doneBytes = 0, error = null) }
+        uploadQueue.trySend(job)
+    }
+
     fun clearFinishedTransfers() {
-        _transfers.update { list ->
-            list.filter { it.phase == TransferPhase.QUEUED || it.phase == TransferPhase.ENCRYPTING || it.phase == TransferPhase.UPLOADING }
-        }
+        _transfers.update { list -> list.filter { it.isActive } }
+        val keep = _transfers.value.map { it.id }.toSet()
+        jobs.keys.retainAll(keep)
     }
 
     private fun setTransfer(id: String, change: (VaultTransfer) -> VaultTransfer) {
@@ -792,6 +829,8 @@ class VaultManager @Inject constructor(
                 return
             }
 
+            setTransfer(id) { it.copy(phase = TransferPhase.ENCRYPTING, doneBytes = 0) }
+
             // 1. Preview picture (from the original), kept only encrypted on this phone.
             val thumb: ByteArray? = when {
                 info.mime.startsWith("image/") -> VaultThumbnails.fromImage { try { context.contentResolver.openInputStream(job.uri) } catch (_: Exception) { null } }
@@ -800,7 +839,6 @@ class VaultManager @Inject constructor(
             }
 
             // 2. Encrypt into a temporary file.
-            setTransfer(id) { it.copy(phase = TransferPhase.ENCRYPTING, doneBytes = 0) }
             var plainSize = 0L
             val input = context.contentResolver.openInputStream(job.uri) ?: throw java.io.IOException("Cannot read file")
             input.use { ins ->
@@ -854,6 +892,7 @@ class VaultManager @Inject constructor(
                 persistIndex()
             }
             setTransfer(id) { it.copy(phase = TransferPhase.DONE, doneBytes = it.totalBytes) }
+            jobs.remove(id)
         } catch (e: CancellationException) {
             setTransfer(id) { it.copy(phase = TransferPhase.CANCELLED) }
         } catch (e: Exception) {

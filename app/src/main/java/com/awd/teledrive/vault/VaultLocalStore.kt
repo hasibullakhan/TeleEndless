@@ -66,6 +66,7 @@ class VaultLocalStore @Inject constructor(
         }
     }
 
+    @Synchronized
     fun writeIndex(slot: String, keys: VaultKeys, entries: List<VaultEntry>) {
         try {
             val json = VaultJson.encodeToString(VaultIndexSnapshot.serializer(), VaultIndexSnapshot(entries, System.currentTimeMillis()))

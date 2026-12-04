@@ -93,6 +93,7 @@ sealed class VaultEntry {
         val isAudio: Boolean get() = mime.startsWith("audio/")
         val isPdf: Boolean get() = mime == "application/pdf"
         val isText: Boolean get() = mime.startsWith("text/")
+        fun isApk(): Boolean = mime.equals("application/vnd.android.package-archive", ignoreCase = true) || name.endsWith(".apk", ignoreCase = true)
     }
 }
 
