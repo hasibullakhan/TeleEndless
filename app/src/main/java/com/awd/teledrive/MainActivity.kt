@@ -53,6 +53,7 @@ import androidx.core.content.ContextCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
 import com.awd.teledrive.data.repository.UpdateRepository
 import com.awd.teledrive.data.repository.UpdateState
@@ -140,6 +141,9 @@ class MainActivity : AppCompatActivity() {
 
     @Inject
     lateinit var galleryRepository: com.awd.teledrive.gallery.GalleryRepository
+
+    @Inject
+    lateinit var vaultSession: com.awd.teledrive.vault.VaultSession
 
     private val securityViewModel: SecurityViewModel by viewModels()
 
@@ -438,13 +442,21 @@ class MainActivity : AppCompatActivity() {
             LifecycleEventObserver { _, event ->
                 when (event) {
                     // App lock: re-lock after 1 minute in the background (see SecurityViewModel).
-                    Lifecycle.Event.ON_START -> securityViewModel.onAppStarted()
-                    Lifecycle.Event.ON_STOP -> securityViewModel.onAppStopped()
+                    Lifecycle.Event.ON_START -> { securityViewModel.onAppStarted(); vaultSession.onAppStarted() }
+                    Lifecycle.Event.ON_STOP -> { securityViewModel.onAppStopped(); vaultSession.onAppStopped() }
                     Lifecycle.Event.ON_RESUME -> title = "TeleNest"
                     else -> Unit
                 }
             },
         )
+
+        // Vault: no screenshots / recent-apps preview while the Vault is open (see VaultSession.windowSecure).
+        lifecycleScope.launch {
+            vaultSession.windowSecure.collect { secure ->
+                if (secure) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
 
         enableEdgeToEdge()
         @OptIn(ExperimentalMaterial3Api::class)

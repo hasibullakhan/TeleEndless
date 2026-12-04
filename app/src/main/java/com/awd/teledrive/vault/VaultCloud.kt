@@ -1,0 +1,169 @@
+package com.awd.teledrive.vault
+
+import com.awd.teledrive.gallery.GalleryTelegram
+import org.drinkless.tdlib.TdApi
+import java.io.File
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** A key file found in Saved Messages. */
+class CloudKey(val messageId: Long, val date: Int, val bytes: ByteArray)
+
+/**
+ * Telegram side of the Vault. Everything lives in the account's Saved Messages as documents:
+ * the key file, the encrypted files and the folders (a folder is a tiny encrypted document whose
+ * caption carries its name). No channel or group is ever created.
+ *
+ * Reuses the proven upload/download plumbing of [GalleryTelegram].
+ */
+@Singleton
+class VaultCloud @Inject constructor(
+    private val telegram: GalleryTelegram
+) {
+    suspend fun isReady(slot: String): Boolean = telegram.isAuthorized(slot)
+
+    /** The chat id of Saved Messages is the account's own user id. */
+    suspend fun savedChatId(slot: String): Long? = (telegram.send(slot, TdApi.GetMe()) as? TdApi.User)?.id
+
+    private fun captionOf(message: TdApi.Message): String? = (message.content as? TdApi.MessageDocument)?.caption?.text
+
+    private fun documentFileId(message: TdApi.Message): Int = (message.content as? TdApi.MessageDocument)?.document?.document?.id ?: 0
+
+    // ---- key file ------------------------------------------------------------------------------
+
+    /**
+     * Finds the newest key file. Success(null) means there is none; failure means Telegram could not
+     * be read (never treat that as "no vault": a second vault would be a trap).
+     */
+    suspend fun findKey(slot: String, chatId: Long): Result<CloudKey?> {
+        var candidate: TdApi.Message? = null
+        var anyAnswer = false
+
+        val request = TdApi.SearchChatMessages()
+        request.chatId = chatId
+        request.query = VaultTag.KEY_MARKER
+        request.limit = 50
+        val found = telegram.send(slot, request) as? TdApi.Messages
+        if (found != null) {
+            anyAnswer = true
+            candidate = found.messages
+                .filter { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }
+                .maxByOrNull { it.id }
+        }
+
+        if (candidate == null) {
+            // The server search can miss; read the history (newest first) until the key file shows up.
+            var pages = 0
+            val complete = telegram.readHistory(slot, chatId) { page ->
+                anyAnswer = true
+                val hit = page.firstOrNull { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }
+                if (hit != null) {
+                    candidate = hit
+                    false
+                } else {
+                    pages++ < 400
+                }
+            }
+            if (candidate == null && !complete && !anyAnswer) return Result.failure(IllegalStateException("Telegram did not answer"))
+            if (candidate == null && !complete) return Result.failure(IllegalStateException("Could not read all of Saved Messages"))
+        }
+
+        val message = candidate ?: return Result.success(null)
+        val fileId = documentFileId(message)
+        val path = telegram.downloadFile(slot, fileId, 32, 60_000L)
+            ?: return Result.failure(IllegalStateException("Could not download the key file"))
+        return try {
+            Result.success(CloudKey(message.id, message.date, File(path).readBytes()))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Uploads a new key file and then removes the older ones. Returns the new message id.
+     * The old file is removed only after the new one is safely stored.
+     */
+    suspend fun putKey(slot: String, chatId: Long, keyFile: File, vaultIdHex: String, oldMessageIds: List<Long>): Result<Long> = try {
+        val msg = telegram.uploadDocument(slot, chatId, keyFile.absolutePath, null, VaultTag.keyCaption(vaultIdHex), {}, { null })
+        if (oldMessageIds.isNotEmpty()) telegram.deleteMessages(slot, chatId, oldMessageIds.filter { it != msg.id })
+        Result.success(msg.id)
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    /** Message ids of every key file in the recent history (to clean up after a password change). */
+    suspend fun listKeyMessageIds(slot: String, chatId: Long): List<Long> {
+        val request = TdApi.SearchChatMessages()
+        request.chatId = chatId
+        request.query = VaultTag.KEY_MARKER
+        request.limit = 50
+        val found = telegram.send(slot, request) as? TdApi.Messages ?: return emptyList()
+        return found.messages.filter { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }.map { it.id }
+    }
+
+    // ---- the vault's files and folders ----------------------------------------------------------
+
+    /** Reads every Vault message of Saved Messages. Null when the history could not be read completely. */
+    suspend fun scan(slot: String, chatId: Long, keys: VaultKeys): List<VaultEntry>? {
+        val byId = LinkedHashMap<String, VaultEntry>()
+        val complete = telegram.readHistory(slot, chatId) { page ->
+            for (m in page) {
+                val caption = captionOf(m) ?: continue
+                if (caption.startsWith(VaultTag.FILE_PREFIX)) {
+                    val meta = VaultMeta.openFile(keys.metaKey, caption) ?: continue
+                    val entry = VaultEntry.File(m.id, meta.id, meta.name, meta.mime, meta.size, meta.folder, meta.created, meta.trashedAt)
+                    val old = byId[meta.id]
+                    if (old == null || old.messageId < m.id) byId[meta.id] = entry
+                } else if (caption.startsWith(VaultTag.FOLDER_PREFIX)) {
+                    val meta = VaultMeta.openFolder(keys.metaKey, caption) ?: continue
+                    val entry = VaultEntry.Folder(m.id, meta.id, meta.name, meta.parent, meta.created, meta.trashedAt)
+                    val old = byId[meta.id]
+                    if (old == null || old.messageId < m.id) byId[meta.id] = entry
+                }
+            }
+            true
+        }
+        return if (complete) byId.values.toList() else null
+    }
+
+    /** Uploads an already encrypted file with its sealed caption. Returns the final message. */
+    suspend fun upload(
+        slot: String,
+        chatId: Long,
+        encryptedFile: File,
+        caption: String,
+        onProgress: (Long) -> Unit,
+        shouldAbort: () -> String?
+    ): TdApi.Message = telegram.uploadDocument(slot, chatId, encryptedFile.absolutePath, null, caption, onProgress, shouldAbort)
+
+    /** Changes the sealed caption of a file or folder message (rename, move, trash, restore). */
+    suspend fun editCaption(slot: String, chatId: Long, messageId: Long, caption: String): Boolean {
+        val res = telegram.send(
+            slot,
+            TdApi.EditMessageCaption(chatId, messageId, null, TdApi.FormattedText(caption, emptyArray()), false)
+        )
+        return res is TdApi.Message
+    }
+
+    suspend fun delete(slot: String, chatId: Long, messageIds: List<Long>) {
+        telegram.deleteMessages(slot, chatId, messageIds)
+    }
+
+    /** Downloads the encrypted bytes of a message and returns the local path, or null. */
+    suspend fun download(slot: String, chatId: Long, messageId: Long, sizeHint: Long): DownloadedCipher? {
+        val message = telegram.getMessage(slot, chatId, messageId) ?: return null
+        val fileId = documentFileId(message)
+        if (fileId == 0) return null
+        // Roughly 40 KB/s as the slowest accepted speed, between 2 and 40 minutes.
+        val timeout = (sizeHint / 40L).coerceIn(120_000L, 2_400_000L)
+        val path = telegram.downloadFile(slot, fileId, 32, timeout) ?: return null
+        return DownloadedCipher(fileId, File(path))
+    }
+
+    /** Frees the encrypted copy that Telegram's own cache kept. */
+    suspend fun forget(slot: String, fileId: Int) {
+        if (fileId != 0) telegram.send(slot, TdApi.DeleteFile(fileId), 15_000L)
+    }
+
+    class DownloadedCipher(val fileId: Int, val file: File)
+}

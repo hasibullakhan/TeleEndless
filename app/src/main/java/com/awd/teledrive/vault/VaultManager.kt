@@ -1,0 +1,961 @@
+package com.awd.teledrive.vault
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Log
+import android.webkit.MimeTypeMap
+import com.awd.teledrive.di.AccountDatabaseManager
+import com.awd.teledrive.gallery.GalleryTelegram
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.drinkless.tdlib.TdApi
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+
+sealed interface VaultState {
+    data object Loading : VaultState
+    /** The key file could not be checked (no connection or Telegram not ready). Never offer setup here. */
+    data object NeedsNetwork : VaultState
+    data object NotSetUp : VaultState
+    data object Locked : VaultState
+    data object Unlocked : VaultState
+}
+
+/** A new vault that is made but not saved yet: shown to the user, saved when they confirm the recovery code. */
+class SetupDraft(val blob: KeyBlob, val vaultKey: ByteArray, val recoveryCode: String)
+
+enum class SetupResult { OK, UPLOAD_FAILED, ALREADY_EXISTS }
+
+sealed interface UnlockResult {
+    data object Success : UnlockResult
+    data class Wrong(val failedInARow: Int, val lockedForMs: Long, val captureIntruder: Boolean) : UnlockResult
+    data class LockedOut(val remainingMs: Long) : UnlockResult
+    data object Failed : UnlockResult
+}
+
+enum class TransferPhase { QUEUED, ENCRYPTING, UPLOADING, DONE, FAILED, CANCELLED }
+
+data class VaultTransfer(
+    val id: String,
+    val name: String,
+    val totalBytes: Long,
+    val doneBytes: Long,
+    val phase: TransferPhase,
+    val error: VaultNotice? = null
+)
+
+enum class VaultNotice {
+    OFFLINE_LIST, UPLOAD_FAILED, TOO_BIG, NO_SPACE, ACTION_FAILED, OPEN_FAILED, EXPORT_DONE, EXPORT_FAILED,
+    KEY_NOT_SAVED, KEY_SAVED, KEY_FILE_INVALID, ALREADY_EXISTS
+}
+
+/**
+ * The Vault. One instance for the whole app; it follows the open Telegram account.
+ *
+ * State lives in three places:
+ *  - the cloud (Saved Messages): key file, encrypted files, folders. This is the truth.
+ *  - this phone: a copy of the key file, an encrypted file list and encrypted previews.
+ *  - memory: the keys of an unlocked vault, wiped at every lock.
+ */
+@Singleton
+class VaultManager @Inject constructor(
+    @param:ApplicationContext private val context: Context,
+    private val session: VaultSession,
+    private val store: VaultLocalStore,
+    private val cloud: VaultCloud,
+    val intruders: IntruderStore,
+    private val accountDatabaseManager: AccountDatabaseManager
+) {
+    companion object {
+        private const val TAG = "VaultManager"
+        /** Telegram's file limit is 2 GB for normal accounts; leave room for the encryption overhead. */
+        const val MAX_FILE_BYTES = 2_000_000_000L
+        private const val UPLOAD_DIR = "vault_up"
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _state = MutableStateFlow<VaultState>(VaultState.Loading)
+    val state: StateFlow<VaultState> = _state.asStateFlow()
+
+    private val _entries = MutableStateFlow<List<VaultEntry>>(emptyList())
+    /** Every entry including the ones in the trash. Use [VaultTree] to pick what to show. */
+    val entries: StateFlow<List<VaultEntry>> = _entries.asStateFlow()
+
+    private val _transfers = MutableStateFlow<List<VaultTransfer>>(emptyList())
+    val transfers: StateFlow<List<VaultTransfer>> = _transfers.asStateFlow()
+
+    private val _syncing = MutableStateFlow(false)
+    val syncing: StateFlow<Boolean> = _syncing.asStateFlow()
+
+    private val _events = MutableSharedFlow<VaultNotice>(extraBufferCapacity = 16)
+    val events: SharedFlow<VaultNotice> = _events.asSharedFlow()
+
+    private val statusMutex = Mutex()
+    private val syncMutex = Mutex()
+    private val chatIds = ConcurrentHashMap<String, Long>()
+    private val recentAdds = ConcurrentHashMap<String, Pair<Long, VaultEntry>>()
+    private val noThumb = ConcurrentHashMap.newKeySet<String>()
+    private val thumbGate = Semaphore(2)
+    private val cancelled = ConcurrentHashMap.newKeySet<String>()
+    private var lastCloudKeyCheck = 0L
+
+    private class UploadJob(val transferId: String, val uri: Uri, val folderId: String, val slot: String)
+
+    private val uploadQueue = Channel<UploadJob>(Channel.UNLIMITED)
+
+    init {
+        // Leftovers of a killed app: decrypted temp files and half-made uploads.
+        session.deleteTempFiles()
+        try { File(context.cacheDir, UPLOAD_DIR).deleteRecursively() } catch (_: Exception) {}
+
+        scope.launch {
+            for (job in uploadQueue) {
+                try {
+                    processUpload(job)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "upload crashed: ${e.message}")
+                    setTransfer(job.transferId) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
+                }
+            }
+        }
+        scope.launch {
+            // The vault may be locked from outside (background timeout): reflect it.
+            session.unlocked.collect { open ->
+                if (!open && _state.value is VaultState.Unlocked) {
+                    _entries.value = emptyList()
+                    _state.value = VaultState.Locked
+                }
+            }
+        }
+        scope.launch {
+            var first = true
+            accountDatabaseManager.activeSlotId.collect {
+                if (first) {
+                    first = false
+                } else {
+                    // Another Telegram account: its vault is a different one.
+                    session.lock()
+                    _entries.value = emptyList()
+                    recentAdds.clear()
+                    noThumb.clear()
+                    _state.value = VaultState.Loading
+                    refreshStatus()
+                }
+            }
+        }
+    }
+
+    private fun slot(): String = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+
+    private suspend fun chatId(slot: String): Long? {
+        chatIds[slot]?.let { return it }
+        val id = cloud.savedChatId(slot) ?: return null
+        chatIds[slot] = id
+        return id
+    }
+
+    private fun emit(notice: VaultNotice) {
+        _events.tryEmit(notice)
+    }
+
+    // ---- status ------------------------------------------------------------------------------
+
+    fun refreshStatus() {
+        scope.launch { statusMutex.withLock { doRefreshStatus() } }
+    }
+
+    private suspend fun doRefreshStatus() {
+        val slot = slot()
+        if (session.currentKeys() != null) {
+            _state.value = VaultState.Unlocked
+            return
+        }
+        if (store.readBlob(slot) != null) {
+            _state.value = VaultState.Locked
+            return
+        }
+        _state.value = VaultState.Loading
+        if (!cloud.isReady(slot)) {
+            _state.value = VaultState.NeedsNetwork
+            return
+        }
+        val chat = chatId(slot)
+        if (chat == null) {
+            _state.value = VaultState.NeedsNetwork
+            return
+        }
+        val result = cloud.findKey(slot, chat)
+        val key = result.getOrNull()
+        if (result.isFailure) {
+            _state.value = VaultState.NeedsNetwork
+        } else if (key == null) {
+            _state.value = VaultState.NotSetUp
+        } else {
+            try {
+                KeyBlob.parse(key.bytes)
+                store.writeBlob(slot, key.bytes)
+                _state.value = VaultState.Locked
+            } catch (e: Exception) {
+                Log.w(TAG, "cloud key unreadable: ${e.message}")
+                _state.value = VaultState.NeedsNetwork
+            }
+        }
+    }
+
+    // ---- setup ---------------------------------------------------------------------------------
+
+    suspend fun prepareSetup(password: String): SetupDraft = withContext(Dispatchers.Default) {
+        val code = RecoveryCode.generate()
+        val (blob, key) = KeyBlob.create(password, code, VaultKdf, VaultKdf.passwordParams(), VaultKdf.recoveryParams())
+        SetupDraft(blob, key, code)
+    }
+
+    suspend fun finishSetup(draft: SetupDraft): SetupResult = withContext(Dispatchers.IO) {
+        val slot = slot()
+        val chat = chatId(slot) ?: return@withContext SetupResult.UPLOAD_FAILED
+        // Another phone may have made a vault in the meantime: never make a second one.
+        val existing = cloud.findKey(slot, chat)
+        if (existing.isFailure) return@withContext SetupResult.UPLOAD_FAILED
+        if (existing.getOrNull() != null) {
+            refreshStatus()
+            return@withContext SetupResult.ALREADY_EXISTS
+        }
+        val bytes = draft.blob.toBytes()
+        val ok = uploadKeyFile(slot, chat, bytes, Hex.encode(draft.blob.vaultId), emptyList())
+        if (!ok) return@withContext SetupResult.UPLOAD_FAILED
+        store.writeBlob(slot, bytes)
+        store.resetFailures(slot)
+        store.prefs(slot).edit().putBoolean("key_upload_pending", false).apply()
+        completeUnlock(draft.vaultKey.copyOf())
+        SetupResult.OK
+    }
+
+    /** Uses a key file the owner saved earlier (when the key file in Saved Messages is gone). */
+    suspend fun importKeyBackup(bytes: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        val slot = slot()
+        val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) {
+            emit(VaultNotice.KEY_FILE_INVALID)
+            return@withContext false
+        }
+        val chat = chatId(slot)
+        store.writeBlob(slot, bytes)
+        if (chat != null) {
+            val ids = cloud.listKeyMessageIds(slot, chat)
+            if (!uploadKeyFile(slot, chat, bytes, Hex.encode(blob.vaultId), ids)) {
+                store.prefs(slot).edit().putBoolean("key_upload_pending", true).apply()
+            }
+        }
+        _state.value = VaultState.Locked
+        true
+    }
+
+    private suspend fun uploadKeyFile(slot: String, chat: Long, bytes: ByteArray, vaultIdHex: String, oldIds: List<Long>): Boolean {
+        val dir = File(context.cacheDir, UPLOAD_DIR).also { it.mkdirs() }
+        val file = File(dir, VaultTag.KEY_FILE_NAME)
+        return try {
+            file.writeBytes(bytes)
+            cloud.putKey(slot, chat, file, vaultIdHex, oldIds).isSuccess
+        } catch (e: Exception) {
+            false
+        } finally {
+            file.delete()
+        }
+    }
+
+    // ---- unlock --------------------------------------------------------------------------------
+
+    suspend fun unlockWithPassword(password: String): UnlockResult = withContext(Dispatchers.Default) {
+        val slot = slot()
+        val wait = store.lockedUntil(slot) - System.currentTimeMillis()
+        if (wait > 0) return@withContext UnlockResult.LockedOut(wait)
+        val bytes = store.readBlob(slot) ?: return@withContext UnlockResult.Failed
+        val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) { return@withContext UnlockResult.Failed }
+        var key = blob.unlockWithPassword(password, VaultKdf)
+        if (key == null) {
+            // The password may have been changed on another phone: look at the key file in the cloud once.
+            val newer = fetchNewerBlob(slot, bytes)
+            if (newer != null) {
+                key = newer.unlockWithPassword(password, VaultKdf)
+                if (key != null) store.writeBlob(slot, newer.toBytes())
+            }
+        }
+        if (key == null) return@withContext wrong(slot)
+        store.resetFailures(slot)
+        completeUnlock(key)
+        UnlockResult.Success
+    }
+
+    /** Forgot the password: the recovery code opens the vault, then a new password is set. */
+    suspend fun unlockWithRecovery(codeInput: String, newPassword: String): UnlockResult = withContext(Dispatchers.Default) {
+        val slot = slot()
+        val wait = store.lockedUntil(slot) - System.currentTimeMillis()
+        if (wait > 0) return@withContext UnlockResult.LockedOut(wait)
+        val bytes = store.readBlob(slot) ?: return@withContext UnlockResult.Failed
+        val code = RecoveryCode.normalize(codeInput) ?: return@withContext wrong(slot)
+        var blob = try { KeyBlob.parse(bytes) } catch (_: Exception) { return@withContext UnlockResult.Failed }
+        var key = blob.unlockWithRecovery(code, VaultKdf)
+        if (key == null) {
+            val newer = fetchNewerBlob(slot, bytes)
+            if (newer != null) {
+                val k = newer.unlockWithRecovery(code, VaultKdf)
+                if (k != null) {
+                    key = k
+                    blob = newer
+                }
+            }
+        }
+        if (key == null) return@withContext wrong(slot)
+        store.resetFailures(slot)
+        val updated = blob.withNewPassword(key, newPassword, VaultKdf, VaultKdf.passwordParams())
+        saveNewBlob(slot, updated)
+        completeUnlock(key)
+        UnlockResult.Success
+    }
+
+    private fun wrong(slot: String): UnlockResult {
+        val n = store.recordFailure(slot)
+        return UnlockResult.Wrong(n, VaultPolicy.lockoutMs(n), VaultPolicy.shouldCaptureIntruder(n))
+    }
+
+    private suspend fun fetchNewerBlob(slot: String, localBytes: ByteArray): KeyBlob? {
+        val now = System.currentTimeMillis()
+        if (now - lastCloudKeyCheck < 60_000L) return null
+        lastCloudKeyCheck = now
+        return try {
+            if (!cloud.isReady(slot)) return null
+            val chat = chatId(slot) ?: return null
+            val found = cloud.findKey(slot, chat).getOrNull() ?: return null
+            if (found.bytes.contentEquals(localBytes)) null else KeyBlob.parse(found.bytes)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Unlock with a vault key that the fingerprint released. */
+    fun unlockWithKey(vaultKey: ByteArray) {
+        val slot = slot()
+        store.resetFailures(slot)
+        completeUnlock(vaultKey)
+    }
+
+    private fun completeUnlock(vaultKey: ByteArray) {
+        val slot = slot()
+        session.unlock(vaultKey)
+        val keys = session.currentKeys()
+        if (keys != null) {
+            store.readIndex(slot, keys)?.let { _entries.value = it }
+        }
+        _state.value = VaultState.Unlocked
+        scope.launch {
+            retryPendingKeyUpload(slot)
+            refresh()
+        }
+    }
+
+    fun lock() {
+        session.lock()
+        _entries.value = emptyList()
+        if (_state.value is VaultState.Unlocked) _state.value = VaultState.Locked
+    }
+
+    // ---- password and recovery code ----------------------------------------------------------------
+
+    suspend fun changePassword(oldPassword: String, newPassword: String): Boolean = withContext(Dispatchers.Default) {
+        val keys = session.currentKeys() ?: return@withContext false
+        val slot = slot()
+        val bytes = store.readBlob(slot) ?: return@withContext false
+        val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) { return@withContext false }
+        if (blob.unlockWithPassword(oldPassword, VaultKdf) == null) return@withContext false
+        saveNewBlob(slot, blob.withNewPassword(keys.vaultKey, newPassword, VaultKdf, VaultKdf.passwordParams()))
+        true
+    }
+
+    /** Makes a new recovery code (the old one stops working). Returns the code to show once. */
+    suspend fun newRecoveryCode(): String? = withContext(Dispatchers.Default) {
+        val keys = session.currentKeys() ?: return@withContext null
+        val slot = slot()
+        val bytes = store.readBlob(slot) ?: return@withContext null
+        val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) { return@withContext null }
+        val code = RecoveryCode.generate()
+        saveNewBlob(slot, blob.withNewRecoveryCode(keys.vaultKey, code, VaultKdf, VaultKdf.recoveryParams()))
+        code
+    }
+
+    /** Saves the new key file here first, then in the cloud (retried later when the cloud is not reachable). */
+    private suspend fun saveNewBlob(slot: String, blob: KeyBlob) {
+        val bytes = blob.toBytes()
+        store.writeBlob(slot, bytes)
+        store.prefs(slot).edit().putBoolean("key_upload_pending", true).apply()
+        pushKey(slot, bytes, Hex.encode(blob.vaultId))
+    }
+
+    private suspend fun pushKey(slot: String, bytes: ByteArray, vaultIdHex: String) {
+        val ok = try {
+            val chat = if (cloud.isReady(slot)) chatId(slot) else null
+            if (chat == null) false else uploadKeyFile(slot, chat, bytes, vaultIdHex, cloud.listKeyMessageIds(slot, chat))
+        } catch (_: Exception) {
+            false
+        }
+        if (ok) {
+            store.prefs(slot).edit().putBoolean("key_upload_pending", false).apply()
+            emit(VaultNotice.KEY_SAVED)
+        } else {
+            emit(VaultNotice.KEY_NOT_SAVED)
+        }
+    }
+
+    private suspend fun retryPendingKeyUpload(slot: String) {
+        if (!store.prefs(slot).getBoolean("key_upload_pending", false)) return
+        val bytes = store.readBlob(slot) ?: return
+        val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) { return }
+        pushKey(slot, bytes, Hex.encode(blob.vaultId))
+    }
+
+    /** The key file bytes, to let the owner save a backup copy. */
+    fun keyBackupBytes(): ByteArray? = store.readBlob(slot())
+
+    /** Saves the key file into a file the owner picked. */
+    fun writeKeyBackupTo(uri: Uri): Boolean = try {
+        val bytes = keyBackupBytes()
+        if (bytes == null) {
+            false
+        } else {
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } != null
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Reads a key backup file the owner picked (a key file is only a few hundred bytes). */
+    fun readKeyBackupFrom(uri: Uri): ByteArray? = try {
+        context.contentResolver.openInputStream(uri)?.use { ins ->
+            val buf = ByteArray(4097)
+            var n = 0
+            while (n < buf.size) {
+                val r = ins.read(buf, n, buf.size - n)
+                if (r < 0) break
+                n += r
+            }
+            if (n > 4096) null else buf.copyOf(n)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    // ---- fingerprint -----------------------------------------------------------------------------
+
+    fun biometricEnabled(): Boolean = store.prefs(slot()).getString("bio_key", null) != null
+
+    fun saveBiometricKey(iv: ByteArray, wrapped: ByteArray) {
+        store.prefs(slot()).edit()
+            .putString("bio_iv", Base64Url.encode(iv))
+            .putString("bio_key", Base64Url.encode(wrapped))
+            .apply()
+    }
+
+    fun readBiometricKey(): Pair<ByteArray, ByteArray>? {
+        val p = store.prefs(slot())
+        val iv = p.getString("bio_iv", null) ?: return null
+        val key = p.getString("bio_key", null) ?: return null
+        return try { Base64Url.decode(iv) to Base64Url.decode(key) } catch (_: Exception) { null }
+    }
+
+    fun clearBiometric() {
+        store.prefs(slot()).edit().remove("bio_iv").remove("bio_key").apply()
+    }
+
+    fun currentVaultKeyCopy(): ByteArray? = session.currentKeys()?.vaultKey?.copyOf()
+
+    fun biometricAlias(): String = "teledrive_vault_bio_" + slot()
+
+    // ---- intruder alert --------------------------------------------------------------------------
+
+    fun intruderEnabled(): Boolean = store.prefs(slot()).getBoolean("intruder_enabled", false)
+
+    fun setIntruderEnabled(on: Boolean) {
+        store.prefs(slot()).edit().putBoolean("intruder_enabled", on).apply()
+    }
+
+    fun activeSlotId(): String = slot()
+
+    fun lockedUntil(): Long = store.lockedUntil(slot())
+
+    fun failedAttempts(): Int = store.failedAttempts(slot())
+
+    // ---- the file list -----------------------------------------------------------------------------
+
+    /** Reads Saved Messages again and replaces the list. Keeps the saved list when the cloud cannot be read. */
+    suspend fun refresh(): Boolean {
+        val keys = session.currentKeys() ?: return false
+        if (!syncMutex.tryLock()) return false
+        _syncing.value = true
+        try {
+            val slot = slot()
+            if (!cloud.isReady(slot)) {
+                emit(VaultNotice.OFFLINE_LIST)
+                return false
+            }
+            val chat = chatId(slot)
+            if (chat == null) {
+                emit(VaultNotice.OFFLINE_LIST)
+                return false
+            }
+            val scanned = cloud.scan(slot, chat, keys)
+            if (scanned == null) {
+                emit(VaultNotice.OFFLINE_LIST)
+                return false
+            }
+            if (session.currentKeys() == null) return false
+            // A file uploaded while the scan ran may be missing from it: keep what was added in the last 2 minutes.
+            val now = System.currentTimeMillis()
+            val have = scanned.map { it.id }.toHashSet()
+            val extras = recentAdds.values.filter { now - it.first < 120_000L && it.second.id !in have }.map { it.second }
+            val merged = scanned + extras
+            recentAdds.entries.removeIf { now - it.value.first >= 120_000L }
+            _entries.value = merged
+            store.writeIndex(slot, keys, merged)
+            purgeExpiredTrash()
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "refresh failed: ${e.message}")
+            emit(VaultNotice.OFFLINE_LIST)
+            return false
+        } finally {
+            _syncing.value = false
+            syncMutex.unlock()
+        }
+    }
+
+    private fun persistIndex() {
+        val keys = session.currentKeys() ?: return
+        store.writeIndex(slot(), keys, _entries.value)
+    }
+
+    private fun putEntry(entry: VaultEntry) {
+        _entries.update { list -> list.filter { it.id != entry.id } + entry }
+    }
+
+    private fun captionFor(keys: VaultKeys, entry: VaultEntry): String = when (entry) {
+        is VaultEntry.File -> VaultMeta.sealFile(
+            keys.metaKey,
+            VaultFileMeta(entry.id, entry.name, entry.mime, entry.size, entry.folder, entry.created, entry.trashedAt)
+        )
+        is VaultEntry.Folder -> VaultMeta.sealFolder(
+            keys.metaKey,
+            VaultFolderMeta(entry.id, entry.name, entry.parentId, entry.created, entry.trashedAt)
+        )
+    }
+
+    /** Writes the changed entry to its Telegram message, then to the list. */
+    private suspend fun rewrite(old: VaultEntry, changed: VaultEntry): Boolean {
+        val keys = session.currentKeys() ?: return false
+        val slot = slot()
+        val chat = chatId(slot) ?: return false
+        val caption = captionFor(keys, changed)
+        if (caption.length > VaultTag.MAX_CAPTION) return false
+        if (!cloud.editCaption(slot, chat, old.messageId, caption)) return false
+        putEntry(changed)
+        return true
+    }
+
+    private fun nowSec(): Long = System.currentTimeMillis() / 1000L
+
+    // ---- folders and files ----------------------------------------------------------------------------
+
+    suspend fun createFolder(name: String, parentId: String): Boolean = withContext(Dispatchers.IO) {
+        val keys = session.currentKeys() ?: return@withContext false
+        val slot = slot()
+        val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
+        val id = VaultMeta.newId()
+        val folder = VaultEntry.Folder(0, id, VaultMeta.cleanName(name), parentId, nowSec(), 0)
+        val dir = File(context.cacheDir, UPLOAD_DIR).also { it.mkdirs() }
+        val tmp = File(dir, "tnv-$id.bin")
+        try {
+            FileOutputStream(tmp).use { out -> VaultCrypto.encryptStream(keys.fileKey, java.io.ByteArrayInputStream(ByteArray(0)), out) }
+            val msg = cloud.upload(slot, chat, tmp, captionFor(keys, folder), {}, { null })
+            val saved = folder.copy(messageId = msg.id)
+            putEntry(saved)
+            recentAdds[id] = System.currentTimeMillis() to saved
+            persistIndex()
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "createFolder failed: ${e.message}")
+            emit(VaultNotice.ACTION_FAILED)
+            false
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    suspend fun rename(entry: VaultEntry, newName: String): Boolean = withContext(Dispatchers.IO) {
+        val clean = VaultMeta.cleanName(newName)
+        val changed = when (entry) {
+            is VaultEntry.File -> entry.copy(name = clean)
+            is VaultEntry.Folder -> entry.copy(name = clean)
+        }
+        val ok = rewrite(entry, changed)
+        if (ok) persistIndex() else emit(VaultNotice.ACTION_FAILED)
+        ok
+    }
+
+    suspend fun move(items: List<VaultEntry>, targetFolderId: String): Boolean = withContext(Dispatchers.IO) {
+        var allOk = true
+        for (entry in items) {
+            if (entry is VaultEntry.Folder && VaultTree.wouldLoop(_entries.value, entry, targetFolderId)) continue
+            val changed = when (entry) {
+                is VaultEntry.File -> entry.copy(folder = targetFolderId)
+                is VaultEntry.Folder -> entry.copy(parentId = targetFolderId)
+            }
+            if (!rewrite(entry, changed)) allOk = false
+        }
+        persistIndex()
+        if (!allOk) emit(VaultNotice.ACTION_FAILED)
+        allOk
+    }
+
+    suspend fun moveToTrash(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
+        val now = nowSec()
+        var allOk = true
+        for (entry in items) {
+            val changed = when (entry) {
+                is VaultEntry.File -> entry.copy(trashedAt = now)
+                is VaultEntry.Folder -> entry.copy(trashedAt = now)
+            }
+            if (!rewrite(entry, changed)) allOk = false
+        }
+        persistIndex()
+        if (!allOk) emit(VaultNotice.ACTION_FAILED)
+        allOk
+    }
+
+    suspend fun restore(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
+        var allOk = true
+        val all = _entries.value
+        for (entry in items) {
+            val parentOk = entry.parentId == VaultTree.ROOT ||
+                all.firstOrNull { it.id == entry.parentId }?.let { !it.isTrashed } == true
+            val parent = if (parentOk) entry.parentId else VaultTree.ROOT
+            val changed = when (entry) {
+                is VaultEntry.File -> entry.copy(trashedAt = 0, folder = parent)
+                is VaultEntry.Folder -> entry.copy(trashedAt = 0, parentId = parent)
+            }
+            if (!rewrite(entry, changed)) allOk = false
+        }
+        persistIndex()
+        if (!allOk) emit(VaultNotice.ACTION_FAILED)
+        allOk
+    }
+
+    /** Deletes for good: the Telegram messages of the items (and everything inside folders) are removed. */
+    suspend fun deleteForever(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
+        val slot = slot()
+        val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
+        val all = _entries.value
+        val doomed = LinkedHashMap<String, VaultEntry>()
+        for (e in items) {
+            doomed[e.id] = e
+            if (e is VaultEntry.Folder) VaultTree.descendants(all, e.id).forEach { doomed[it.id] = it }
+        }
+        cloud.delete(slot, chat, doomed.values.map { it.messageId })
+        doomed.keys.forEach { id ->
+            store.deleteThumb(slot, id)
+            recentAdds.remove(id)
+        }
+        _entries.update { list -> list.filter { it.id !in doomed.keys } }
+        persistIndex()
+        true
+    }
+
+    suspend fun emptyTrash(): Boolean = deleteForever(VaultTree.trashRoots(_entries.value))
+
+    private suspend fun purgeExpiredTrash() {
+        val expired = VaultTree.expiredTrash(_entries.value, nowSec(), VaultPolicy.TRASH_DAYS)
+        if (expired.isNotEmpty()) deleteForever(expired)
+    }
+
+    // ---- upload ---------------------------------------------------------------------------------------------
+
+    /** Adds files to the upload queue. Each is encrypted on the phone, then sent to Saved Messages. */
+    fun enqueueUploads(uris: List<Uri>, folderId: String) {
+        if (session.currentKeys() == null) return
+        val slot = slot()
+        for (uri in uris) {
+            val info = describe(uri)
+            val id = VaultMeta.newId()
+            _transfers.update { it + VaultTransfer(id, info.name, info.size.coerceAtLeast(0), 0, TransferPhase.QUEUED) }
+            uploadQueue.trySend(UploadJob(id, uri, folderId, slot))
+        }
+    }
+
+    fun cancelTransfer(id: String) {
+        cancelled.add(id)
+        setTransfer(id) { if (it.phase == TransferPhase.QUEUED) it.copy(phase = TransferPhase.CANCELLED) else it }
+    }
+
+    fun clearFinishedTransfers() {
+        _transfers.update { list ->
+            list.filter { it.phase == TransferPhase.QUEUED || it.phase == TransferPhase.ENCRYPTING || it.phase == TransferPhase.UPLOADING }
+        }
+    }
+
+    private fun setTransfer(id: String, change: (VaultTransfer) -> VaultTransfer) {
+        _transfers.update { list -> list.map { if (it.id == id) change(it) else it } }
+    }
+
+    private class SourceInfo(val name: String, val size: Long, val mime: String)
+
+    private fun describe(uri: Uri): SourceInfo {
+        var name: String? = null
+        var size = -1L
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val s = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (n >= 0) name = c.getString(n)
+                    if (s >= 0 && !c.isNull(s)) size = c.getLong(s)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val cleaned = VaultMeta.cleanName(name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file")
+        var mime = try { context.contentResolver.getType(uri) } catch (_: Exception) { null }
+        if (mime.isNullOrBlank() || mime == "application/octet-stream") {
+            val ext = cleaned.substringAfterLast('.', "").lowercase()
+            val guess = if (ext.isNotEmpty()) MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) else null
+            mime = guess ?: mime ?: "application/octet-stream"
+        }
+        return SourceInfo(cleaned, size, mime)
+    }
+
+    private suspend fun processUpload(job: UploadJob) {
+        val id = job.transferId
+        if (cancelled.remove(id)) {
+            setTransfer(id) { it.copy(phase = TransferPhase.CANCELLED) }
+            return
+        }
+        val live = session.currentKeys()
+        if (live == null) {
+            setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.ACTION_FAILED) }
+            return
+        }
+        // Own copies of the keys: an upload that is already running may finish after the vault locked.
+        val fileKey = live.fileKey.copyOf()
+        val metaKey = live.metaKey.copyOf()
+        val thumbKeys = VaultKeys(live.vaultKey.copyOf())
+        val slot = job.slot
+        val info = describe(job.uri)
+        val dir = File(context.cacheDir, UPLOAD_DIR).also { it.mkdirs() }
+        val tmp = File(dir, "tnv-$id.bin")
+        try {
+            if (info.size > MAX_FILE_BYTES) {
+                setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.TOO_BIG) }
+                return
+            }
+            if (info.size > 0 && dir.usableSpace < VaultCrypto.encryptedLength(info.size) + 64L * 1024 * 1024) {
+                setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.NO_SPACE) }
+                return
+            }
+            val chat = chatId(slot)
+            if (chat == null) {
+                setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
+                return
+            }
+
+            // 1. Preview picture (from the original), kept only encrypted on this phone.
+            val thumb: ByteArray? = when {
+                info.mime.startsWith("image/") -> VaultThumbnails.fromImage { try { context.contentResolver.openInputStream(job.uri) } catch (_: Exception) { null } }
+                info.mime.startsWith("video/") -> VaultThumbnails.fromVideo(context, job.uri)
+                else -> null
+            }
+
+            // 2. Encrypt into a temporary file.
+            setTransfer(id) { it.copy(phase = TransferPhase.ENCRYPTING, doneBytes = 0) }
+            var plainSize = 0L
+            val input = context.contentResolver.openInputStream(job.uri) ?: throw java.io.IOException("Cannot read file")
+            input.use { ins ->
+                FileOutputStream(tmp).use { out ->
+                    VaultCrypto.encryptStream(fileKey, ins, out) { done ->
+                        plainSize = done
+                        if (cancelled.contains(id)) throw CancellationException("cancelled")
+                        setTransfer(id) { it.copy(doneBytes = done, totalBytes = maxOf(it.totalBytes, done)) }
+                    }
+                }
+            }
+            if (plainSize > MAX_FILE_BYTES) {
+                setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.TOO_BIG) }
+                return
+            }
+
+            // 3. Send. The name, size and folder travel inside the encrypted caption.
+            val entryId = VaultMeta.newId()
+            val created = nowSec()
+            val meta = VaultFileMeta(entryId, info.name, info.mime, plainSize, job.folderId, created, 0)
+            val caption = VaultMeta.sealFile(metaKey, meta)
+            setTransfer(id) { it.copy(phase = TransferPhase.UPLOADING, doneBytes = 0, totalBytes = tmp.length()) }
+            var attempt = 0
+            var message: TdApi.Message? = null
+            while (message == null) {
+                try {
+                    message = cloud.upload(
+                        slot, chat, tmp, caption,
+                        { bytes -> setTransfer(id) { it.copy(doneBytes = bytes) } },
+                        { if (cancelled.contains(id)) "cancelled" else null }
+                    )
+                } catch (e: GalleryTelegram.UploadAborted) {
+                    throw CancellationException("cancelled")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    attempt++
+                    if (attempt >= 3) throw e
+                    val wait = (e as? GalleryTelegram.TelegramError)?.retryAfterSec?.let { it * 1000L } ?: (attempt * 4000L)
+                    delay(wait.coerceAtMost(60_000L))
+                }
+            }
+
+            // 4. Remember it.
+            val sent = message ?: throw java.io.IOException("No message after upload")
+            val entry = VaultEntry.File(sent.id, entryId, info.name, info.mime, plainSize, job.folderId, created, 0)
+            if (thumb != null) store.writeThumb(slot, thumbKeys, entryId, thumb)
+            if (session.currentKeys() != null && slot() == slot) {
+                putEntry(entry)
+                recentAdds[entryId] = System.currentTimeMillis() to entry
+                persistIndex()
+            }
+            setTransfer(id) { it.copy(phase = TransferPhase.DONE, doneBytes = it.totalBytes) }
+        } catch (e: CancellationException) {
+            setTransfer(id) { it.copy(phase = TransferPhase.CANCELLED) }
+        } catch (e: Exception) {
+            Log.w(TAG, "upload failed: ${e.message}")
+            setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
+        } finally {
+            cancelled.remove(id)
+            tmp.delete()
+            fileKey.fill(0)
+            metaKey.fill(0)
+            thumbKeys.wipe()
+        }
+    }
+
+    // ---- open, export, previews -------------------------------------------------------------------------------
+
+    /** Downloads the encrypted copy, decrypts it into [output] and frees Telegram's cached copy. */
+    private suspend fun downloadAndDecrypt(keys: VaultKeys, entry: VaultEntry.File, output: java.io.OutputStream): Boolean {
+        val slot = slot()
+        val chat = chatId(slot) ?: return false
+        val downloaded = cloud.download(slot, chat, entry.messageId, entry.size) ?: return false
+        return try {
+            downloaded.file.inputStream().buffered().use { ins -> VaultCrypto.decryptStream(keys.fileKey, ins, output) }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "decrypt failed: ${e.message}")
+            false
+        } finally {
+            cloud.forget(slot, downloaded.fileId)
+        }
+    }
+
+    /** Decrypts to a temporary file and returns it. The file is deleted when the vault locks. */
+    suspend fun openFile(entry: VaultEntry.File): File? = withContext(Dispatchers.IO) {
+        val keys = session.currentKeys() ?: return@withContext null
+        val dir = File(session.tempDir(), entry.id).also { it.mkdirs() }
+        val target = File(dir, VaultMeta.cleanName(entry.name))
+        if (target.isFile && target.length() == entry.size) return@withContext target
+        val ok = try {
+            FileOutputStream(target).use { out -> downloadAndDecrypt(keys, entry, out) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false
+        }
+        if (!ok) {
+            target.delete()
+            emit(VaultNotice.OPEN_FAILED)
+            return@withContext null
+        }
+        target
+    }
+
+    /** Decrypts a file into [output] (a copy saved to the phone's storage). Closes [output]. */
+    suspend fun exportFile(entry: VaultEntry.File, output: java.io.OutputStream): Boolean = withContext(Dispatchers.IO) {
+        val keys = session.currentKeys() ?: return@withContext false
+        val ok = try {
+            output.use { out -> downloadAndDecrypt(keys, entry, out) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false
+        }
+        emit(if (ok) VaultNotice.EXPORT_DONE else VaultNotice.EXPORT_FAILED)
+        ok
+    }
+
+    /** The preview picture of a file, from this phone or (for small pictures and videos) made from the cloud copy. */
+    suspend fun thumbnail(entry: VaultEntry.File): ByteArray? = withContext(Dispatchers.IO) {
+        val keys = session.currentKeys() ?: return@withContext null
+        val slot = slot()
+        store.readThumb(slot, keys, entry.id)?.let { return@withContext it }
+        if (entry.id in noThumb) return@withContext null
+        val eligible = (entry.isImage && entry.size <= VaultThumbnails.MAX_AUTO_IMAGE_BYTES) ||
+            (entry.isVideo && entry.size <= VaultThumbnails.MAX_AUTO_VIDEO_BYTES)
+        if (!eligible) {
+            noThumb.add(entry.id)
+            return@withContext null
+        }
+        var result: ByteArray? = null
+        thumbGate.withPermit {
+            val dir = File(session.tempDir(), "t_" + entry.id).also { it.mkdirs() }
+            val tmp = File(dir, "p")
+            try {
+                val ok = try {
+                    FileOutputStream(tmp).use { out -> downloadAndDecrypt(keys, entry, out) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    false
+                }
+                if (ok) {
+                    result = if (entry.isImage) VaultThumbnails.fromImage { tmp.inputStream() } else VaultThumbnails.fromVideoFile(tmp.absolutePath)
+                    result?.let { store.writeThumb(slot, keys, entry.id, it) }
+                }
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+        if (result == null) noThumb.add(entry.id)
+        result
+    }
+}

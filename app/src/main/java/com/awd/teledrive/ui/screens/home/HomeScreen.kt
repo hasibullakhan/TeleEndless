@@ -224,6 +224,7 @@ fun HomeScreen(
     onNavigateToSettings: () -> Unit,
     onNavigateToProfile: () -> Unit = {},
     onNavigateToCloudAnalysis: () -> Unit = {},
+    onNavigateToVault: () -> Unit = {},
     onNavigateToPreview: (DriveItem.File) -> Unit,
     viewModel: HomeViewModel = hiltViewModel()
 ) {
@@ -284,6 +285,7 @@ fun HomeScreen(
         onNavigateToSettings = onNavigateToSettings,
         onNavigateToProfile = onNavigateToProfile,
         onNavigateToCloudAnalysis = onNavigateToCloudAnalysis,
+        onNavigateToVault = onNavigateToVault,
         onNavigateToPreview = onNavigateToPreview,
         onSearchQueryChange = viewModel::onSearchQueryChange,
         onToggleViewMode = viewModel::toggleViewMode,
@@ -351,6 +353,7 @@ fun HomeContent(
     onNavigateToSettings: () -> Unit,
     onNavigateToProfile: () -> Unit = {},
     onNavigateToCloudAnalysis: () -> Unit = {},
+    onNavigateToVault: () -> Unit = {},
     onNavigateToPreview: (DriveItem.File) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onToggleViewMode: () -> Unit,
@@ -1761,6 +1764,33 @@ fun HomeContent(
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                    )
+
+                    // Vault (locked area, see vault/)
+                    NavigationDrawerItem(
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = stringResource(R.string.vault_title)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = stringResource(R.string.vault_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                        },
+                        selected = false,
+                        onClick = {
+                            scope.launch {
+                                drawerState.close()
+                                onNavigateToVault()
+                            }
+                        },
+                        modifier = Modifier
+                            .padding(NavigationDrawerItemDefaults.ItemPadding)
+                            .testTag("drawer_vault_item")
                     )
 
                     // 6. Google Drive-style Storage Section

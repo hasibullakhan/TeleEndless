@@ -1792,8 +1792,15 @@ class DriveRepository @Inject constructor(
         return com.awd.teledrive.gallery.GalleryTag.containsTag(caption) && com.awd.teledrive.gallery.GalleryTag.parse(caption) != null
     }
 
+    /** Vault files, folders and the key file live in Saved Messages too; the Drive must never list them. */
+    private fun isVaultMessage(message: TdApi.Message): Boolean {
+        val caption = (message.content as? TdApi.MessageDocument)?.caption?.text
+        return com.awd.teledrive.vault.VaultTag.isVaultText(caption)
+    }
+
     private fun mapMessageToEntity(chatId: Long, message: TdApi.Message): DriveItemEntity? {
         if (isGalleryBackupMessage(chatId, message)) return null
+        if (isVaultMessage(message)) return null
         val isSecureFolder = currentManifest.secureFolderChatIds.contains(chatId)
         val content = message.content
         
