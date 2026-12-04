@@ -30,7 +30,7 @@
     <string name="vault_strength_strong">Strong</string>
     <string name="vault_recovery_title">Your recovery code</string>
     <string name="vault_recovery_intro">If you forget your password, this code is the only way back in. Keep it safe.</string>
-    <string name="vault_recovery_confirm_label">Type the third group to confirm</string>
+    <string name="vault_recovery_confirm_label">Please type CONFIRM</string>
     <string name="vault_recovery_finish">I saved it, finish</string>
     <string name="vault_recovery_save_picture">Save as picture</string>
     <string name="vault_recovery_warn_paper">Best: write it on paper and keep the paper somewhere safe.</string>
