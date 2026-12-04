@@ -133,4 +133,16 @@
     <string name="vault_notice_key_file_invalid">This is not a valid Vault key file</string>
     <string name="vault_notice_already_exists">A Vault already exists</string>
     <string name="vault_screenshot_warning">If you take a screenshot or save a picture, keep it only for yourself. Never send it to anyone or post it anywhere.</string>
+    <string name="vault_folders_count">Folders (%1$d)</string>
+    <string name="vault_files_count">Files (%1$d)</string>
+    <string name="vault_files_size">%1$d files • %2$s</string>
+    <string name="vault_open">Open</string>
+    <string name="vault_move_to_trash">Move to trash</string>
+    <string name="vault_photos_videos">Photos &amp; videos</string>
+    <string name="vault_uploading_name">Uploading %1$s</string>
+    <string name="vault_more_count"> (+%1$d more)</string>
+    <string name="vault_banner_progress">%1$d%% • %2$s</string>
+    <string name="vault_uploads_failed">%1$d upload(s) failed. Tap to try again</string>
+    <string name="vault_uploads_summary">%1$d done • %2$d pending • %3$d failed</string>
+    <string name="vault_no_uploads">No uploads yet</string>
 </resources>
