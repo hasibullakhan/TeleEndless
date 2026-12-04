@@ -132,4 +132,5 @@
     <string name="vault_notice_key_saved">Key ফাইল সেভ হয়েছে</string>
     <string name="vault_notice_key_file_invalid">এটা ঠিক Vault key ফাইল না</string>
     <string name="vault_notice_already_exists">ভল্ট আগে থেকেই আছে</string>
+    <string name="vault_screenshot_warning">স্ক্রিনশট নিলে বা ছবি সেভ করলে শুধু নিজের কাছে রাখ। কাউকে পাঠাবি না, কোথাও পোস্ট করবি না।</string>
 </resources>
