@@ -62,6 +62,50 @@ interface GalleryDao {
     @Query("UPDATE gallery_queue SET status = 'GONE', updatedAt = :now WHERE lastSeenScan < :scanId AND status IN ('PENDING', 'FAILED', 'BLOCKED_ORIGINAL') AND volumeName IN (:volumes)")
     suspend fun markUnseenGone(scanId: Long, volumes: List<String>, now: Long): Int
 
+    /** Applies the user's filters: items of a type that is not backed up, or older than "only new", are skipped. */
+    @Query(
+        """UPDATE gallery_queue SET status = 'SKIPPED', updatedAt = :now
+           WHERE status IN ('PENDING', 'FAILED')
+           AND ((:photos = 0 AND isVideo = 0) OR (:videos = 0 AND isVideo = 1) OR (:sinceSec > 0 AND dateAddedSec > 0 AND dateAddedSec < :sinceSec))"""
+    )
+    suspend fun skipFiltered(photos: Boolean, videos: Boolean, sinceSec: Long, now: Long): Int
+
+    /** Brings skipped items back that the current filters include again. */
+    @Query(
+        """UPDATE gallery_queue SET status = 'PENDING', attempts = 0, nextAttemptAt = 0, lastError = NULL, updatedAt = :now
+           WHERE status = 'SKIPPED'
+           AND NOT ((:photos = 0 AND isVideo = 0) OR (:videos = 0 AND isVideo = 1) OR (:sinceSec > 0 AND dateAddedSec > 0 AND dateAddedSec < :sinceSec))"""
+    )
+    suspend fun unskipIncluded(photos: Boolean, videos: Boolean, sinceSec: Long, now: Long): Int
+
+    /** Phone items of the chosen folders that are not in the cloud yet (for the Gallery grid). */
+    @Query(
+        """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
+                  dateTakenMs, dateModifiedSec, status, lastError
+           FROM gallery_queue
+           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')
+           AND bucketKey IN (:buckets)"""
+    )
+    fun localNotBackedUpSelectedFlow(buckets: List<String>): Flow<List<GalleryLocalRow>>
+
+    @Query(
+        """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
+                  dateTakenMs, dateModifiedSec, status, lastError
+           FROM gallery_queue
+           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')"""
+    )
+    fun localNotBackedUpAllFlow(): Flow<List<GalleryLocalRow>>
+
+    /** Bytes still to upload (pending + uploading + retryable failures), for the time estimate. */
+    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM gallery_queue WHERE status IN ('PENDING', 'UPLOADING', 'FAILED')")
+    suspend fun remainingBytesAll(): Long
+
+    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM gallery_queue WHERE status IN ('PENDING', 'UPLOADING', 'FAILED') AND bucketKey IN (:buckets)")
+    suspend fun remainingBytesSelected(buckets: List<String>): Long
+
+    @Query("SELECT MAX(uploadedAt) FROM gallery_queue WHERE status = 'DONE'")
+    fun lastBackupAtFlow(): Flow<Long?>
+
     @Query("SELECT status, COUNT(*) AS count FROM gallery_queue WHERE bucketKey IN (:buckets) GROUP BY status")
     fun statusCountsSelectedFlow(buckets: List<String>): Flow<List<GalleryStatusCount>>
 
@@ -113,7 +157,10 @@ interface GalleryDao {
     @Query(
         """SELECT chatId, messageId, telegramFileId, remoteUniqueId, thumbnailFileId, thumbnailPath, localPath,
                   displayName, mimeType, byteLength, partSize, isVideo, captureSource, captureLocalMs,
-                  captureOffsetMin, captureInstantMs, fileModifiedMs, partCount, groupId, sha256, uploadedAt
+                  captureOffsetMin, captureInstantMs, fileModifiedMs, partCount, groupId, sha256, uploadedAt,
+                  cameraModel, deviceModel, folderName,
+                  (SELECT q.isVideo || '|' || q.mediaId || '|' || q.volumeName FROM gallery_queue q
+                   WHERE r.sha256 IS NOT NULL AND q.sha256 = r.sha256 AND q.status = 'DONE' LIMIT 1) AS localKey
            FROM gallery_remote r
            WHERE chatId = :chatId AND partIndex = 0 AND (
                partCount = 1 OR (

@@ -1,11 +1,16 @@
 package com.awd.teledrive.ui.screens.gallery
 
+import android.net.Uri
+import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.awd.teledrive.gallery.CaptureSource
 import com.awd.teledrive.gallery.CaptureTime
+import com.awd.teledrive.gallery.CaptureTimeParser
 import com.awd.teledrive.gallery.GalleryEngineState
+import com.awd.teledrive.gallery.GalleryLastRun
+import com.awd.teledrive.gallery.GalleryPhase
 import com.awd.teledrive.gallery.GalleryPolicy
 import com.awd.teledrive.gallery.GalleryQueueCounts
 import com.awd.teledrive.gallery.GalleryRepository
@@ -13,13 +18,17 @@ import com.awd.teledrive.gallery.GalleryStopReason
 import com.awd.teledrive.gallery.GalleryTimeline
 import com.awd.teledrive.gallery.MediaAccess
 import com.awd.teledrive.gallery.data.GalleryGridRow
+import com.awd.teledrive.gallery.data.GalleryLocalRow
+import com.awd.teledrive.gallery.data.GalleryStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -31,19 +40,47 @@ import javax.inject.Inject
 data class GalleryHeaderState(
     val overall: GalleryPolicy.Overall = GalleryPolicy.Overall.NOT_SET_UP,
     val counts: GalleryQueueCounts = GalleryQueueCounts(),
+    val phase: GalleryPhase = GalleryPhase.IDLE,
     val currentName: String? = null,
     val currentProgress: Float = 0f,
+    val speedBps: Long = 0L,
     val mediaAccess: MediaAccess = MediaAccess.FULL,
-    val wifiOnly: Boolean = true
+    val networkMode: GalleryPolicy.NetworkMode = GalleryPolicy.NetworkMode.WIFI_AND_MOBILE,
+    /** Why the last pass stopped (only when it stopped because of a problem). */
+    val lastProblem: GalleryStopReason? = null,
+    val lastError: String? = null
 )
+
+/** One tile of the Gallery grid: a cloud backup, or a phone photo/video that is not backed up yet. */
+@Immutable
+sealed interface GalleryItemUi {
+    val key: String
+    val displayName: String
+    val isVideo: Boolean
+
+    /** In the cloud. [localUri] is the same file on this phone, used for a sharp preview. */
+    data class Cloud(val row: GalleryGridRow, val localUri: Uri?) : GalleryItemUi {
+        override val key: String get() = "g_${row.chatId}_${row.messageId}"
+        override val displayName: String get() = row.displayName
+        override val isVideo: Boolean get() = row.isVideo
+    }
+
+    /** Only on this phone so far (waiting, uploading, failed or left out by a filter). */
+    data class Local(val row: GalleryLocalRow, val uri: Uri) : GalleryItemUi {
+        override val key: String get() = "l_${row.sourceKey}"
+        override val displayName: String get() = row.displayName
+        override val isVideo: Boolean get() = row.isVideo
+    }
+}
 
 @Immutable
 data class GallerySectionUi(
     val key: String,
-    val day: com.awd.teledrive.gallery.CaptureTimeParser.Day?,
-    val items: List<GalleryGridRow>
+    val day: CaptureTimeParser.Day?,
+    val items: List<GalleryItemUi>
 )
 
+@OptIn(FlowPreview::class)
 @HiltViewModel
 class GalleryViewModel @Inject constructor(
     private val repository: GalleryRepository
@@ -54,16 +91,30 @@ class GalleryViewModel @Inject constructor(
 
     val settings = repository.settings
 
-    val sections: StateFlow<List<GallerySectionUi>> = repository.gridRows
-        .map { rows ->
+    val sections: StateFlow<List<GallerySectionUi>> = combine(repository.gridRows, repository.localRows) { cloud, local ->
+        cloud to local
+    }
+        // The queue changes a few times per uploaded file: regroup at most a few times a second.
+        .debounce(250L)
+        .map { (cloud, local) ->
             val zone = TimeZone.getDefault()
-            GalleryTimeline.group(rows, zone, ::timelineInfo).map { GallerySectionUi(it.key, it.day, it.items) }
+            val items = ArrayList<GalleryItemUi>(cloud.size + local.size)
+            cloud.forEach { row ->
+                val uri = row.localMediaId?.let { id -> row.localVolume?.let { v -> repository.phoneUri(v, id, row.localIsVideo) } }
+                items += GalleryItemUi.Cloud(row, uri)
+            }
+            local.forEach { row -> items += GalleryItemUi.Local(row, repository.phoneUri(row.volumeName, row.mediaId, row.isVideo)) }
+            GalleryTimeline.group(items, zone, ::timelineInfoOf).map { GallerySectionUi(it.key, it.day, it.items) }
         }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val itemCount: StateFlow<Int> = sections
         .map { list -> list.sumOf { it.items.size } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val cloudCount: StateFlow<Int> = repository.gridRows
+        .map { it.size }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val header: StateFlow<GalleryHeaderState> = combine(
@@ -73,6 +124,10 @@ class GalleryViewModel @Inject constructor(
         tick
     ) { s, counts, engine, _ ->
         val access = repository.mediaAccess()
+        val mine = engine.slot == s.slot
+        val last: GalleryLastRun? = if (mine && engine.lastRunAt > 0L) null else repository.lastRun()
+        val stop = if (mine && engine.lastRunAt > 0L) engine.lastStop else last?.stop
+        val error = if (mine && engine.lastRunAt > 0L) engine.lastError else last?.error
         GalleryHeaderState(
             overall = GalleryPolicy.overall(
                 GalleryPolicy.StatusInput(
@@ -81,24 +136,28 @@ class GalleryViewModel @Inject constructor(
                     hasMediaPermission = access != MediaAccess.NONE,
                     hasOriginalAccess = repository.hasOriginalAccess(),
                     selectionEmpty = s.selection.isEmpty,
-                    signedIn = !(engine.slot == s.slot && engine.lastStop == GalleryStopReason.SIGNED_OUT),
+                    signedIn = stop != GalleryStopReason.SIGNED_OUT || (mine && engine.running),
                     network = repository.networkDecision(),
-                    isRunning = isUploading(engine, s.slot),
+                    isRunning = mine && engine.running && counts.waiting > 0,
                     pendingCount = counts.waiting,
                     failedCount = counts.failed,
-                    blockedOriginalCount = counts.blockedOriginal
+                    blockedOriginalCount = counts.blockedOriginal,
+                    chargingOnly = s.chargingOnly,
+                    charging = !s.chargingOnly || repository.isCharging()
                 )
             ),
             counts = counts,
-            currentName = engine.currentName.takeIf { engine.slot == s.slot },
+            phase = if (mine && engine.running) engine.phase else GalleryPhase.IDLE,
+            currentName = engine.currentName.takeIf { mine },
             currentProgress = engine.currentProgress,
+            speedBps = if (mine) engine.speedBps else 0L,
             mediaAccess = access,
-            wifiOnly = repository.wifiOnly()
+            networkMode = repository.networkMode(),
+            lastProblem = stop?.takeIf { it.isProblem() },
+            lastError = error
         )
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), GalleryHeaderState())
-
-    private fun isUploading(engine: GalleryEngineState, slot: String) = engine.running && engine.slot == slot && engine.currentName != null
 
     /** True once: the account was never set up and has not been sent to setup yet. */
     fun consumeFirstVisitRedirect(): Boolean {
@@ -161,6 +220,29 @@ class GalleryViewModel @Inject constructor(
             else CaptureTime(row.captureLocalMs, row.captureOffsetMin, row.captureInstantMs, source)
         }
 
+        /**
+         * A phone item's date as the phone's own gallery shows it: the capture date, else the file
+         * date (exact EXIF dates are read when the file is backed up).
+         */
+        fun captureOf(row: GalleryLocalRow): CaptureTime =
+            CaptureTimeParser.fromDeviceTaken(row.dateTakenMs, row.dateModifiedSec, Build.VERSION.SDK_INT)
+                ?: CaptureTimeParser.fromDeviceTaken(row.dateModifiedSec * 1000L, 0L, Build.VERSION.SDK_INT)
+                ?: CaptureTime.UNKNOWN
+
         fun timelineInfo(row: GalleryGridRow) = GalleryTimeline.Info(captureOf(row), row.fileModifiedMs, row.uploadedAt, row.sha256)
+
+        fun timelineInfoOf(item: GalleryItemUi): GalleryTimeline.Info = when (item) {
+            is GalleryItemUi.Cloud -> timelineInfo(item.row)
+            is GalleryItemUi.Local -> GalleryTimeline.Info(captureOf(item.row), item.row.dateModifiedSec * 1000L, Long.MAX_VALUE, null)
+        }
+
+        fun isLocalWaiting(row: GalleryLocalRow): Boolean = row.status == GalleryStatus.PENDING || row.status == GalleryStatus.UPLOADING
     }
+}
+
+/** Stops that the user should see as a problem (not just "nothing to do" or "waiting for Wi-Fi"). */
+fun GalleryStopReason.isProblem(): Boolean = when (this) {
+    GalleryStopReason.SIGNED_OUT, GalleryStopReason.CHANNEL_UNAVAILABLE, GalleryStopReason.ERROR,
+    GalleryStopReason.ACCOUNT_NOT_ACTIVE, GalleryStopReason.NO_PERMISSION -> true
+    else -> false
 }

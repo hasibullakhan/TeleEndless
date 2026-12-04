@@ -64,7 +64,13 @@ data class GalleryTag(
     val fileModifiedMs: Long? = null,
     val partIndex: Int = 0,
     val partCount: Int = 1,
-    val groupId: String? = null
+    val groupId: String? = null,
+    /** Camera that took it (EXIF make + model), when the file says so. */
+    val camera: String? = null,
+    /** Phone model that made the backup. */
+    val device: String? = null,
+    /** Phone folder (album) it came from. */
+    val folder: String? = null
 ) {
     val isSplit: Boolean get() = partCount > 1
 
@@ -83,6 +89,9 @@ data class GalleryTag(
             fields += "p=$partIndex/$partCount"
             groupId?.let(::cleanValue)?.takeIf { it.isNotEmpty() }?.let { fields += "g=$it" }
         }
+        camera?.let(::cleanText)?.takeIf { it.isNotEmpty() }?.let { fields += "cam=$it" }
+        device?.let(::cleanText)?.takeIf { it.isNotEmpty() }?.let { fields += "dev=$it" }
+        folder?.let(::cleanText)?.takeIf { it.isNotEmpty() }?.let { fields += "fd=$it" }
         return "$PREFIX${fields.joinToString(";")}]"
     }
 
@@ -141,11 +150,18 @@ data class GalleryTag(
                 fileModifiedMs = map["fm"]?.toLongOrNull(),
                 partIndex = partIndex,
                 partCount = partCount,
-                groupId = map["g"]?.takeIf { it.isNotEmpty() }
+                groupId = map["g"]?.takeIf { it.isNotEmpty() },
+                camera = map["cam"]?.takeIf { it.isNotEmpty() },
+                device = map["dev"]?.takeIf { it.isNotEmpty() },
+                folder = map["fd"]?.takeIf { it.isNotEmpty() }
             )
         }
 
         private const val MAX_NAME_CHARS = 255
+        private const val MAX_TEXT_CHARS = 48
+
+        /** Free text (camera, phone, folder): no tag separators, one line, short. */
+        private fun cleanText(raw: String): String = cleanValue(raw.replace('[', '(')).replace(Regex("\\s+"), " ").trim().take(MAX_TEXT_CHARS).trim()
 
         private fun cleanValue(raw: String): String = raw.filter { it != ';' && it != ']' && it != '=' && it != '\n' && it != '\r' }.trim()
 

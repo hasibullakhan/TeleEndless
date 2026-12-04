@@ -26,9 +26,22 @@ data class GallerySlotSettings(
     /** The Gallery tab already sent the user to setup once (never redirect again). */
     val firstVisitHandled: Boolean = false,
     /** Changes whenever the folder choice changes, so the next scan reads every folder again. */
-    val selectionVersion: Int = 0
+    val selectionVersion: Int = 0,
+    /**
+     * Networks Gallery Backup may use (its own choice, independent of Folder Sync). Null until the
+     * user picks one: then the old shared "Backup over Wi-Fi only" setting decides.
+     */
+    val networkMode: GalleryPolicy.NetworkMode? = null,
+    /** Upload only while the phone is charging. */
+    val chargingOnly: Boolean = false,
+    val mediaTypes: GalleryPolicy.MediaTypes = GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS,
+    /** 0: back up everything. Otherwise only media added to the phone at or after this time (epoch seconds). */
+    val onlyNewSinceSec: Long = 0L
 ) {
     val selection: GalleryPolicy.FolderSelection get() = GalleryPolicy.FolderSelection(mode, selectedBuckets)
+
+    fun effectiveNetworkMode(sharedWifiOnly: Boolean): GalleryPolicy.NetworkMode =
+        networkMode ?: if (sharedWifiOnly) GalleryPolicy.NetworkMode.WIFI_ONLY else GalleryPolicy.NetworkMode.WIFI_AND_MOBILE
 }
 
 /**
@@ -73,7 +86,12 @@ class GallerySettingsStore @Inject constructor(
             selectedBuckets = p.getStringSet(K_BUCKETS, emptySet())?.toSet() ?: emptySet(),
             galleryChatId = p.getLong(K_CHAT_ID, 0L),
             firstVisitHandled = p.getBoolean(K_FIRST_VISIT, false),
-            selectionVersion = p.getInt(K_SELECTION_VERSION, 0)
+            selectionVersion = p.getInt(K_SELECTION_VERSION, 0),
+            networkMode = p.getString(K_NETWORK_MODE, null)?.let { v -> GalleryPolicy.NetworkMode.entries.firstOrNull { it.name == v } },
+            chargingOnly = p.getBoolean(K_CHARGING_ONLY, false),
+            mediaTypes = p.getString(K_MEDIA_TYPES, null)?.let { v -> GalleryPolicy.MediaTypes.entries.firstOrNull { it.name == v } }
+                ?: GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS,
+            onlyNewSinceSec = p.getLong(K_ONLY_NEW_SINCE, 0L)
         )
     }
 
@@ -93,6 +111,10 @@ class GallerySettingsStore @Inject constructor(
             .putLong(K_CHAT_ID, new.galleryChatId)
             .putBoolean(K_FIRST_VISIT, new.firstVisitHandled)
             .putInt(K_SELECTION_VERSION, new.selectionVersion)
+            .putString(K_NETWORK_MODE, new.networkMode?.name)
+            .putBoolean(K_CHARGING_ONLY, new.chargingOnly)
+            .putString(K_MEDIA_TYPES, new.mediaTypes.name)
+            .putLong(K_ONLY_NEW_SINCE, new.onlyNewSinceSec)
             .apply()
         if (clean == activeSlot) _active.value = new
         return new
@@ -122,5 +144,9 @@ class GallerySettingsStore @Inject constructor(
         private const val K_CHAT_ID = "gallery_chat_id"
         private const val K_FIRST_VISIT = "first_visit_handled"
         private const val K_SELECTION_VERSION = "selection_version"
+        private const val K_NETWORK_MODE = "network_mode"
+        private const val K_CHARGING_ONLY = "charging_only"
+        private const val K_MEDIA_TYPES = "media_types"
+        private const val K_ONLY_NEW_SINCE = "only_new_since_sec"
     }
 }

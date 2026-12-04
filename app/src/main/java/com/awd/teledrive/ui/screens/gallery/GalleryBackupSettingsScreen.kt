@@ -33,7 +33,15 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.SdCard
-import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material3.LinearProgressIndicator
+import android.text.format.DateUtils
+import android.text.format.Formatter
+import com.awd.teledrive.gallery.GalleryEngineState
+import com.awd.teledrive.gallery.GalleryPhase
+import com.awd.teledrive.gallery.GalleryStopReason
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -84,10 +92,14 @@ fun GalleryBackupSettingsScreen(
     val loading by viewModel.loadingFolders.collectAsState()
     val access by viewModel.access.collectAsState()
     val originalAccess by viewModel.originalAccess.collectAsState()
-    val wifiOnly by viewModel.wifiOnly.collectAsState()
     val counts by viewModel.counts.collectAsState()
     val draftMode by viewModel.draftMode.collectAsState()
     val draftSelection by viewModel.draftSelection.collectAsState()
+    val engine by viewModel.engineState.collectAsState()
+    val lastBackupAt by viewModel.lastBackupAt.collectAsState()
+    val lastRun by viewModel.lastRun.collectAsState()
+    val remainingBytes by viewModel.remainingBytes.collectAsState()
+    val networkMode = viewModel.networkMode(settings)
 
     val setupDone = settings.setupDone
     val mode = if (setupDone) settings.mode else draftMode
@@ -191,11 +203,16 @@ fun GalleryBackupSettingsScreen(
                     }
                 }
                 item {
-                    StatusSummary(
+                    val mine = engine.slot == settings.slot
+                    BackupProgressCard(
                         waiting = counts.waiting,
                         failed = counts.failed,
                         done = counts.done,
                         enabled = settings.enabled,
+                        running = mine && engine.running,
+                        engine = engine,
+                        remainingBytes = remainingBytes,
+                        lastBackupAt = lastBackupAt,
                         onRetry = viewModel::retryFailed,
                         onBackUpNow = viewModel::backUpNow
                     )
@@ -291,15 +308,106 @@ fun GalleryBackupSettingsScreen(
                 }
             }
 
-            item { SectionTitle(stringResource(R.string.gallery_network_title)) }
+            // What is backed up.
+            item { SectionTitle(stringResource(R.string.gallery_what_title)) }
             item {
-                InfoCard(
-                    icon = Icons.Default.Wifi,
-                    text = stringResource(if (wifiOnly) R.string.gallery_network_wifi_only else R.string.gallery_network_any)
+                ModeRow(
+                    title = stringResource(R.string.gallery_types_both),
+                    subtitle = stringResource(R.string.gallery_types_both_desc),
+                    selected = settings.mediaTypes == GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS,
+                    onClick = { viewModel.setMediaTypes(GalleryPolicy.MediaTypes.PHOTOS_AND_VIDEOS) }
                 )
             }
             item {
+                ModeRow(
+                    title = stringResource(R.string.gallery_types_photos),
+                    subtitle = stringResource(R.string.gallery_types_photos_desc),
+                    selected = settings.mediaTypes == GalleryPolicy.MediaTypes.PHOTOS_ONLY,
+                    onClick = { viewModel.setMediaTypes(GalleryPolicy.MediaTypes.PHOTOS_ONLY) }
+                )
+            }
+            item {
+                ModeRow(
+                    title = stringResource(R.string.gallery_types_videos),
+                    subtitle = stringResource(R.string.gallery_types_videos_desc),
+                    selected = settings.mediaTypes == GalleryPolicy.MediaTypes.VIDEOS_ONLY,
+                    onClick = { viewModel.setMediaTypes(GalleryPolicy.MediaTypes.VIDEOS_ONLY) }
+                )
+            }
+            item {
+                SwitchRow(
+                    icon = Icons.Default.History,
+                    title = stringResource(R.string.gallery_existing_title),
+                    subtitle = stringResource(if (settings.onlyNewSinceSec == 0L) R.string.gallery_existing_on else R.string.gallery_existing_off),
+                    checked = settings.onlyNewSinceSec == 0L,
+                    onCheckedChange = { viewModel.setOnlyNew(!it) }
+                )
+            }
+
+            // Gallery's own network and battery rules.
+            item { SectionTitle(stringResource(R.string.gallery_network_title)) }
+            item {
+                ModeRow(
+                    title = stringResource(R.string.gallery_network_wifi_mobile),
+                    subtitle = stringResource(R.string.gallery_network_wifi_mobile_desc),
+                    selected = networkMode == GalleryPolicy.NetworkMode.WIFI_AND_MOBILE,
+                    onClick = { viewModel.setNetworkMode(GalleryPolicy.NetworkMode.WIFI_AND_MOBILE) }
+                )
+            }
+            item {
+                ModeRow(
+                    title = stringResource(R.string.gallery_network_wifi_only_opt),
+                    subtitle = stringResource(R.string.gallery_network_wifi_only_desc),
+                    selected = networkMode == GalleryPolicy.NetworkMode.WIFI_ONLY,
+                    onClick = { viewModel.setNetworkMode(GalleryPolicy.NetworkMode.WIFI_ONLY) }
+                )
+            }
+            item {
+                ModeRow(
+                    title = stringResource(R.string.gallery_network_mobile_only),
+                    subtitle = stringResource(R.string.gallery_network_mobile_only_desc),
+                    selected = networkMode == GalleryPolicy.NetworkMode.MOBILE_ONLY,
+                    onClick = { viewModel.setNetworkMode(GalleryPolicy.NetworkMode.MOBILE_ONLY) }
+                )
+            }
+            item {
+                Text(
+                    stringResource(R.string.gallery_network_separate_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                )
+            }
+            item {
+                SwitchRow(
+                    icon = Icons.Default.BatteryChargingFull,
+                    title = stringResource(R.string.gallery_charging_only),
+                    subtitle = stringResource(R.string.gallery_charging_only_desc),
+                    checked = settings.chargingOnly,
+                    onCheckedChange = { viewModel.setChargingOnly(it) }
+                )
+            }
+
+            item { SectionTitle(stringResource(R.string.gallery_quality_title)) }
+            item {
+                InfoCard(icon = Icons.Default.HighQuality, text = stringResource(R.string.gallery_metadata_note))
+            }
+            item {
                 InfoCard(icon = Icons.Default.Info, text = stringResource(R.string.gallery_one_way_note))
+            }
+            if (setupDone) {
+                item { SectionTitle(stringResource(R.string.gallery_diag_title)) }
+                item {
+                    val mine = engine.slot == settings.slot && engine.lastRunAt > 0L
+                    DiagnosticsCard(
+                        lastRunAt = if (mine) engine.lastRunAt else lastRun.at,
+                        stop = if (mine) engine.lastStop else lastRun.stop,
+                        error = if (mine) engine.lastError else lastRun.error,
+                        running = engine.slot == settings.slot && engine.running,
+                        phase = engine.phase,
+                        lastBackupAt = lastBackupAt
+                    )
+                }
             }
         }
     }
@@ -370,14 +478,20 @@ private fun ActionCard(
 }
 
 @Composable
-private fun StatusSummary(
+private fun BackupProgressCard(
     waiting: Int,
     failed: Int,
     done: Int,
     enabled: Boolean,
+    running: Boolean,
+    engine: GalleryEngineState,
+    remainingBytes: Long,
+    lastBackupAt: Long,
     onRetry: () -> Unit,
     onBackUpNow: () -> Unit
 ) {
+    val context = LocalContext.current
+    val total = done + waiting
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(18.dp),
@@ -386,7 +500,17 @@ private fun StatusSummary(
             .padding(horizontal = 16.dp, vertical = 6.dp)
     ) {
         Column(Modifier.padding(16.dp)) {
-            Text(pluralStringResource(R.plurals.gallery_done_count, done, done), style = MaterialTheme.typography.bodyMedium)
+            Text(
+                stringResource(R.string.gallery_progress_count, done, total),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { if (total > 0) done.toFloat() / total else 1f },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
             Text(pluralStringResource(R.plurals.gallery_waiting_count, waiting, waiting), style = MaterialTheme.typography.bodyMedium)
             if (failed > 0) {
                 Text(
@@ -395,6 +519,36 @@ private fun StatusSummary(
                     color = MaterialTheme.colorScheme.error
                 )
             }
+            if (running) {
+                Spacer(Modifier.height(10.dp))
+                val name = engine.currentName
+                if (name != null) {
+                    Text(name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(progress = { engine.currentProgress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(4.dp))
+                    val parts = ArrayList<String>()
+                    if (engine.currentSize > 0L) {
+                        parts += Formatter.formatShortFileSize(context, engine.currentBytes) + " / " + Formatter.formatShortFileSize(context, engine.currentSize)
+                    }
+                    if (engine.speedBps > 0L) parts += stringResource(R.string.gallery_speed, Formatter.formatShortFileSize(context, engine.speedBps))
+                    GalleryPolicy.etaSeconds(remainingBytes, engine.speedBps)?.let { parts += stringResource(R.string.gallery_eta, durationText(it)) }
+                    Text(parts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(phaseText(engine.phase)), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (lastBackupAt > 0L) stringResource(R.string.gallery_last_backup, timeText(context, lastBackupAt))
+                else stringResource(R.string.gallery_last_backup_never),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             if (enabled) {
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -405,6 +559,87 @@ private fun StatusSummary(
         }
     }
 }
+
+/** Last check, its result and the technical reason, so a stuck backup can be explained. */
+@Composable
+private fun DiagnosticsCard(
+    lastRunAt: Long,
+    stop: GalleryStopReason?,
+    error: String?,
+    running: Boolean,
+    phase: GalleryPhase,
+    lastBackupAt: Long
+) {
+    val context = LocalContext.current
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (running) {
+                Text(stringResource(R.string.gallery_diag_running, stringResource(phaseText(phase))), style = MaterialTheme.typography.bodyMedium)
+            }
+            Text(
+                stringResource(R.string.gallery_diag_last_run, if (lastRunAt > 0L) timeText(context, lastRunAt) else "-"),
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (stop != null) {
+                Text(
+                    stringResource(R.string.gallery_diag_result, stringResource(problemText(stop))),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (stop.isProblem()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                )
+            }
+            if (!error.isNullOrBlank()) {
+                Text(
+                    stringResource(R.string.gallery_diag_error, error),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                if (lastBackupAt > 0L) stringResource(R.string.gallery_last_backup, timeText(context, lastBackupAt))
+                else stringResource(R.string.gallery_last_backup_never),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun SwitchRow(icon: ImageVector, title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+/** "5 min", "2 h 10 min" (short and rough on purpose: speeds change all the time). */
+@Composable
+private fun durationText(seconds: Long): String {
+    val minutes = (seconds + 59) / 60
+    return if (minutes < 60) stringResource(R.string.gallery_duration_min, minutes.toInt().coerceAtLeast(1))
+    else stringResource(R.string.gallery_duration_h_min, (minutes / 60).toInt(), (minutes % 60).toInt())
+}
+
+private fun timeText(context: android.content.Context, ms: Long): String =
+    DateUtils.getRelativeDateTimeString(context, ms, DateUtils.MINUTE_IN_MILLIS, DateUtils.WEEK_IN_MILLIS, 0).toString()
 
 @Composable
 private fun ModeRow(title: String, subtitle: String, selected: Boolean, onClick: () -> Unit) {

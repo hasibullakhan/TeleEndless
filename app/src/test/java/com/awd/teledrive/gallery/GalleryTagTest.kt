@@ -79,4 +79,36 @@ class GalleryTagTest {
         assertFalse(caption.contains('\n'))
         assertEquals(sha, GalleryTag.parse(caption)!!.sha256)
     }
+
+    @Test
+    fun cameraPhoneAndFolderRoundTrip() {
+        val tag = GalleryTag(
+            sha256 = "a".repeat(64), byteLength = 10, mimeType = "image/jpeg", capture = CaptureTime.UNKNOWN,
+            camera = "Samsung SM-S918B", device = "Xiaomi 2201117TG", folder = "Camera"
+        )
+        val parsed = GalleryTag.parse(GalleryTag.buildCaption("IMG_1.jpg", tag))!!
+        assertEquals("Samsung SM-S918B", parsed.camera)
+        assertEquals("Xiaomi 2201117TG", parsed.device)
+        assertEquals("Camera", parsed.folder)
+    }
+
+    @Test
+    fun freeTextCannotBreakTheTag() {
+        val tag = GalleryTag(
+            sha256 = "b".repeat(64), byteLength = 10, mimeType = "image/jpeg", capture = CaptureTime.UNKNOWN,
+            camera = "Evil;len=1]x", folder = "My [Trip]=2024"
+        )
+        val parsed = GalleryTag.parse(GalleryTag.buildCaption("x.jpg", tag))!!
+        assertEquals(10L, parsed.byteLength)
+        assertEquals("Evillen1x", parsed.camera)
+        assertEquals("My (Trip2024", parsed.folder)
+    }
+
+    @Test
+    fun olderTagsWithoutNewFieldsStillParse() {
+        val parsed = GalleryTag.parse("IMG.jpg [GB:v=1;sha=${"c".repeat(64)};len=5;ds=unk]")!!
+        assertEquals(null, parsed.camera)
+        assertEquals(null, parsed.device)
+        assertEquals(null, parsed.folder)
+    }
 }

@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import com.awd.teledrive.data.remote.TelegramClient
 import com.awd.teledrive.di.AccountDatabaseManager
 import com.awd.teledrive.gallery.data.GalleryGridRow
+import com.awd.teledrive.gallery.data.GalleryLocalRow
 import com.awd.teledrive.gallery.data.GalleryStatus
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -117,10 +118,50 @@ class GalleryRepository @Inject constructor(
         accountDatabaseManager.getGalleryDatabase(slot).galleryDao().lastErrorFlow()
     }
 
-    /** The "Backup over Wi-Fi only" setting, shared with Folder Sync. */
-    fun wifiOnly(): Boolean = autosyncManager.get().globalSettings.value.wifiOnly
+    /** Phone photos/videos of the chosen folders that are not in the cloud yet. */
+    val localRows: Flow<List<GalleryLocalRow>> = settingsStore.active
+        .map { Triple(it.slot, it.mode, it.selectedBuckets) }
+        .distinctUntilChanged()
+        .flatMapLatest { (slot, mode, buckets) ->
+            val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
+            when {
+                mode == GalleryPolicy.FolderMode.ALL -> dao.localNotBackedUpAllFlow()
+                buckets.isEmpty() -> flowOf(emptyList())
+                else -> dao.localNotBackedUpSelectedFlow(buckets.toList())
+            }
+        }
 
-    fun networkDecision(): GalleryPolicy.NetworkDecision = network.decide(wifiOnly())
+    /** When the last file of the open account was backed up (0 = never). */
+    val lastBackupAt: Flow<Long> = settingsStore.active.map { it.slot }.distinctUntilChanged().flatMapLatest { slot ->
+        accountDatabaseManager.getGalleryDatabase(slot).galleryDao().lastBackupAtFlow().map { it ?: 0L }
+    }
+
+    /** The old shared "Backup over Wi-Fi only" setting (used until Gallery's own network choice is made). */
+    fun wifiOnly(): Boolean = runCatching { autosyncManager.get().globalSettings.value.wifiOnly }.getOrDefault(true)
+
+    fun networkMode(): GalleryPolicy.NetworkMode = settingsStore.active.value.effectiveNetworkMode(wifiOnly())
+
+    fun networkDecision(): GalleryPolicy.NetworkDecision = network.decide(networkMode())
+
+    fun isCharging(): Boolean = network.isCharging()
+
+    fun lastRun(): GalleryLastRun = engine.lastRun(settingsStore.activeSlot)
+
+    /** Bytes still to upload in the chosen folders (for the time estimate). */
+    suspend fun remainingBytes(): Long = withContext(Dispatchers.IO) {
+        val s = settingsStore.active.value
+        val dao = accountDatabaseManager.getGalleryDatabase(s.slot).galleryDao()
+        runCatching {
+            when {
+                s.mode == GalleryPolicy.FolderMode.ALL -> dao.remainingBytesAll()
+                s.selectedBuckets.isEmpty() -> 0L
+                else -> dao.remainingBytesSelected(s.selectedBuckets.toList())
+            }
+        }.getOrDefault(0L)
+    }
+
+    /** Content URI of a phone photo/video (for sharp previews and opening it). */
+    fun phoneUri(volume: String, mediaId: Long, isVideo: Boolean): android.net.Uri = mediaStore.contentUri(volume, mediaId, isVideo)
 
     fun mediaAccess(): MediaAccess = mediaStore.mediaAccess()
     fun hasOriginalAccess(): Boolean = mediaStore.hasOriginalAccess()
@@ -138,8 +179,9 @@ class GalleryRepository @Inject constructor(
     fun saveSetup(enabled: Boolean, mode: GalleryPolicy.FolderMode, buckets: Set<String>) {
         val slot = settingsStore.activeSlot
         settingsStore.update(slot) { it.copy(setupDone = true, firstVisitHandled = true, enabled = enabled, mode = mode, selectedBuckets = buckets) }
+        pinNetworkMode(slot)
         scheduler.sync(slot)
-        if (enabled) scheduler.runNow(slot)
+        if (enabled) startNow(slot, rescan = true)
     }
 
     /** Pauses or resumes backup. Never deletes anything on the phone or in the cloud. */
@@ -147,7 +189,42 @@ class GalleryRepository @Inject constructor(
         val slot = settingsStore.activeSlot
         settingsStore.update(slot) { it.copy(setupDone = true, enabled = enabled) }
         scheduler.sync(slot)
-        if (enabled) scheduler.runNow(slot)
+        if (enabled) startNow(slot, rescan = false)
+    }
+
+    /** Gallery's own network choice (independent of Folder Sync). */
+    fun setNetworkMode(mode: GalleryPolicy.NetworkMode) = changeSetting { it.copy(networkMode = mode) }
+
+    fun setChargingOnly(only: Boolean) = changeSetting { it.copy(chargingOnly = only) }
+
+    fun setMediaTypes(types: GalleryPolicy.MediaTypes) = changeSetting { it.copy(mediaTypes = types) }
+
+    /** On: only photos/videos added from now on. Off: also everything already on the phone. */
+    fun setOnlyNew(only: Boolean) = changeSetting {
+        it.copy(onlyNewSinceSec = if (only) (it.onlyNewSinceSec.takeIf { v -> v > 0L } ?: (System.currentTimeMillis() / 1000L)) else 0L)
+    }
+
+    private fun changeSetting(change: (GallerySlotSettings) -> GallerySlotSettings) {
+        val slot = settingsStore.activeSlot
+        val updated = settingsStore.update(slot, change)
+        scheduler.sync(slot)
+        scope.launch {
+            runCatching { engine.applyFilters(slot) }
+            if (updated.setupDone && updated.enabled) startNow(slot, rescan = false)
+        }
+    }
+
+    /**
+     * Starts uploading now: in this process right away (the app is open), plus an expedited job
+     * that keeps going in the background. Only one pass per account ever runs at a time.
+     */
+    private fun startNow(slot: String, rescan: Boolean) {
+        scheduler.runNow(slot)
+        scope.launch {
+            if (rescan) runCatching { engine.scan(slot, force = false) }
+            if (!engine.isRunning(slot)) runCatching { engine.run(slot) }
+            else engine.requestRerunIfRunning(slot)
+        }
     }
 
     fun markFirstVisitHandled() {
@@ -165,20 +242,46 @@ class GalleryRepository @Inject constructor(
         val slot = settingsStore.activeSlot
         scope.launch {
             accountDatabaseManager.getGalleryDatabase(slot).galleryDao().resetFailed(System.currentTimeMillis())
-            scheduler.runNow(slot)
+            startNow(slot, rescan = false)
         }
     }
 
-    fun backUpNow() {
-        val slot = settingsStore.activeSlot
-        if (!engine.requestRerunIfRunning(slot)) scheduler.runNow(slot)
+    /**
+     * Gallery used to follow the shared "Backup over Wi-Fi only" setting. Copy that value once into
+     * Gallery's own network choice, so later changes to the Folder Sync setting do not affect it.
+     */
+    private fun pinNetworkMode(slot: String) {
+        val s = settingsStore.read(slot)
+        if (s.networkMode == null) {
+            val mode = s.effectiveNetworkMode(wifiOnly())
+            settingsStore.update(slot) { it.copy(networkMode = mode) }
+        }
     }
 
-    /** App start / account switch: restore jobs and clear leftovers of a killed process. */
+    /** "Back up now": starts at once; a pass that is already running goes round once more. */
+    fun backUpNow() {
+        val slot = settingsStore.activeSlot
+        val s = settingsStore.read(slot)
+        if (!s.setupDone || !s.enabled) return
+        if (engine.requestRerunIfRunning(slot)) return
+        // Replace a job that may be stuck waiting under an old network rule.
+        scheduler.runNowReplacing(slot)
+        scope.launch { runCatching { engine.run(slot) } }
+    }
+
+    /** App start / account switch: restore jobs, clear leftovers of a killed process, continue uploads. */
     fun onAppStart() {
         scope.launch {
             engine.cleanStaging()
-            scheduler.sync(settingsStore.activeSlot)
+            val slot = settingsStore.activeSlot
+            if (settingsStore.read(slot).setupDone) pinNetworkMode(slot)
+            scheduler.sync(slot)
+            val s = settingsStore.read(slot)
+            if (s.setupDone && s.enabled) {
+                // Let the app finish starting (and Telegram connect) first.
+                kotlinx.coroutines.delay(5_000L)
+                if (!engine.isRunning(slot)) runCatching { engine.run(slot) }
+            }
         }
     }
 
@@ -198,16 +301,16 @@ class GalleryRepository @Inject constructor(
         scope.launch {
             val s = settingsStore.read(slot)
             if (!s.setupDone) return@launch
-            if (!telegram.isAuthorized(slot)) return@launch
-            val chatId = if (s.galleryChatId != 0L) s.galleryChatId else engine.ensureChannel(slot, create = false) ?: 0L
-            if (chatId != 0L && !engine.isRunning(slot)) {
-                runCatching { engine.refreshIndex(slot, chatId, force = force, cleanupStalePending = false) }
+            // New phone photos show up at once (also offline).
+            if (s.enabled && mediaStore.mediaAccess() != MediaAccess.NONE) runCatching { engine.scan(slot, force = false) }
+            val chatId = s.galleryChatId
+            if ((force || !s.enabled) && telegram.isAuthorized(slot)) {
+                val id = if (chatId != 0L) chatId else engine.ensureChannel(slot, create = false) ?: 0L
+                // Safe next to a running pass: unfinished sends are left alone here.
+                if (id != 0L) runCatching { engine.refreshIndex(slot, id, force = force, cleanupStalePending = false) }
             }
-            if (s.enabled && !engine.isRunning(slot)) {
-                runCatching { engine.scan(slot, force = false) }
-                // New items found while the app is open: start uploading without waiting for a job.
-                scheduler.runNow(slot)
-            }
+            // Uploads start (or continue) without waiting for a background job; the pass also reads new cloud items.
+            if (s.enabled) startNow(slot, rescan = false)
         }
     }
 

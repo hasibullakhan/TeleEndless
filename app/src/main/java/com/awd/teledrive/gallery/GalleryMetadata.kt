@@ -37,6 +37,22 @@ class GalleryMetadata @Inject constructor(
         return CaptureTimeParser.resolve(exif, video, device)
     }
 
+    /**
+     * Camera that took a photo, from its EXIF make and model ("Samsung SM-S918B"). Null for videos
+     * and for files without these tags. Nothing else is read.
+     */
+    fun readCamera(item: PhoneMedia, localCopy: File?): String? {
+        if (item.isVideo) return null
+        return runCatching {
+            val exif = if (localCopy != null) {
+                ExifInterface(localCopy.absolutePath)
+            } else {
+                mediaStore.openOriginal(item)?.use { ExifInterface(it) } ?: return null
+            }
+            cameraName(exif.getAttribute(ExifInterface.TAG_MAKE), exif.getAttribute(ExifInterface.TAG_MODEL))
+        }.getOrNull()
+    }
+
     private fun readExifCapture(item: PhoneMedia, localCopy: File?): CaptureTime? = runCatching {
         val exif = if (localCopy != null) {
             ExifInterface(localCopy.absolutePath)
@@ -126,6 +142,22 @@ class GalleryMetadata @Inject constructor(
     }
 
     companion object {
+        /** This phone, as shown in an item's details ("Backed up from"). */
+        fun thisDevice(): String = cameraName(Build.MANUFACTURER, Build.MODEL) ?: "Android"
+
+        /** "Make Model" without repeating the make when the model already starts with it. */
+        fun cameraName(make: String?, model: String?): String? {
+            val mk = make?.trim()?.takeIf { it.isNotEmpty() }
+            val md = model?.trim()?.takeIf { it.isNotEmpty() }
+            return when {
+                mk == null && md == null -> null
+                mk == null -> md
+                md == null -> mk.replaceFirstChar { it.uppercase() }
+                md.startsWith(mk, ignoreCase = true) -> md
+                else -> mk.replaceFirstChar { it.uppercase() } + " " + md
+            }
+        }
+
         private const val MAX_THUMB_SIDE = 320
         private const val MAX_THUMB_BYTES = 200L * 1024
 

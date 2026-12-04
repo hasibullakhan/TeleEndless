@@ -88,6 +88,47 @@ class GalleryTelegram @Inject constructor(
     suspend fun isAuthorized(slot: String): Boolean =
         send(slot, TdApi.GetAuthorizationState(), 15_000L) is TdApi.AuthorizationStateReady
 
+    /** The account's sign-in state, or null when TDLib did not answer in time. */
+    suspend fun authorizationState(slot: String): TdApi.AuthorizationState? =
+        send(slot, TdApi.GetAuthorizationState(), 15_000L) as? TdApi.AuthorizationState
+
+    enum class ChannelCheck {
+        /** Our channel: we created it and can post. */
+        OK,
+        /** Deleted, left, or not a channel we own: look for another one (or create it). */
+        GONE,
+        /** No answer right now (slow or no network): try again later, never create a second one. */
+        UNKNOWN
+    }
+
+    /**
+     * Checks the remembered Gallery channel. A channel we created is trusted even when its
+     * description was edited (the marker is put back), so a changed description never leads to a
+     * second Gallery channel.
+     */
+    suspend fun checkGalleryChannel(slot: String, chatId: Long): ChannelCheck {
+        if (chatId == 0L) return ChannelCheck.GONE
+        val chat = when (val res = send(slot, TdApi.GetChat(chatId))) {
+            is TdApi.Chat -> res
+            is TdApi.Error -> return if (res.code == 400 || res.code == 404) ChannelCheck.GONE else ChannelCheck.UNKNOWN
+            else -> return ChannelCheck.UNKNOWN
+        }
+        val type = chat.type as? TdApi.ChatTypeSupergroup ?: return ChannelCheck.GONE
+        if (!type.isChannel) return ChannelCheck.GONE
+        val sg = when (val res = send(slot, TdApi.GetSupergroup(type.supergroupId))) {
+            is TdApi.Supergroup -> res
+            is TdApi.Error -> return if (res.code == 400 || res.code == 404) ChannelCheck.GONE else ChannelCheck.UNKNOWN
+            else -> return ChannelCheck.UNKNOWN
+        }
+        if (sg.status !is TdApi.ChatMemberStatusCreator) return ChannelCheck.GONE
+        val full = send(slot, TdApi.GetSupergroupFullInfo(type.supergroupId)) as? TdApi.SupergroupFullInfo
+        if (full != null && !full.description.contains(CHANNEL_MARKER)) {
+            // Best effort: lets a reinstall find this channel again.
+            send(slot, TdApi.SetChatDescription(chatId, CHANNEL_DESCRIPTION))
+        }
+        return ChannelCheck.OK
+    }
+
     // ---- Gallery channel ------------------------------------------------------------------------
 
     /** True when [chatId] is a channel this account owns and that carries the Gallery marker. */
@@ -136,13 +177,19 @@ class GalleryTelegram @Inject constructor(
         return Result.success(best?.first)
     }
 
-    suspend fun createGalleryChannel(slot: String): Long? {
+    suspend fun createGalleryChannel(slot: String): Result<Long> {
         val result = send(
             slot,
             TdApi.CreateNewSupergroupChat(CHANNEL_TITLE, false, true, CHANNEL_DESCRIPTION, null, 0, false)
         )
-        if (result is TdApi.Error) Log.w(TAG, "Could not create the Gallery channel: ${result.code} ${result.message}")
-        return (result as? TdApi.Chat)?.id
+        return when (result) {
+            is TdApi.Chat -> Result.success(result.id)
+            is TdApi.Error -> {
+                Log.w(TAG, "Could not create the Gallery channel: ${result.code} ${result.message}")
+                Result.failure(IllegalStateException("${result.code} ${result.message}"))
+            }
+            else -> Result.failure(IllegalStateException("no answer"))
+        }
     }
 
     // ---- cloud index --------------------------------------------------------------------------
@@ -249,6 +296,8 @@ class GalleryTelegram @Inject constructor(
                                 }
                                 delay(500L)
                             }
+                            // The success update may have been missed: look for the sent message itself.
+                            findSentMessage(slot, chatId, caption)?.let { return it }
                             // Unknown outcome: the caller checks the channel before trying again.
                             throw TelegramError(0, "Message disappeared while sending")
                         }
@@ -266,6 +315,14 @@ class GalleryTelegram @Inject constructor(
                 watchedFileIds.remove(fileId)
                 uploadBytes.remove(fileId)
             }
+        }
+    }
+
+    /** A sent (not pending) document among the channel's newest messages with exactly this caption. */
+    private suspend fun findSentMessage(slot: String, chatId: Long, caption: String): TdApi.Message? {
+        val res = send(slot, TdApi.GetChatHistory(chatId, 0, 0, 30, false), 15_000L) as? TdApi.Messages ?: return null
+        return res.messages.firstOrNull { m ->
+            m.sendingState == null && (m.content as? TdApi.MessageDocument)?.caption?.text == caption
         }
     }
 

@@ -16,6 +16,8 @@ object GalleryStatus {
     const val BLOCKED_ORIGINAL = "BLOCKED_ORIGINAL"
     /** The file disappeared from the phone before it was uploaded. Kept so it is not rescanned. */
     const val GONE = "GONE"
+    /** Left out by the user's filters (media type, "only new"). Comes back when the filters change. */
+    const val SKIPPED = "SKIPPED"
 }
 
 /**
@@ -103,7 +105,13 @@ data class GalleryRemoteEntity(
     val groupId: String?,
     /** When the message was sent (upload time). Never used for the Gallery timeline. */
     val uploadedAt: Long,
-    val lastSeenRefresh: Long = 0L
+    val lastSeenRefresh: Long = 0L,
+    /** Camera that took it (EXIF make/model), when the file said so. */
+    val cameraModel: String? = null,
+    /** Phone that backed it up. */
+    val deviceModel: String? = null,
+    /** Phone folder (album) it came from. */
+    val folderName: String? = null
 )
 
 /** Light row for the Gallery grid. */
@@ -129,7 +137,36 @@ data class GalleryGridRow(
     val partCount: Int,
     val groupId: String?,
     val sha256: String?,
-    val uploadedAt: Long
+    val uploadedAt: Long,
+    val cameraModel: String?,
+    val deviceModel: String?,
+    val folderName: String?,
+    /**
+     * The same file on this phone (backed up from here), as "isVideo|mediaId|volume", for a sharp
+     * local preview. Null when it was backed up from another phone or the queue does not know it.
+     */
+    val localKey: String?
+) {
+    val localIsVideo: Boolean get() = localKey?.substringBefore('|') == "1"
+    val localMediaId: Long? get() = localKey?.split('|')?.getOrNull(1)?.toLongOrNull()
+    val localVolume: String? get() = localKey?.split('|', limit = 3)?.getOrNull(2)
+}
+
+/** A photo/video on this phone that is not (yet) in the cloud, shown in the Gallery with a badge. */
+@Immutable
+data class GalleryLocalRow(
+    val sourceKey: String,
+    val volumeName: String,
+    val mediaId: Long,
+    val isVideo: Boolean,
+    val bucketName: String,
+    val displayName: String,
+    val mimeType: String?,
+    val sizeBytes: Long,
+    val dateTakenMs: Long,
+    val dateModifiedSec: Long,
+    val status: String,
+    val lastError: String?
 )
 
 data class GalleryStatusCount(val status: String, val count: Int)
