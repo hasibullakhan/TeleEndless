@@ -28,6 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
@@ -61,6 +63,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -106,6 +111,10 @@ fun GalleryBackupSettingsScreen(
     val selection = if (setupDone) settings.selectedBuckets else draftSelection
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refresh() }
+
+    // The long list of phone folders stays folded away until the owner taps "Phone folders", so the
+    // settings below it (what, network, quality ...) are not pushed far down the screen.
+    var foldersOpen by rememberSaveable { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
         viewModel.refresh()
@@ -253,7 +262,10 @@ fun GalleryBackupSettingsScreen(
                     title = stringResource(R.string.gallery_mode_selected),
                     subtitle = stringResource(R.string.gallery_mode_selected_desc),
                     selected = mode == GalleryPolicy.FolderMode.SELECTED,
-                    onClick = { viewModel.setMode(GalleryPolicy.FolderMode.SELECTED) }
+                    onClick = {
+                        viewModel.setMode(GalleryPolicy.FolderMode.SELECTED)
+                        foldersOpen = true
+                    }
                 )
             }
             item {
@@ -264,47 +276,81 @@ fun GalleryBackupSettingsScreen(
                     onClick = { viewModel.setMode(GalleryPolicy.FolderMode.ALL) }
                 )
             }
-            item { HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) }
-
-            // Coverage: what is actually included right now.
+            // Coverage (what is included right now) + the folder list, folded by default.
             item {
                 val included = if (mode == GalleryPolicy.FolderMode.ALL) folders else folders.filter { it.bucketKey in selection }
                 val photos = included.sumOf { it.photoCount }
                 val videos = included.sumOf { it.videoCount }
-                Text(
-                    text = if (access == MediaAccess.NONE) stringResource(R.string.gallery_coverage_no_access)
-                    else stringResource(
-                        R.string.gallery_coverage,
-                        pluralStringResource(R.plurals.gallery_folder_count, included.size, included.size),
-                        pluralStringResource(R.plurals.gallery_photo_count, photos, photos),
-                        pluralStringResource(R.plurals.gallery_video_count, videos, videos)
-                    ),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                val coverage = if (access == MediaAccess.NONE) stringResource(R.string.gallery_coverage_no_access)
+                else stringResource(
+                    R.string.gallery_coverage,
+                    pluralStringResource(R.plurals.gallery_folder_count, included.size, included.size),
+                    pluralStringResource(R.plurals.gallery_photo_count, photos, photos),
+                    pluralStringResource(R.plurals.gallery_video_count, videos, videos)
                 )
-            }
-            if (loading && folders.isEmpty()) {
-                item {
-                    Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                Surface(
+                    onClick = { foldersOpen = !foldersOpen },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        Icon(Icons.Default.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                stringResource(R.string.gallery_folders_list_title, folders.size),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                coverage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                stringResource(if (foldersOpen) R.string.gallery_folders_tap_hide else R.string.gallery_folders_tap_show),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        Icon(
+                            if (foldersOpen) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
-            items(folders, key = { it.bucketKey }) { folder ->
-                FolderRow(
-                    folder = folder,
-                    checked = mode == GalleryPolicy.FolderMode.ALL || folder.bucketKey in selection,
-                    enabled = mode == GalleryPolicy.FolderMode.SELECTED,
-                    onToggle = { viewModel.toggleFolder(folder.bucketKey) }
-                )
-            }
-            if (!loading && folders.isEmpty() && access != MediaAccess.NONE) {
-                item {
-                    Text(
-                        stringResource(R.string.gallery_no_folders_found),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(20.dp)
+            if (foldersOpen) {
+                if (loading && folders.isEmpty()) {
+                    item {
+                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    }
+                }
+                items(folders, key = { it.bucketKey }) { folder ->
+                    FolderRow(
+                        folder = folder,
+                        checked = mode == GalleryPolicy.FolderMode.ALL || folder.bucketKey in selection,
+                        enabled = mode == GalleryPolicy.FolderMode.SELECTED,
+                        onToggle = { viewModel.toggleFolder(folder.bucketKey) }
                     )
+                }
+                if (!loading && folders.isEmpty() && access != MediaAccess.NONE) {
+                    item {
+                        Text(
+                            stringResource(R.string.gallery_no_folders_found),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(20.dp)
+                        )
+                    }
                 }
             }
 

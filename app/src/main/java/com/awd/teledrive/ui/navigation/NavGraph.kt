@@ -162,68 +162,52 @@ fun NavGraph(navController: NavHostController) {
                 val context = LocalContext.current
                 val activity = context as? FragmentActivity
 
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
-                ) {
-                    bottomNavScreens.forEach { screen ->
-                        val isHome = screen == Screen.Home
-                        NavigationBarItem(
-                            icon = { 
-                                Box(
-                                    modifier = if (isHome) {
-                                        Modifier.combinedClickable(
-                                            onClick = {
-                                                if (currentRoute != screen.route) {
-                                                    navController.navigate(screen.route) {
-                                                        popUpTo(Screen.Home.route) { saveState = true }
-                                                        launchSingleTop = true
-                                                        restoreState = true
-                                                    }
-                                                }
-                                            },
-                                            onLongClick = {
-                                                if (isSecureActive) {
-                                                    securityViewModel.lockSecureMode()
-                                                    android.widget.Toast.makeText(context, context.getString(R.string.secure_mode_disabled), android.widget.Toast.LENGTH_SHORT).show()
-                                                } else if (activity != null && DeviceLock.isAvailable(context)) {
-                                                    securityViewModel.onAuthStarted()
-                                                    DeviceLock.authenticate(
-                                                        activity = activity,
-                                                        title = context.getString(R.string.unlock_secure_folder),
-                                                        subtitle = context.getString(R.string.app_lock_prompt_subtitle),
-                                                        onSuccess = {
-                                                            securityViewModel.onAuthFinished()
-                                                            securityViewModel.openSecureVault()
-                                                            navController.navigate(Screen.SecureStorage.route)
-                                                        },
-                                                        onFailure = { _, _ -> securityViewModel.onAuthFinished() }
-                                                    )
-                                                } else {
-                                                    // No phone screen lock to verify with: open directly.
-                                                    securityViewModel.openSecureVault()
-                                                    navController.navigate(Screen.SecureStorage.route)
-                                                }
-                                            }
-                                        )
-                                    } else Modifier
-                                ) {
-                                    Icon(screen.icon!!, contentDescription = null) 
-                                }
-                            },
-                            label = { Text(stringResource(screen.labelRes!!)) },
+                fun goTo(route: String) {
+                    if (currentRoute != route) {
+                        navController.navigate(route) {
+                            popUpTo(Screen.Home.route) { saveState = true }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                }
+
+                SlimBottomBar(
+                    items = bottomNavScreens.map { screen ->
+                        SlimNavItem(
+                            icon = screen.icon!!,
+                            label = stringResource(screen.labelRes!!),
                             selected = currentRoute == screen.route,
-                            onClick = {
-                                if (currentRoute != screen.route) {
-                                    navController.navigate(screen.route) {
-                                        popUpTo(Screen.Home.route) { saveState = true }
-                                        launchSingleTop = true
-                                        restoreState = true
+                            onClick = { goTo(screen.route) },
+                            // Long-press on Home opens the hidden Secure Storage (unchanged behaviour).
+                            onLongClick = if (screen != Screen.Home) null else {
+                                {
+                                    if (isSecureActive) {
+                                        securityViewModel.lockSecureMode()
+                                        android.widget.Toast.makeText(context, context.getString(R.string.secure_mode_disabled), android.widget.Toast.LENGTH_SHORT).show()
+                                    } else if (activity != null && DeviceLock.isAvailable(context)) {
+                                        securityViewModel.onAuthStarted()
+                                        DeviceLock.authenticate(
+                                            activity = activity,
+                                            title = context.getString(R.string.unlock_secure_folder),
+                                            subtitle = context.getString(R.string.app_lock_prompt_subtitle),
+                                            onSuccess = {
+                                                securityViewModel.onAuthFinished()
+                                                securityViewModel.openSecureVault()
+                                                navController.navigate(Screen.SecureStorage.route)
+                                            },
+                                            onFailure = { _, _ -> securityViewModel.onAuthFinished() }
+                                        )
+                                    } else {
+                                        // No phone screen lock to verify with: open directly.
+                                        securityViewModel.openSecureVault()
+                                        navController.navigate(Screen.SecureStorage.route)
                                     }
                                 }
                             }
                         )
                     }
-                }
+                )
             }
         }
     ) { innerPadding ->

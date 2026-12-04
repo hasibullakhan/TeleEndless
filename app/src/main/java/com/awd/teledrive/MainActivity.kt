@@ -395,30 +395,22 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         title = "TeleNest"
         try {
+            // Recent-apps card: only the name and colour. The icon is left to the system, which then
+            // uses the launcher icon (adaptive, drawn in the phone's own icon shape like every other
+            // app). A custom picture here was cropped and looked zoomed in on many phones.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 setTaskDescription(
                     android.app.ActivityManager.TaskDescription.Builder()
                         .setLabel("TeleNest")
-                        .setIcon(R.drawable.ic_telenest_logo)
                         .setPrimaryColor(android.graphics.Color.WHITE)
                         .build()
                 )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                @Suppress("DEPRECATION")
-                setTaskDescription(
-                    android.app.ActivityManager.TaskDescription(
-                        "TeleNest",
-                        R.drawable.ic_telenest_logo,
-                        android.graphics.Color.WHITE
-                    )
-                )
             } else {
-                val iconBitmap = android.graphics.BitmapFactory.decodeResource(resources, R.drawable.ic_telenest_logo)
                 @Suppress("DEPRECATION")
                 setTaskDescription(
                     android.app.ActivityManager.TaskDescription(
                         "TeleNest",
-                        iconBitmap,
+                        null as android.graphics.Bitmap?,
                         android.graphics.Color.WHITE
                     )
                 )

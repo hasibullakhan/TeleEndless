@@ -3145,149 +3145,6 @@ fun SuggestedFilesSection(
 }
 
 @Composable
-fun FilterSortRow(
-    filterType: FilterType,
-    sortOrder: SortOrder,
-    sortAscending: Boolean = false,
-    onSetFilterType: (FilterType) -> Unit,
-    onSetSortOrder: (SortOrder) -> Unit,
-    onToggleSortDirection: () -> Unit = {},
-    modifier: Modifier = Modifier
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.fillMaxWidth()
-    ) {
-        androidx.compose.foundation.lazy.LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp),
-            modifier = Modifier.weight(1f)
-        ) {
-            val categories = FilterType.entries
-            items(categories) { category ->
-                FilterChip(
-                    selected = filterType == category,
-                    onClick = { onSetFilterType(category) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    ),
-                    label = {
-                        Text(
-                            when (category) {
-                                FilterType.ALL -> stringResource(R.string.filter_all)
-                                FilterType.PHOTOS -> stringResource(R.string.filter_photos)
-                                FilterType.VIDEOS -> stringResource(R.string.filter_videos)
-                                FilterType.AUDIO -> stringResource(R.string.filter_audio)
-                                FilterType.DOCUMENTS -> stringResource(R.string.filter_documents)
-                                FilterType.APKS -> stringResource(R.string.filter_apks)
-                            }
-                        )
-                    },
-                    leadingIcon = if (filterType == category) {
-                        {
-                            Icon(
-                                Icons.Default.Check,
-                                contentDescription = null,
-                                modifier = Modifier.size(FilterChipDefaults.IconSize)
-                            )
-                        }
-                    } else if (category == FilterType.APKS) {
-                        {
-                            Icon(
-                                Icons.Default.Android,
-                                contentDescription = null,
-                                modifier = Modifier.size(FilterChipDefaults.IconSize),
-                                tint = Color(0xFF3DDC84)
-                            )
-                        }
-                    } else null
-                )
-            }
-        }
-
-        Surface(
-            onClick = onToggleSortDirection,
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-            tonalElevation = 2.dp,
-            shadowElevation = 1.dp,
-            modifier = Modifier
-                .size(36.dp)
-                .testTag("sort_direction_button")
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (sortAscending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
-                    contentDescription = "Sort direction",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.width(6.dp))
-
-        var showSortMenu by remember { mutableStateOf(false) }
-        Box {
-            Surface(
-                onClick = { showSortMenu = true },
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                tonalElevation = 2.dp,
-                shadowElevation = 1.dp,
-                modifier = Modifier
-                    .size(36.dp)
-                    .testTag("sort_menu_button")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Sort,
-                        contentDescription = "Sort",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-            DropdownMenu(
-                expanded = showSortMenu,
-                onDismissRequest = { showSortMenu = false }
-            ) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.sort_name)) },
-                    onClick = { onSetSortOrder(SortOrder.NAME); showSortMenu = false },
-                    leadingIcon = { if (sortOrder == SortOrder.NAME) Icon(Icons.Default.Check, null) }
-                )
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.sort_date)) },
-                    onClick = { onSetSortOrder(SortOrder.DATE); showSortMenu = false },
-                    leadingIcon = { if (sortOrder == SortOrder.DATE) Icon(Icons.Default.Check, null) }
-                )
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.sort_size)) },
-                    onClick = { onSetSortOrder(SortOrder.SIZE); showSortMenu = false },
-                    leadingIcon = { if (sortOrder == SortOrder.SIZE) Icon(Icons.Default.Check, null) }
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                DropdownMenuItem(
-                    text = { Text(if (sortAscending) "Ascending (A→Z / Oldest)" else "Descending (Z→A / Newest)") },
-                    onClick = { onToggleSortDirection(); showSortMenu = false },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = if (sortAscending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
-                            contentDescription = null
-                        )
-                    }
-                )
-            }
-        }
-    }
-}
-
-@Composable
 fun resolveFolderColor(folder: DriveItem.Folder): Color {
     val customHex = folder.colorHex?.trim()
     if (!customHex.isNullOrEmpty()) {
@@ -5001,16 +4858,19 @@ private fun formatFullDateTime(timestampMs: Long): String {
     }
 }
 
-private val shortDateCache = android.util.LruCache<Long, String>(512)
+// Keyed by language too: after switching the app language the old words (e.g. Bengali month
+// names) must never come back from this cache.
+private val shortDateCache = android.util.LruCache<String, String>(512)
 
 private fun formatShortDate(timestampMs: Long): String {
     if (timestampMs <= 0L) return ""
-    val dayBucket = timestampMs / (60_000L * 30L)
-    shortDateCache.get(dayBucket)?.let { return it }
+    val locale = Locale.getDefault()
+    val key = locale.toLanguageTag() + "|" + (timestampMs / (60_000L * 30L))
+    shortDateCache.get(key)?.let { return it }
     return try {
-        val sdf = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+        val sdf = SimpleDateFormat("MMM dd, yyyy", locale)
         val formatted = sdf.format(Date(timestampMs))
-        shortDateCache.put(dayBucket, formatted)
+        shortDateCache.put(key, formatted)
         formatted
     } catch (_: Exception) {
         ""

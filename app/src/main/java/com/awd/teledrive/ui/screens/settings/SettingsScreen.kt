@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Phonelink
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -61,6 +62,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -132,6 +134,7 @@ data class SettingsUiState(
     val themeMode: Boolean? = null,
     val themeColor: Color,
     val isAppLockEnabled: Boolean,
+    val appLockDelayMs: Long = 60_000L,
     val totalStorageUsed: Long,
     val internalCacheSize: Long,
     val cacheSizeLimit: Long,
@@ -180,6 +183,7 @@ fun SettingsScreen(
     val isDarkMode by themeViewModel.isDarkMode.collectAsState()
     val themeColor by themeViewModel.themeColor.collectAsState()
     val isAppLockEnabled by securityViewModel.isAppLockEnabled.collectAsState()
+    val appLockDelayMs by securityViewModel.lockDelayMs.collectAsState()
     val totalStorageUsed by homeViewModel.totalStorageUsed.collectAsState()
     val internalCacheSize by viewModel.internalCacheSize.collectAsState()
     val cacheSizeLimit by viewModel.cacheSizeLimit.collectAsState()
@@ -288,6 +292,7 @@ fun SettingsScreen(
         themeMode = isDarkMode,
         themeColor = themeColor,
         isAppLockEnabled = isAppLockEnabled,
+        appLockDelayMs = appLockDelayMs,
         totalStorageUsed = totalStorageUsed,
         internalCacheSize = internalCacheSize,
         cacheSizeLimit = cacheSizeLimit,
@@ -327,6 +332,7 @@ fun SettingsScreen(
         onSetDarkMode = { themeViewModel.setDarkMode(it) },
         onSetThemeColor = { themeViewModel.setThemeColor(it) },
         onSetAppLockEnabled = requestAppLockChange,
+        onSetAppLockDelay = { securityViewModel.setLockDelayMs(it) },
         onSetAutoBackupEnabled = { backupViewModel.setAutoBackupEnabled(it) },
         onSetBackupWifiOnly = { backupViewModel.setBackupWifiOnly(it) },
         onTriggerManualBackup = { backupViewModel.triggerManualBackup() },
@@ -384,6 +390,7 @@ fun SettingsContent(
     onSetDarkMode: (Boolean?) -> Unit,
     onSetThemeColor: (Color) -> Unit,
     onSetAppLockEnabled: (Boolean) -> Unit,
+    onSetAppLockDelay: (Long) -> Unit = {},
     onSetAutoBackupEnabled: (Boolean) -> Unit,
     onSetBackupWifiOnly: (Boolean) -> Unit,
     onTriggerManualBackup: () -> Unit,
@@ -406,6 +413,7 @@ fun SettingsContent(
     var showLanguageRestartConfirm by remember { mutableStateOf(false) }
     var showCacheSizeDialog by remember { mutableStateOf(false) }
     var showCacheAgeDialog by remember { mutableStateOf(false) }
+    var showLockDelayDialog by remember { mutableStateOf(false) }
     var showImportConfirm by remember { mutableStateOf(false) }
     var showCloudBackupsDialog by remember { mutableStateOf(false) }
 
@@ -581,6 +589,52 @@ fun SettingsContent(
         )
     }
 
+    if (showLockDelayDialog) {
+        AlertDialog(
+            onDismissRequest = { showLockDelayDialog = false },
+            icon = { Icon(Icons.Default.Timer, contentDescription = null) },
+            title = { Text(stringResource(R.string.app_lock_delay_title)) },
+            text = {
+                Column {
+                    Text(
+                        stringResource(R.string.app_lock_delay_hint),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                    com.awd.teledrive.data.secure.APP_LOCK_DELAY_OPTIONS.forEach { option ->
+                        val selected = uiState.appLockDelayMs == option
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSetAppLockDelay(option)
+                                    showLockDelayDialog = false
+                                }
+                                .padding(vertical = 4.dp)
+                        ) {
+                            RadioButton(selected = selected, onClick = {
+                                onSetAppLockDelay(option)
+                                showLockDelayDialog = false
+                            })
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                formatLockDelay(option, context),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLockDelayDialog = false }) { Text(stringResource(R.string.cancel)) }
+            }
+        )
+    }
+
     if (showCacheAgeDialog) {
         AlertDialog(
             onDismissRequest = { showCacheAgeDialog = false },
@@ -741,6 +795,15 @@ fun SettingsContent(
                     accent = SettingsAccent.Violet,
                     onCheckedChange = onSetAppLockEnabled
                 )
+                if (uiState.isAppLockEnabled) {
+                    SettingsClickableRow(
+                        icon = Icons.Default.Timer,
+                        title = stringResource(R.string.app_lock_delay_title),
+                        subtitle = stringResource(R.string.app_lock_delay_subtitle, formatLockDelay(uiState.appLockDelayMs, context)),
+                        accent = SettingsAccent.Violet,
+                        onClick = { showLockDelayDialog = true }
+                    )
+                }
             }
 
             SettingsSection(title = stringResource(R.string.storage)) {
@@ -1357,6 +1420,16 @@ private fun formatSize(size: Long): String {
     val units = arrayOf("B", "KB", "MB", "GB", "TB")
     val digitGroups = (Math.log10(size.toDouble()) / Math.log10(1000.0)).toInt().coerceIn(0, units.lastIndex)
     return String.format(java.util.Locale.getDefault(), "%.1f %s", size / Math.pow(1000.0, digitGroups.toDouble()), units[digitGroups])
+}
+
+private fun formatLockDelay(ms: Long, context: android.content.Context): String {
+    val seconds = (ms / 1000L).toInt()
+    return if (seconds < 60) {
+        context.resources.getQuantityString(R.plurals.app_lock_delay_seconds, seconds, seconds)
+    } else {
+        val minutes = seconds / 60
+        context.resources.getQuantityString(R.plurals.app_lock_delay_minutes, minutes, minutes)
+    }
 }
 
 private fun formatCacheAge(seconds: Int, context: android.content.Context): String {

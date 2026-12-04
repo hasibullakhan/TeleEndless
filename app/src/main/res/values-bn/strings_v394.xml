@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App lock timer -->
+    <string name="app_lock_delay_title">আবার লক হবে</string>
+    <string name="app_lock_delay_subtitle">বাইরে %1$s থাকলে</string>
+    <string name="app_lock_delay_hint">TeleNest কতক্ষণ বন্ধ বা পেছনে থাকলে আবার ফিঙ্গারপ্রিন্ট চাইবে, সেটা বেছে নাও।</string>
+    <plurals name="app_lock_delay_seconds">
+        <item quantity="one">%d সেকেন্ড</item>
+        <item quantity="other">%d সেকেন্ড</item>
+    </plurals>
+    <plurals name="app_lock_delay_minutes">
+        <item quantity="one">%d মিনিট</item>
+        <item quantity="other">%d মিনিট</item>
+    </plurals>
+    <!-- Sort button -->
+    <string name="sort_by">সাজাও</string>
+    <string name="sort_order">ক্রম</string>
+    <string name="sort_order_newest">নতুনগুলো আগে</string>
+    <string name="sort_order_oldest">পুরোনোগুলো আগে</string>
+    <string name="sort_order_a_z">A → Z</string>
+    <string name="sort_order_z_a">Z → A</string>
+    <string name="sort_order_largest">বড়গুলো আগে</string>
+    <string name="sort_order_smallest">ছোটগুলো আগে</string>
+    <!-- Gallery settings: folded folder list -->
+    <string name="gallery_folders_list_title">ফোনের ফোল্ডার (%1$d)</string>
+    <string name="gallery_folders_tap_show">ফোল্ডার দেখতে ও বাছতে ট্যাপ কর</string>
+    <string name="gallery_folders_tap_hide">ফোল্ডারগুলো লুকাতে ট্যাপ কর</string>
+</resources>

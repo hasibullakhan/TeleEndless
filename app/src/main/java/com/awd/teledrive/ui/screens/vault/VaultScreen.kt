@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -29,6 +30,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -91,12 +95,23 @@ fun VaultScreen(
         }
     }
 
+    // Once the owner leaves, nothing of the Vault is shown again while the screen slides away:
+    // showing the lock screen here asked for the fingerprint on the way out.
+    var leaving by remember { mutableStateOf(false) }
     val leave: () -> Unit = {
-        viewModel.leave()
-        onBack()
+        if (!leaving) {
+            leaving = true
+            viewModel.leave()
+            onBack()
+        }
     }
-    BackHandler {
+    BackHandler(enabled = !leaving) {
         if (state !is VaultState.Unlocked || !viewModel.goUp()) leave()
+    }
+
+    if (leaving) {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+        return
     }
 
     when (state) {

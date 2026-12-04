@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <!-- App lock timer -->
+    <string name="app_lock_delay_title">Lock again after</string>
+    <string name="app_lock_delay_subtitle">%1$s in the background</string>
+    <string name="app_lock_delay_hint">How long TeleNest can stay in the background before it asks for your fingerprint again.</string>
+    <plurals name="app_lock_delay_seconds">
+        <item quantity="one">%d second</item>
+        <item quantity="other">%d seconds</item>
+    </plurals>
+    <plurals name="app_lock_delay_minutes">
+        <item quantity="one">%d minute</item>
+        <item quantity="other">%d minutes</item>
+    </plurals>
+    <!-- Sort button -->
+    <string name="sort_by">Sort by</string>
+    <string name="sort_order">Order</string>
+    <string name="sort_order_newest">Newest first</string>
+    <string name="sort_order_oldest">Oldest first</string>
+    <string name="sort_order_a_z">A → Z</string>
+    <string name="sort_order_z_a">Z → A</string>
+    <string name="sort_order_largest">Largest first</string>
+    <string name="sort_order_smallest">Smallest first</string>
+    <!-- Gallery settings: folded folder list -->
+    <string name="gallery_folders_list_title">Phone folders (%1$d)</string>
+    <string name="gallery_folders_tap_show">Tap to see and choose folders</string>
+    <string name="gallery_folders_tap_hide">Tap to hide the folders</string>
+</resources>

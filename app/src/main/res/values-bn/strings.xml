@@ -164,7 +164,7 @@
     <string name="app_lock_title">অ্যাপ লক</string>
     <string name="app_lock_desc_on">চালু · ফোনের স্ক্রিন লক দিয়ে</string>
     <string name="app_lock_desc_off">ফিঙ্গারপ্রিন্ট, ফেস, PIN বা প্যাটার্ন দিয়ে TeleNest লক করুন</string>
-    <string name="app_lock_footer">TeleNest আপনার ফোনের লকটাই ব্যবহার করে, তাই আলাদা কোনো পাসওয়ার্ড মনে রাখতে হবে না। ১ মিনিট বাইরে থাকলে আবার লক হয়ে যায়। এনক্রিপ্টেড ফাইল TeleNest-এর ভেতরে আগের মতোই নিজে থেকে খুলবে।</string>
+    <string name="app_lock_footer">TeleNest আপনার ফোনের লকটাই ব্যবহার করে, তাই আলাদা কোনো পাসওয়ার্ড মনে রাখতে হবে না। \"আবার লক হবে\"-তে যে সময় বেছে নেবে, ততক্ষণ বাইরে থাকলে আবার লক হয়ে যাবে। এনক্রিপ্টেড ফাইল TeleNest-এর ভেতরে আগের মতোই নিজে থেকে খুলবে।</string>
     <string name="app_lock_prompt_title">TeleNest আনলক করুন</string>
     <string name="app_lock_prompt_subtitle">ফোনের স্ক্রিন লক ব্যবহার করুন</string>
     <string name="app_lock_locked_title">TeleNest লক করা আছে</string>

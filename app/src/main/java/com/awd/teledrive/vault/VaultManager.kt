@@ -389,6 +389,12 @@ class VaultManager @Inject constructor(
     }
 
     private fun completeUnlock(vaultKey: ByteArray) {
+        // A fingerprint or password answer that arrives after the owner left the Vault must not
+        // open it again in the background (that kept screenshots blocked in the whole app).
+        if (!session.isScreenOpen()) {
+            vaultKey.fill(0)
+            return
+        }
         val slot = slot()
         session.unlock(vaultKey)
         val keys = session.currentKeys()

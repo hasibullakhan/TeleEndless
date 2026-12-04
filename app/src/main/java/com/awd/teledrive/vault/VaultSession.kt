@@ -79,6 +79,9 @@ class VaultSession @Inject constructor(
         recomputeSecure()
     }
 
+    /** True while the Vault screen is on display (also while a Vault file is open in a viewer). */
+    fun isScreenOpen(): Boolean = screenOpen
+
     fun setScreenOpen(open: Boolean) {
         screenOpen = open
         recomputeSecure()
@@ -93,7 +96,8 @@ class VaultSession @Inject constructor(
     private fun recomputeSecure() {
         // Screenshots are blocked only while the Vault is open (files visible). Setup, password and
         // recovery-code screens allow them: the owner wants people to be able to keep the password.
-        _windowSecure.value = keys != null && !allowScreenshots
+        // Only while the Vault screen is open: after leaving it the rest of the app always allows them.
+        _windowSecure.value = keys != null && screenOpen && !allowScreenshots
     }
 
     fun onAppStopped(now: Long = System.currentTimeMillis()) {

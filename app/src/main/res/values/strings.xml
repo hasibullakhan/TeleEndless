@@ -409,7 +409,7 @@
     <string name="app_lock_title">App lock</string>
     <string name="app_lock_desc_on">On · uses your phone\'s screen lock</string>
     <string name="app_lock_desc_off">Lock TeleNest with your fingerprint, face, PIN or pattern</string>
-    <string name="app_lock_footer">TeleNest uses the same lock as your phone, so there is no extra password to remember. It locks again after 1 minute in the background. Encrypted files still open automatically inside TeleNest.</string>
+    <string name="app_lock_footer">TeleNest uses the same lock as your phone, so there is no extra password to remember. It locks again after the time you choose in \"Lock again after\". Encrypted files still open automatically inside TeleNest.</string>
     <string name="app_lock_prompt_title">Unlock TeleNest</string>
     <string name="app_lock_prompt_subtitle">Use your phone\'s screen lock</string>
     <string name="app_lock_locked_title">TeleNest is locked</string>
