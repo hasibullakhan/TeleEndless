@@ -149,7 +149,10 @@ fun NavGraph(navController: NavHostController) {
     }
 
     val bottomNavScreens = listOf(Screen.Home, Screen.Gallery, Screen.Starred)
-    val shouldShowBottomBar = currentRoute in bottomNavScreens.map { it.route } && currentRoute != Screen.SecureStorage.route
+    // The bottom bar hides while the keyboard is open, so the screen keeps its room for typing.
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+    val imeVisible = androidx.compose.foundation.layout.WindowInsets.isImeVisible
+    val shouldShowBottomBar = currentRoute in bottomNavScreens.map { it.route } && currentRoute != Screen.SecureStorage.route && !imeVisible
 
     Scaffold(
         bottomBar = {

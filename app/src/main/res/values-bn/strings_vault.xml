@@ -30,7 +30,7 @@
     <string name="vault_strength_strong">শক্তিশালী</string>
     <string name="vault_recovery_title">তোর recovery code</string>
     <string name="vault_recovery_intro">password ভুলে গেলে এই code-ই একমাত্র উপায়। যত্ন করে রাখ।</string>
-    <string name="vault_recovery_confirm_label">নিশ্চিত করতে তৃতীয় গ্রুপটা লেখ</string>
+    <string name="vault_recovery_confirm_label">দয়া করে CONFIRM লেখ</string>
     <string name="vault_recovery_finish">সেভ করেছি, শেষ কর</string>
     <string name="vault_recovery_save_picture">ছবি হিসেবে সেভ কর</string>
     <string name="vault_recovery_warn_paper">সবচেয়ে ভালো: কাগজে লিখে নিরাপদ জায়গায় রাখ।</string>

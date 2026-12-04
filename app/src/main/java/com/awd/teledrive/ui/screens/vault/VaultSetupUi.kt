@@ -56,6 +56,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.ImeAction
 import com.awd.teledrive.R
 import com.awd.teledrive.vault.RecoveryCode
 import com.awd.teledrive.vault.RecoveryCodePicture
@@ -64,6 +67,8 @@ import com.awd.teledrive.vault.VaultPasswordPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private const val CONFIRM_WORD = "confirm"
 
 /** The rules list and the strength bar under a "new password" field. */
 @Composable
@@ -226,8 +231,8 @@ internal fun RecoveryStep(
         onDispose { viewModel.setAllowScreenshots(false) }
     }
     var typed by remember { mutableStateOf("") }
-    val expected = RecoveryCode.group(code, 2)
-    val confirmed = typed.uppercase().filter { it.isLetterOrDigit() } == expected
+    // The owner asked for a simple check: typing the word "confirm" (any upper/lower case) finishes.
+    val confirmed = typed.trim().equals(CONFIRM_WORD, ignoreCase = true)
 
     Scaffold(topBar = { VaultTopBar(stringResource(R.string.vault_recovery_title), onBack) }) { padding ->
         Column(
@@ -238,10 +243,19 @@ internal fun RecoveryStep(
             Spacer(Modifier.height(16.dp))
             OutlinedTextField(
                 value = typed,
-                onValueChange = { typed = it.take(7) },
-                label = { Text(stringResource(R.string.vault_recovery_confirm_label)) },
+                onValueChange = { typed = it.take(20) },
+                placeholder = {
+                    Text(
+                        stringResource(R.string.vault_recovery_confirm_label),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                textStyle = LocalTextStyle.current.copy(textAlign = TextAlign.Center),
                 singleLine = true,
                 enabled = !busy,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (confirmed && !busy) onFinish() }),
                 modifier = Modifier.fillMaxWidth()
             )
             if (error != null) {

@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -486,7 +488,16 @@ class MainActivity : AppCompatActivity() {
                         color = MaterialTheme.colorScheme.background
                     ) {
                         val navController = rememberNavController()
-                        NavGraph(navController = navController)
+                        // Keyboard: the whole app sits above the keyboard (any keyboard height), so a text
+                        // field being typed into is never hidden. WindowInsets.ime follows the keyboard's
+                        // own open/close animation (Android 11+), so screens slide up and down smoothly.
+                        androidx.compose.foundation.layout.Box(
+                            modifier = androidx.compose.ui.Modifier
+                                .fillMaxSize()
+                                .imePadding()
+                        ) {
+                            NavGraph(navController = navController)
+                        }
 
                         GlobalUpdateDialog(
                             updateState = updateState,
