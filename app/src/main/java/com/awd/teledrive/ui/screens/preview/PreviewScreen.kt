@@ -333,7 +333,12 @@ fun PreviewPager(
         }
     ) { pageIndex, state ->
         val file = items[pageIndex]
-        val transfer = transfers[file.remoteUniqueId] ?: transfers.values.find { it.fileId == file.telegramFileId }
+        // A stored file id can belong to another file after an app restart: only accept an id match
+        // whose transfer has no unique id of its own yet, or the same one.
+        val transfer = transfers[file.remoteUniqueId] ?: transfers.values.find {
+            it.fileId == file.telegramFileId && (it.remoteUniqueId == file.remoteUniqueId ||
+                it.remoteUniqueId.startsWith("prev_") || it.remoteUniqueId.toLongOrNull() != null)
+        }
 
         // An encrypted file's localPath is scrambled bytes: wait for the decrypted copy.
         val displayPath = if (file.isEncrypted) decryptedPaths[file.id] else file.localPath

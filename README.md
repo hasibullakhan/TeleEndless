@@ -15,6 +15,7 @@
 
 [**Download**](https://github.com/hasibullakhan/TeleNest/releases/latest) •
 [**Features**](#-features) •
+[**Handbook**](docs/FEATURES.md) •
 [**Privacy & security**](#-privacy--security) •
 [**Limitations**](#-honest-limitations) •
 [**Build from source**](#-build-from-source) •
@@ -37,6 +38,15 @@
 TeleNest is a **native client**: it uses the official **TDLib** library to talk to Telegram directly over MTProto. There is no TeleNest server between your phone and Telegram. Your login, your files and your keys never pass through a third party.
 
 Storage is whatever your Telegram account gives you: Telegram does not charge for cloud storage, and files are kept as long as your account exists.
+
+---
+
+## 🆕 What's new in 3.9.9
+
+- **Correct Gallery thumbnails:** fixed tiles that could show an unrelated older Telegram photo after the app restarted (the photo that opened was already correct). Previews are re-created once after updating.
+- **Same fix for Drive previews and transfers:** sharp previews and download progress now always follow the right file.
+- **Since 3.9.7 / 3.9.8 (first stable release with these):** Gallery trash (30 days), *Backup stopped* list, the backup stays when a photo is deleted on the phone, Folder Sync removed (it could delete phone files), Android cloud backup of the Telegram session turned off.
+- New, complete [Feature Handbook](docs/FEATURES.md).
 
 ---
 
@@ -72,7 +82,7 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 
 - **Byte-for-byte originals:** photos and videos are uploaded as untouched documents, including their location data (TeleNest asks for Android's media-location permission for this; it never reads the location itself).
 - **Verified:** each file's SHA-256 is computed on the phone and stored with the backup. A file counts as backed up only when Telegram has every part; a restore is kept only when its SHA-256 and size match.
-- **Your choice of folders:** Camera only, chosen folders, or every folder on the phone; photos and/or videos; optionally only new photos from now on.
+- **Your choice of folders:** every folder on the phone (new ones included) or only the folders you tick, for example just Camera; photos and/or videos; optionally only new photos from now on.
 - **Network and battery rules:** Wi-Fi only, Wi-Fi + mobile data, or mobile data only; optionally only while charging. Runs in the background with a progress notification.
 - **Where backups go:** Saved Messages (default) or a private "TeleNest Gallery" channel. Changing it later only affects new uploads; both places are always read.
 - **Timeline grid:** cloud backups and phone photos that are not backed up yet, in one grid sorted by the real capture date (EXIF / video date, else the file date), with "not backed up yet" badges.

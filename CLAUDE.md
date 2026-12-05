@@ -100,7 +100,9 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 - Bug: Gallery tiles showed old, unrelated Telegram photos while the viewer opened the right one. Cause: TDLib file ids are only valid for one app run; `gallery_remote.telegramFileId/thumbnailFileId` and the global `fileUpdates` collector (update by file id) mixed up files after a restart.
 - Fix: ids are fetched fresh per message (`GalleryRepository.freshIds` via GetMessage, cached per run, key slot:chat:message) and DAO path updates are keyed by (chatId, messageId) (`updateFileIds`, `updateThumbnailPath`, `updateLocalPath`). No global fileUpdates collector in GalleryRepository any more. Grid tiles build the sharp-preview file only with the fresh id (`currentFileId`).
 - One-time cleanup `forgetWrongPreviewsOnce` (prefs `gallery_fixes`): `forgetAllPaths` per account, and once per install empties `sharp_previews` and Coil's memory+disk cache (wrong previews were stored under correct keys). First Gallery open after the update re-downloads previews.
+- Same class fixed elsewhere: `SharpPreviewManager.create` resolves the file from its message (`resolveCurrentFile`: GetMessage, photo size matched by unique id; stored id only if its unique id still matches); `TransferRepository` looks up the Drive item for the download date by unique id only; `PreviewScreen` accepts an id-only transfer match only for transfers without their own unique id. Drive downloads already went through GetMessage; Vault works from messages.
 - Never store/compare TDLib file ids across runs; use `remote.uniqueId` or (chat, message).
+- `docs/FEATURES.md` rewritten to match the app (removed master password, Folder Sync auto-backup, APK inspector claims).
 - README rewritten (features, privacy, honest limitations, build, releases).
 
 ## Keyboard (since 3.9.2)

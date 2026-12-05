@@ -217,7 +217,7 @@ class TransferRepository @Inject constructor(
                         lastProgressMap.remove(targetUniqueId)
                         if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
                             val driveItem = try {
-                                driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, fileId)
+                                if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
                             } catch (_: Exception) {
                                 null
                             }

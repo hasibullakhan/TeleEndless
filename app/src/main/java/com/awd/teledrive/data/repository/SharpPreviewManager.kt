@@ -112,13 +112,18 @@ class SharpPreviewManager @Inject constructor(
         val target = previewFile(file)
         val existingLocal = file.localPath?.takeIf { it.isNotEmpty() && File(it).exists() }
         var downloadedHere = false
-        var tdFileId = file.telegramFileId
+        // TDLib file ids are only valid for one app run: a stored id can point at another file
+        // after a restart. Resolve the file again from its message and check its unique id.
+        val known = if (existingLocal != null) null else (resolveCurrentFile(file) ?: run {
+            failed.add(keyOf(file))
+            return null
+        })
+        var tdFileId = known?.id ?: file.telegramFileId
         val sourcePath = existingLocal ?: run {
             // Already in Telegram's own cache (opened earlier)? Use it and leave it alone.
-            val known = getFile(file.telegramFileId)
             val knownPath = known?.local?.path?.takeIf { known.local.isDownloadingCompleted && it.isNotEmpty() && File(it).exists() }
             if (knownPath != null) return@run knownPath
-            val downloaded = downloadOriginal(file.telegramFileId) ?: return null
+            val downloaded = downloadOriginal(tdFileId) ?: return null
             tdFileId = downloaded.id
             downloadedHere = true
             downloaded.local.path.takeIf { downloaded.local.isDownloadingCompleted && it.isNotEmpty() }
@@ -153,6 +158,36 @@ class SharpPreviewManager @Inject constructor(
             scope.launch { trimCache() }
         }
         return target.absolutePath
+    }
+
+    /**
+     * The file of [file]'s message as TDLib knows it in this run, or null when the message is gone
+     * or holds another file. Falls back to the stored id only when its unique id still matches.
+     */
+    private suspend fun resolveCurrentFile(file: DriveItem.File): TdApi.File? {
+        val fromMessage = getMessage(file.parentChatId, file.id)?.let { documentOf(it, file.remoteUniqueId) }
+        if (fromMessage != null) {
+            return fromMessage.takeIf { file.remoteUniqueId.isBlank() || it.remote.uniqueId == file.remoteUniqueId }
+        }
+        if (file.telegramFileId == 0) return null
+        return getFile(file.telegramFileId)?.takeIf { it.remote.uniqueId.isNotEmpty() && it.remote.uniqueId == file.remoteUniqueId }
+    }
+
+    private fun documentOf(message: TdApi.Message, uniqueId: String): TdApi.File? = when (val c = message.content) {
+        is TdApi.MessageDocument -> c.document.document
+        is TdApi.MessagePhoto -> c.photo.sizes.firstOrNull { it.photo.remote.uniqueId == uniqueId }?.photo
+            ?: c.photo.sizes.maxByOrNull { it.width * it.height }?.photo
+        is TdApi.MessageVideo -> c.video.video
+        else -> null
+    }
+
+    private suspend fun getMessage(chatId: Long, messageId: Long): TdApi.Message? {
+        if (chatId == 0L || messageId == 0L) return null
+        return suspendCancellableCoroutine { cont ->
+            telegramClient.send(TdApi.GetMessage(chatId, messageId)) { result ->
+                if (cont.isActive) cont.resume(result as? TdApi.Message)
+            }
+        }
     }
 
     private suspend fun getFile(fileId: Int): TdApi.File? =
