@@ -67,6 +67,9 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -77,6 +80,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -144,12 +148,25 @@ fun GalleryScreen(
     val batch by viewModel.batch.collectAsState()
     val driveFolders by viewModel.driveFolders.collectAsState()
     val trashCount by viewModel.trashCount.collectAsState()
+    val favoriteShas by viewModel.favoriteShas.collectAsState()
+    val favoritesOnly by viewModel.favoritesOnly.collectAsState()
     val selectionMode = selected.isNotEmpty()
     var confirmDelete by remember { mutableStateOf<List<GalleryItemUi>?>(null) }
     var copyItems by remember { mutableStateOf<List<GalleryItemUi>?>(null) }
     val context = LocalContext.current
 
     BackHandler(enabled = selectionMode) { viewModel.clearSelection() }
+    BackHandler(enabled = favoritesOnly && !selectionMode) { viewModel.setFavoritesOnly(false) }
+    LaunchedEffect(Unit) {
+        viewModel.favoriteEvents.collect { (made, n) ->
+            val text = when {
+                n == 0 -> context.getString(R.string.gallery_favorite_failed)
+                made -> context.resources.getQuantityString(R.plurals.gallery_favorited_n, n, n)
+                else -> context.resources.getQuantityString(R.plurals.gallery_unfavorited_n, n, n)
+            }
+            android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // First visit of an account that was never set up: show where Gallery backup is set up, once.
     LaunchedEffect(Unit) {
@@ -228,8 +245,15 @@ fun GalleryScreen(
     Scaffold(
         topBar = {
             if (selectionMode) {
+                val chosen = viewModel.selectedItems()
+                // All chosen items are favourites already: the star takes them out again.
+                val allFavorite = chosen.isNotEmpty() && chosen.all { item ->
+                    GalleryViewModel.shaOf(item)?.lowercase()?.let { it in favoriteShas } == true
+                }
                 SelectionTopBar(
                     count = selected.size,
+                    allFavorite = allFavorite,
+                    onFavorite = { viewModel.setFavorite(viewModel.selectedItems(), !allFavorite) },
                     onClose = viewModel::clearSelection,
                     onSelectAll = viewModel::selectAll,
                     onDelete = { confirmDelete = viewModel.selectedItems() },
@@ -237,9 +261,16 @@ fun GalleryScreen(
                     onSave = { viewModel.saveSelectedToPhone(viewModel.selectedItems()) }
                 )
             } else CenterAlignedTopAppBar(
+                navigationIcon = {
+                    if (favoritesOnly) {
+                        IconButton(onClick = { viewModel.setFavoritesOnly(false) }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.gallery_show_all))
+                        }
+                    }
+                },
                 title = {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(stringResource(R.string.gallery), fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(if (favoritesOnly) R.string.gallery_favorites else R.string.gallery), fontWeight = FontWeight.SemiBold)
                         if (itemCount > 0) {
                             Text(
                                 pluralStringResource(R.plurals.gallery_item_count, itemCount, itemCount),
@@ -250,6 +281,13 @@ fun GalleryScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { viewModel.setFavoritesOnly(!favoritesOnly) }) {
+                        Icon(
+                            if (favoritesOnly) Icons.Default.Star else Icons.Default.StarBorder,
+                            contentDescription = stringResource(if (favoritesOnly) R.string.gallery_show_all else R.string.gallery_show_favorites),
+                            tint = if (favoritesOnly) Color(0xFFFFC107) else LocalContentColor.current
+                        )
+                    }
                     if (itemCount > 0) {
                         IconButton(onClick = { columns = when (columns) { 3 -> 4; 4 -> 5; else -> 3 } }) {
                             Icon(
@@ -283,7 +321,7 @@ fun GalleryScreen(
                 .fillMaxSize()
                 .padding(top = padding.calculateTopPadding())
         ) {
-            item(key = "status", span = { GridItemSpan(maxLineSpan) }, contentType = "status") {
+            if (!favoritesOnly) item(key = "status", span = { GridItemSpan(maxLineSpan) }, contentType = "status") {
                 GalleryStatusCard(
                     header = header,
                     hasItems = itemCount > 0,
@@ -293,7 +331,11 @@ fun GalleryScreen(
                     onBackUpNow = viewModel::backUpNow
                 )
             }
-            if (itemCount == 0 && header.overall != GalleryPolicy.Overall.NOT_SET_UP) {
+            if (favoritesOnly && itemCount == 0) {
+                item(key = "empty_fav", span = { GridItemSpan(maxLineSpan) }, contentType = "empty") {
+                    EmptyFavorites()
+                }
+            } else if (itemCount == 0 && header.overall != GalleryPolicy.Overall.NOT_SET_UP) {
                 item(key = "empty", span = { GridItemSpan(maxLineSpan) }, contentType = "empty") {
                     EmptyGallery(header.overall)
                 }
@@ -309,6 +351,7 @@ fun GalleryScreen(
                         resolveFileId = viewModel::currentFileId,
                         selectionMode = selectionMode,
                         isSelected = item.key in selected,
+                        isFavorite = GalleryViewModel.shaOf(item)?.lowercase()?.let { it in favoriteShas } == true,
                         onClick = {
                             if (selectionMode) {
                                 viewModel.toggleSelected(item.key)
@@ -405,7 +448,8 @@ internal fun GalleryTile(
     onLongClick: () -> Unit,
     /** Small text on the tile's top edge (the trash shows the days left). */
     footer: String? = null,
-    showLocalBadge: Boolean = true
+    showLocalBadge: Boolean = true,
+    isFavorite: Boolean = false
 ) {
     val label = stringResource(if (item.isVideo) R.string.gallery_video_label else R.string.gallery_photo_label, item.displayName)
     val scale by animateFloatAsState(if (isSelected) 0.86f else 1f, label = "tileScale")
@@ -445,6 +489,19 @@ internal fun GalleryTile(
             }
         }
         if (item is GalleryItemUi.Local && showLocalBadge) LocalBadge(item.row.status, Modifier.align(Alignment.TopEnd))
+        if (isFavorite) {
+            Icon(
+                Icons.Default.Star,
+                contentDescription = stringResource(R.string.gallery_favorites),
+                tint = Color(0xFFFFC107),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(3.dp)
+                    .background(Color.Black.copy(alpha = 0.35f), CircleShape)
+                    .padding(2.dp)
+                    .size(14.dp)
+            )
+        }
         if (footer != null) {
             Text(
                 footer,
@@ -484,6 +541,8 @@ internal fun GalleryTile(
 @Composable
 private fun SelectionTopBar(
     count: Int,
+    allFavorite: Boolean,
+    onFavorite: () -> Unit,
     onClose: () -> Unit,
     onSelectAll: () -> Unit,
     onDelete: () -> Unit,
@@ -497,6 +556,13 @@ private fun SelectionTopBar(
         title = { Text(pluralStringResource(R.plurals.gallery_selected_count, count, count), fontWeight = FontWeight.SemiBold) },
         actions = {
             IconButton(onClick = onSelectAll) { Icon(Icons.Default.SelectAll, contentDescription = stringResource(R.string.gallery_select_all)) }
+            IconButton(onClick = onFavorite) {
+                Icon(
+                    if (allFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = stringResource(if (allFavorite) R.string.gallery_favorite_remove else R.string.gallery_favorite_add),
+                    tint = if (allFavorite) Color(0xFFFFC107) else LocalContentColor.current
+                )
+            }
             IconButton(onClick = onSave) { Icon(Icons.Default.FileDownload, contentDescription = stringResource(R.string.gallery_save_to_phone)) }
             IconButton(onClick = onCopy) { Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = stringResource(R.string.gallery_copy_to_drive)) }
             IconButton(onClick = onDelete) { Icon(Icons.Default.DeleteOutline, contentDescription = stringResource(R.string.gallery_delete_from_cloud)) }
@@ -880,6 +946,30 @@ private fun StatusCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun EmptyFavorites() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 64.dp, start = 32.dp, end = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            Icons.Default.StarBorder,
+            contentDescription = null,
+            modifier = Modifier.size(56.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            stringResource(R.string.gallery_favorites_empty),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+        )
     }
 }
 

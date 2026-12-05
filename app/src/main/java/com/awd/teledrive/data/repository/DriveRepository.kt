@@ -2010,6 +2010,8 @@ class DriveRepository @Inject constructor(
         if (isGalleryBackupMessage(chatId, message)) return null
         if (isVaultMessage(message)) return null
         if (isManifestFileMessage(message)) return null
+        // The Gallery's trash/favourites state file (Saved Messages) is not a Drive file.
+        if (com.awd.teledrive.gallery.GalleryCloudState.isStateMessage(message)) return null
         val isSecureFolder = currentManifest.secureFolderChatIds.contains(chatId)
         val content = message.content
         

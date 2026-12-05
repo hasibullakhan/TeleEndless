@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -59,7 +61,19 @@ fun GalleryViewerScreen(
 ) {
     val startIndex = remember(items) { items.indexOfFirst { it.key == startKey }.coerceAtLeast(0) }
     val restore by viewModel.restore.collectAsState()
+    val favoriteShas by viewModel.favoriteShas.collectAsState()
     var infoItem by remember { mutableStateOf<GalleryItemUi?>(null) }
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        viewModel.favoriteEvents.collect { (made, n) ->
+            val text = when {
+                n == 0 -> context.getString(R.string.gallery_favorite_failed)
+                made -> context.resources.getQuantityString(R.plurals.gallery_favorited_n, n, n)
+                else -> context.resources.getQuantityString(R.plurals.gallery_unfavorited_n, n, n)
+            }
+            android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
 
     MediaViewerScaffold(
         count = items.size,
@@ -68,7 +82,13 @@ fun GalleryViewerScreen(
         titleOf = { items[it].displayName },
         onBack = onBack,
         actions = { page ->
-            ViewerAction(Icons.Outlined.Info, stringResource(R.string.viewer_info)) { infoItem = items.getOrNull(page) }
+            val item = items.getOrNull(page)
+            val favorite = item != null && GalleryViewModel.shaOf(item)?.lowercase()?.let { it in favoriteShas } == true
+            ViewerAction(
+                if (favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                stringResource(if (favorite) R.string.gallery_favorite_remove else R.string.gallery_favorite_add)
+            ) { item?.let { viewModel.setFavorite(listOf(it), !favorite) } }
+            ViewerAction(Icons.Outlined.Info, stringResource(R.string.viewer_info)) { infoItem = item }
         }
     ) { page, state ->
         ViewerPage(item = items[page], state = state, viewModel = viewModel)

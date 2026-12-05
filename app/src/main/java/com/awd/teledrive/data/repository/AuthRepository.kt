@@ -57,6 +57,7 @@ class AuthRepository @Inject constructor(
     private val accountDatabaseManager: AccountDatabaseManager,
     private val gallerySettingsStore: com.awd.teledrive.gallery.GallerySettingsStore,
     private val vaultLocalStore: com.awd.teledrive.vault.VaultLocalStore,
+    private val galleryCloudState: dagger.Lazy<com.awd.teledrive.gallery.GalleryCloudState>,
     @param:ApplicationContext private val context: Context,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -575,6 +576,8 @@ class AuthRepository @Inject constructor(
         // Messages, so signing in again brings it back (password or recovery code needed).
         // Without this a new account on the reused "default" slot saw the old vault as "Locked".
         try { vaultLocalStore.deleteAll(clean) } catch (_: Exception) {}
+        // This phone's copy of the account's Gallery trash/favourites (the cloud copy stays).
+        try { galleryCloudState.get().forget(clean) } catch (_: Exception) {}
         clearSharedPreviewCaches()
     }
 
