@@ -49,7 +49,10 @@ data class TeleDriveManifest(
     val fileMetadataIds: Map<String, Long> = emptyMap(),
     val deletedFolderIds: Map<String, Long> = emptyMap(),
     val trashedFileIds: Map<String, Long> = emptyMap(),
-    val trashedFolderIds: Map<String, Long> = emptyMap()
+    val trashedFolderIds: Map<String, Long> = emptyMap(),
+    /** 2 = written by a version that keeps [items] (trash, stars, file places with times). */
+    val stateVersion: Int = 0,
+    val items: Map<String, ItemMarks> = emptyMap()
 )
 
 @Serializable
@@ -66,4 +69,32 @@ data class MoveCopyDestination(
     val isVirtual: Boolean = false,
     val targetChatId: Long = 0L,
     val targetVirtualId: String = "0"
+)
+
+/**
+ * What the user did to one item, with the time of each change (milliseconds). Two copies are merged
+ * field by field (the later change wins), so the result is the same on every phone, whatever the
+ * order in which phones and reinstalls read and write it.
+ *
+ * Drive keys: "f:<chatId>_<messageId>" file, "v:<virtualId>" virtual folder, "c:<chatId>" channel folder.
+ * Gallery keys: "<sha256>:<length>".
+ */
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@Serializable
+data class ItemMarks(
+    /** Put in the trash at. */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val tr: Long = 0L,
+    /** Taken out of the trash (restored, or "back up again") at. */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val un: Long = 0L,
+    /** Starred (Drive) / added to favourites (Gallery) at. */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val st: Long = 0L,
+    /** Star / favourite removed at. */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val us: Long = 0L,
+    /** Drive file: its virtual folder ("0" = top level of its chat). */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val vf: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val vfAt: Long = 0L,
+    /** Trash entry taken over from an older app version: shown in the trash, never deleted automatically. */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val lg: Boolean = false,
+    /** Gallery: deleted for good (all cloud copies) at. */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val pg: Long = 0L
 )

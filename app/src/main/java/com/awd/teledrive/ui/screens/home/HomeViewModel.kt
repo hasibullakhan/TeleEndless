@@ -573,6 +573,10 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    fun setItemsStarred(items: List<DriveItem>, starred: Boolean) {
+        driveRepository.setStarred(items, starred)
+    }
+
     fun renameItem(item: DriveItem, newName: String) {
         viewModelScope.launch {
             driveRepository.renameItem(item, newName)

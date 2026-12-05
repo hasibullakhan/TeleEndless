@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.11.0: stars in the cloud, multi-select star -->
+    <string name="drive_star">Add star</string>
+    <string name="drive_unstar">Remove star</string>
+    <string name="drive_more_actions">More actions</string>
+    <plurals name="drive_starred_n">
+        <item quantity="one">%d item starred</item>
+        <item quantity="other">%d items starred</item>
+    </plurals>
+    <plurals name="drive_unstarred_n">
+        <item quantity="one">Star removed from %d item</item>
+        <item quantity="other">Star removed from %d items</item>
+    </plurals>
+</resources>

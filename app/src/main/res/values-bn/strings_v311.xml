@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="drive_star">স্টার দিন</string>
+    <string name="drive_unstar">স্টার সরান</string>
+    <string name="drive_more_actions">আরও অপশন</string>
+    <plurals name="drive_starred_n">
+        <item quantity="one">%dটি আইটেমে স্টার দেওয়া হয়েছে</item>
+        <item quantity="other">%dটি আইটেমে স্টার দেওয়া হয়েছে</item>
+    </plurals>
+    <plurals name="drive_unstarred_n">
+        <item quantity="one">%dটি আইটেম থেকে স্টার সরানো হয়েছে</item>
+        <item quantity="other">%dটি আইটেম থেকে স্টার সরানো হয়েছে</item>
+    </plurals>
+</resources>
