@@ -125,6 +125,50 @@ object GalleryPolicy {
         return ((left + day - 1) / day).toInt()
     }
 
+    // ---- duplicate copies -------------------------------------------------------------------
+
+    /** One indexed Gallery message (a whole file or one part of a split file). */
+    data class CopyPart(
+        val chatId: Long,
+        val messageId: Long,
+        val sha256: String,
+        val byteLength: Long,
+        val partIndex: Int,
+        val partCount: Int,
+        val groupId: String?,
+        val uploadedAt: Long
+    )
+
+    /**
+     * Messages to delete so that every file (same SHA-256 and length) keeps exactly one complete
+     * copy in the cloud: the oldest complete copy stays. Incomplete split copies are left alone, and
+     * nothing is deleted for a file that has no complete copy.
+     */
+    fun duplicateMessages(parts: List<CopyPart>): List<Pair<Long, Long>> {
+        val out = ArrayList<Pair<Long, Long>>()
+        for ((_, sameBytes) in parts.groupBy { it.sha256 to it.byteLength }) {
+            // Each complete copy as its list of messages.
+            val copies = ArrayList<List<CopyPart>>()
+            sameBytes.filter { it.partCount <= 1 }.forEach { copies += listOf(it) }
+            sameBytes.filter { it.partCount > 1 && it.groupId != null }
+                .groupBy { it.chatId to it.groupId }
+                .values.forEach { group ->
+                    val n = group.first().partCount
+                    val byIndex = group.groupBy { it.partIndex }
+                    if ((0 until n).all { byIndex.containsKey(it) }) {
+                        // One message per part; an extra message for the same part is a duplicate too.
+                        copies += (0 until n).map { i -> byIndex.getValue(i).minBy { it.messageId } }
+                        group.filter { p -> byIndex.getValue(p.partIndex).minBy { it.messageId } !== p }
+                            .forEach { out += it.chatId to it.messageId }
+                    }
+                }
+            if (copies.size <= 1) continue
+            val keep = copies.minWith(compareBy<List<CopyPart>>({ c -> c.minOf { it.uploadedAt } }, { c -> c.minOf { it.messageId } }))
+            copies.filter { it !== keep }.forEach { c -> c.forEach { out += it.chatId to it.messageId } }
+        }
+        return out
+    }
+
     // ---- is the file on the phone right now ---------------------------------------------------
 
     /**

@@ -242,6 +242,14 @@ interface GalleryDao {
     @Query("DELETE FROM gallery_remote WHERE chatId = :chatId AND messageId IN (:messageIds)")
     suspend fun deleteRemote(chatId: Long, messageIds: List<Long>)
 
+    /** Every indexed Gallery message with a content hash (for finding duplicate copies). */
+    @Query("SELECT * FROM gallery_remote WHERE sha256 IS NOT NULL")
+    suspend fun getAllRemoteWithSha(): List<GalleryRemoteEntity>
+
+    /** Items recorded as backed up with these bytes. */
+    @Query("SELECT * FROM gallery_queue WHERE status = 'DONE' AND sha256 = :sha")
+    suspend fun getDoneBySha(sha: String): List<GalleryQueueEntity>
+
     /** The cloud copy was deleted by the user: keep the phone item, never upload it again. */
     @Query("UPDATE gallery_queue SET status = 'REMOVED', remoteChatId = 0, remoteMessageIds = NULL, updatedAt = :now WHERE sha256 = :sha")
     suspend fun markRemovedBySha(sha: String, now: Long)

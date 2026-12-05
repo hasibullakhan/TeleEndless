@@ -34,7 +34,7 @@ import javax.inject.Singleton
 /** Why the last backup pass stopped early. */
 enum class GalleryStopReason {
     NONE, WAITING_FOR_WIFI, WAITING_FOR_MOBILE, WAITING_FOR_CHARGING, OFFLINE, SIGNED_OUT, NO_PERMISSION,
-    PAUSED, ACCOUNT_NOT_ACTIVE, CHANNEL_UNAVAILABLE, ERROR;
+    PAUSED, ACCOUNT_NOT_ACTIVE, CHANNEL_UNAVAILABLE, INDEX_NOT_READY, ERROR;
 
     companion object {
         fun parse(name: String?): GalleryStopReason? = entries.firstOrNull { it.name == name }
@@ -101,6 +101,7 @@ class GalleryBackupEngine @Inject constructor(
         /** Saved Messages was the upload place at some point (so it is read even after a switch). */
         private const val K_SAVED_USED = "saved_used"
         private const val K_LAST_CHANNEL_LOOKUP = "channel_last_lookup"
+        private const val K_INDEX_OK_PREFIX = "index_ok_"
         private const val CHANNEL_LOOKUP_EVERY_MS = 24 * 3_600_000L
         private const val K_LAST_REFRESH = "index_last"
         private const val FULL_SCAN_EVERY_MS = 24 * 3_600_000L
@@ -234,7 +235,10 @@ class GalleryBackupEngine @Inject constructor(
         setPhase(GalleryPhase.PREPARING)
         val places = resolveLocations(slot, createChannel = settings.enabled, lookForChannel = false)
         for (id in places.indexed) {
-            runCatching { refreshIndex(slot, id, force = false, cleanupStalePending = true) }
+            // A chat never read completely on this install (fresh install, reinstall, cleared data)
+            // is read in full now, so items already backed up are known before anything uploads.
+            val needFull = !settingsStore.getBoolean(slot, K_INDEX_OK_PREFIX + id)
+            runCatching { refreshIndex(slot, id, force = needFull, cleanupStalePending = true) }
                 .onFailure { if (it is CancellationException) throw it }
         }
         runCatching { handleGoneChats(slot) }.onFailure { if (it is CancellationException) throw it }
@@ -244,6 +248,13 @@ class GalleryBackupEngine @Inject constructor(
         if (!settings.enabled) return GalleryStopReason.PAUSED
         val chatId = places.destination ?: return GalleryStopReason.CHANNEL_UNAVAILABLE
         if (mediaStore.mediaAccess() == MediaAccess.NONE) return GalleryStopReason.NO_PERMISSION
+        // Never upload before every Gallery place was read completely once on this install, and
+        // (with no channel known) before the chat list was searched for an older Gallery channel:
+        // otherwise a reinstall would upload everything a second time.
+        if (!indexReady(slot, places)) {
+            noteError("index:not_ready")
+            return GalleryStopReason.INDEX_NOT_READY
+        }
 
         setPhase(GalleryPhase.SCANNING)
         scan(slot, force = false)
@@ -276,6 +287,15 @@ class GalleryBackupEngine @Inject constructor(
     }
 
     private fun sharedWifiOnly(): Boolean = secureSettings.legacySharedWifiOnly()
+
+    /** True when every Gallery place has been read completely at least once on this install. */
+    fun indexReady(slot: String, places: GalleryPlaces): Boolean {
+        val s = clean(slot)
+        if (places.indexed.any { !settingsStore.getBoolean(s, K_INDEX_OK_PREFIX + it) }) return false
+        val settings = settingsStore.read(s)
+        if (settings.galleryChatId == 0L && settingsStore.getLong(s, K_LAST_CHANNEL_LOOKUP) == 0L) return false
+        return true
+    }
 
     /** The networks this account's Gallery Backup may use right now. */
     fun networkMode(slot: String): GalleryPolicy.NetworkMode = settingsStore.read(clean(slot)).effectiveNetworkMode(sharedWifiOnly())
@@ -398,7 +418,8 @@ class GalleryBackupEngine @Inject constructor(
             ensureChannel(s, create = toChannel && createChannel)
         } else {
             val now = System.currentTimeMillis()
-            if (lookForChannel || now - settingsStore.getLong(s, K_LAST_CHANNEL_LOOKUP) > CHANNEL_LOOKUP_EVERY_MS) {
+            val lastLookup = settingsStore.getLong(s, K_LAST_CHANNEL_LOOKUP)
+            if (lookForChannel || lastLookup == 0L || now - lastLookup > CHANNEL_LOOKUP_EVERY_MS) {
                 // After a reinstall: backups made to a Gallery channel earlier are found and shown again.
                 val found = telegram.findExistingGalleryChannel(s)
                 if (found.isSuccess) settingsStore.putLong(s, K_LAST_CHANNEL_LOOKUP, now)
@@ -406,13 +427,12 @@ class GalleryBackupEngine @Inject constructor(
             } else null
         }
         channelId?.let { indexed += it }
-        var savedId: Long? = null
-        if (!toChannel || settingsStore.getBoolean(s, K_SAVED_USED)) {
-            savedId = telegram.savedMessagesChatId(s)
-            if (savedId != null) {
-                indexed += savedId
-                if (!toChannel) settingsStore.putBoolean(s, K_SAVED_USED, true)
-            }
+        // Saved Messages is always read: backups made there earlier (also before a reinstall) must
+        // be known, or they would be uploaded a second time.
+        val savedId: Long? = telegram.savedMessagesChatId(s)
+        if (savedId != null) {
+            indexed += savedId
+            if (!toChannel) settingsStore.putBoolean(s, K_SAVED_USED, true)
         }
         return GalleryPlaces(if (toChannel) channelId else savedId, indexed.toList())
     }
@@ -522,6 +542,7 @@ class GalleryBackupEngine @Inject constructor(
             if (full && complete) {
                 dao.deleteRemoteNotSeen(chatId, refreshId)
                 settingsStore.putLong(s, fullKey, now)
+                settingsStore.putBoolean(s, K_INDEX_OK_PREFIX + chatId, true)
                 // Backups deleted outside TeleNest must not stay "backed up" (they would vanish
                 // from the grid and never upload again). Rows finished after this read started
                 // are skipped: their messages may simply not have been read yet.
@@ -606,6 +627,102 @@ class GalleryBackupEngine @Inject constructor(
             val n = parts.first().partCount
             val byIndex = parts.associateBy { it.partIndex }
             if ((0 until n).all { byIndex.containsKey(it) }) parts.first().chatId to (0 until n).map { byIndex.getValue(it).messageId } else null
+        }
+    }
+
+    /**
+     * Searches every Gallery place on Telegram's side for messages whose caption carries [sha], adds
+     * what it finds to the index and returns true when something was found. Best effort: a failed
+     * search simply returns false.
+     */
+    private suspend fun findCopyOnServer(slot: String, sha: String, length: Long): Boolean {
+        val s = clean(slot)
+        val settings = settingsStore.read(s)
+        val chats = LinkedHashSet<Long>()
+        telegram.savedMessagesChatId(s)?.let { chats += it }
+        if (settings.galleryChatId != 0L) chats += settings.galleryChatId
+        var found = false
+        val refreshId = System.currentTimeMillis()
+        for (chatId in chats) {
+            val messages = runCatching { telegram.searchByText(s, chatId, sha) }.getOrNull().orEmpty()
+            val rows = messages.mapNotNull { toRemote(chatId, it, refreshId) }.filter { it.sha256 == sha && it.byteLength == length }
+            if (rows.isNotEmpty()) {
+                lock(indexLocks, s).withLock { dao(s).upsertRemote(rows) }
+                found = true
+            }
+        }
+        return found
+    }
+
+    // ---- duplicate copies -----------------------------------------------------------------------
+
+    /** Extra cloud copies found: [files] files have [messages] messages too many, using [bytes]. */
+    data class DuplicatePlan(val files: Int, val messages: List<Pair<Long, Long>>, val bytes: Long)
+
+    /**
+     * Reads every Gallery place completely and works out which messages are extra copies of a file
+     * that already has an older complete copy. Null when the cloud could not be read completely.
+     */
+    suspend fun findDuplicates(slot: String): DuplicatePlan? = withContext(Dispatchers.IO) {
+        val s = clean(slot)
+        val places = resolveLocations(s, createChannel = false, lookForChannel = true)
+        var complete = true
+        for (id in places.indexed) {
+            val ok = runCatching { refreshIndex(s, id, force = true, cleanupStalePending = false) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrDefault(false)
+            if (!ok) complete = false
+        }
+        if (!complete || !indexReady(s, places)) return@withContext null
+        val rows = dao(s).getAllRemoteWithSha()
+        val parts = rows.mapNotNull { r ->
+            val sha = r.sha256 ?: return@mapNotNull null
+            GalleryPolicy.CopyPart(r.chatId, r.messageId, sha, r.byteLength, r.partIndex, r.partCount, r.groupId, r.uploadedAt)
+        }
+        val plan = GalleryPolicy.duplicateMessages(parts)
+        val keys = plan.toHashSet()
+        val extra = rows.filter { (it.chatId to it.messageId) in keys }
+        DuplicatePlan(
+            files = extra.mapNotNull { it.sha256 }.distinct().size,
+            messages = plan,
+            bytes = extra.sumOf { it.partSize }
+        )
+    }
+
+    /**
+     * Deletes the extra copies of [plan] from Telegram (the oldest complete copy of every file
+     * stays) and points backed-up items at the copy that stays. Null while a backup pass is running.
+     */
+    suspend fun removeDuplicates(slot: String, plan: DuplicatePlan): Int? = withContext(Dispatchers.IO) {
+        val s = clean(slot)
+        val runLock = lock(runLocks, s)
+        if (!runLock.tryLock()) return@withContext null
+        try {
+            val dao = dao(s)
+            val shas = HashSet<Pair<String, Long>>()
+            var deleted = 0
+            for ((chatId, ids) in plan.messages.groupBy({ it.first }, { it.second })) {
+                for (chunk in ids.chunked(100)) {
+                    chunk.forEach { id -> dao.getRemote(chatId, id)?.let { r -> r.sha256?.let { shas += it to r.byteLength } } }
+                    telegram.deleteMessages(s, chatId, chunk)
+                    lock(indexLocks, s).withLock { dao.deleteRemote(chatId, chunk) }
+                    deleted += chunk.size
+                }
+            }
+            // Items recorded as backed up by a copy that was just removed now point at the one that stays.
+            val now = System.currentTimeMillis()
+            for ((sha, length) in shas) {
+                val keep = completeCopy(dao, sha, length) ?: continue
+                for (row in dao.getDoneBySha(sha)) {
+                    val ids = keep.second.joinToString(",")
+                    if (row.remoteChatId != keep.first || row.remoteMessageIds != ids) {
+                        dao.upsertQueue(row.copy(remoteChatId = keep.first, remoteMessageIds = ids, updatedAt = now))
+                    }
+                }
+            }
+            deleted
+        } finally {
+            runLock.unlock()
         }
     }
 
@@ -893,6 +1010,15 @@ class GalleryBackupEngine @Inject constructor(
             completeCopy(dao, staged.sha256, staged.length)?.let { (copyChat, ids) ->
                 dao.upsertQueue(row.copy(status = GalleryStatus.DONE, sha256 = staged.sha256, remoteChatId = copyChat, remoteMessageIds = ids.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis()))
                 return GalleryStopReason.NONE
+            }
+
+            // 2b. Not in the local index: ask Telegram itself (search by the file's SHA-256 in every
+            // Gallery place) so a copy that the index missed is never uploaded a second time.
+            if (findCopyOnServer(slot, staged.sha256, staged.length)) {
+                completeCopy(dao, staged.sha256, staged.length)?.let { (copyChat, ids) ->
+                    dao.upsertQueue(row.copy(status = GalleryStatus.DONE, sha256 = staged.sha256, remoteChatId = copyChat, remoteMessageIds = ids.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis()))
+                    return GalleryStopReason.NONE
+                }
             }
 
             // 3. Capture date and preview (from the copy, never from upload time).

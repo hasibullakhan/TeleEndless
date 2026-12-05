@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gallery_problem_index">কোন ছবিগুলো আগেই ব্যাকআপ করা আছে তা দেখা হচ্ছে। এটা শেষ হলে আপলোড শুরু হবে।</string>
+    <string name="gallery_dupes_title">ডুপ্লিকেট ব্যাকআপ মুছুন</string>
+    <string name="gallery_dupes_row_sub">যেসব ছবি ও ভিডিও ক্লাউডে একাধিকবার আছে সেগুলো খুঁজুন</string>
+    <string name="gallery_dupes_checking">আপনার ব্যাকআপগুলো পড়া হচ্ছে…</string>
+    <string name="gallery_dupes_removing">বাড়তি কপিগুলো মোছা হচ্ছে…</string>
+    <string name="gallery_dupes_not_readable">এই মুহূর্তে আপনার সব ব্যাকআপ পড়া যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।</string>
+    <string name="gallery_dupes_none">কোনো ডুপ্লিকেট পাওয়া যায়নি। প্রতিটি ছবি ও ভিডিও একবারই ব্যাকআপ করা আছে।</string>
+    <string name="gallery_dupes_busy">এখন ব্যাকআপ চলছে। ব্যাকআপ থামান বা শেষ হওয়া পর্যন্ত অপেক্ষা করুন, তারপর আবার চেষ্টা করুন।</string>
+    <string name="gallery_dupes_remove">কপিগুলো মুছুন</string>
+    <plurals name="gallery_dupes_found">
+        <item quantity="one">%1$dটি ছবি বা ভিডিও একাধিকবার ব্যাকআপ হয়েছে (বাড়তি %2$s)। সবচেয়ে পুরনো কপিটি থাকবে; শুধু বাড়তি কপিগুলো Telegram থেকে মোছা হবে। এই ফোনের কোনো ফাইল মোছা হবে না।</item>
+        <item quantity="other">%1$dটি ছবি ও ভিডিও একাধিকবার ব্যাকআপ হয়েছে (বাড়তি %2$s)। প্রতিটির সবচেয়ে পুরনো কপিটি থাকবে; শুধু বাড়তি কপিগুলো Telegram থেকে মোছা হবে। এই ফোনের কোনো ফাইল মোছা হবে না।</item>
+    </plurals>
+    <plurals name="gallery_dupes_done">
+        <item quantity="one">হয়ে গেছে। %1$dটি আইটেমের বাড়তি কপি মোছা হয়েছে।</item>
+        <item quantity="other">হয়ে গেছে। %1$dটি আইটেমের বাড়তি কপি মোছা হয়েছে।</item>
+    </plurals>
+</resources>

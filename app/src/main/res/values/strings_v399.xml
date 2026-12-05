@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gallery_problem_index">Checking which photos are already backed up. Uploading starts when that is finished.</string>
+    <string name="gallery_dupes_title">Remove duplicate backups</string>
+    <string name="gallery_dupes_row_sub">Find photos and videos that are in the cloud more than once</string>
+    <string name="gallery_dupes_checking">Reading your backups…</string>
+    <string name="gallery_dupes_removing">Removing extra copies…</string>
+    <string name="gallery_dupes_not_readable">Your backups could not be read completely right now. Check the connection and try again.</string>
+    <string name="gallery_dupes_none">No duplicates found. Every photo and video is backed up once.</string>
+    <string name="gallery_dupes_busy">A backup is running. Pause it or wait until it finishes, then try again.</string>
+    <string name="gallery_dupes_remove">Remove copies</string>
+    <plurals name="gallery_dupes_found">
+        <item quantity="one">%1$d photo or video is backed up more than once (%2$s extra). The oldest copy stays; only the extra copies are deleted from Telegram. Files on this phone are not touched.</item>
+        <item quantity="other">%1$d photos and videos are backed up more than once (%2$s extra). The oldest copy of each stays; only the extra copies are deleted from Telegram. Files on this phone are not touched.</item>
+    </plurals>
+    <plurals name="gallery_dupes_done">
+        <item quantity="one">Done. Extra copies of %1$d item were removed.</item>
+        <item quantity="other">Done. Extra copies of %1$d items were removed.</item>
+    </plurals>
+</resources>

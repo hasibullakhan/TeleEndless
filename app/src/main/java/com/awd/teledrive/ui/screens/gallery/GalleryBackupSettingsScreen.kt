@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Info
@@ -111,6 +112,7 @@ fun GalleryBackupSettingsScreen(
     val remainingBytes by viewModel.remainingBytes.collectAsState()
     val trashCount by viewModel.trashCount.collectAsState()
     val stoppedCount by viewModel.stoppedCount.collectAsState()
+    val duplicates by viewModel.duplicates.collectAsState()
     val networkMode = viewModel.networkMode(settings)
 
     val setupDone = settings.setupDone
@@ -118,6 +120,12 @@ fun GalleryBackupSettingsScreen(
     val selection = if (setupDone) settings.selectedBuckets else draftSelection
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refresh() }
+
+    GalleryDuplicatesDialog(
+        state = duplicates,
+        onRemove = { viewModel.removeDuplicates(it) },
+        onDismiss = { viewModel.dismissDuplicates() }
+    )
 
     // The long list of phone folders stays folded away until the owner taps "Phone folders", so the
     // settings below it (what, network, quality ...) are not pushed far down the screen.
@@ -485,6 +493,14 @@ fun GalleryBackupSettingsScreen(
                         onClick = onOpenStopped
                     )
                 }
+                item {
+                    GalleryLinkRow(
+                        icon = Icons.Default.ContentCopy,
+                        title = stringResource(R.string.gallery_dupes_title),
+                        subtitle = stringResource(R.string.gallery_dupes_row_sub),
+                        onClick = { viewModel.checkDuplicates() }
+                    )
+                }
                 item { SectionTitle(stringResource(R.string.gallery_diag_title)) }
                 item {
                     val mine = engine.slot == settings.slot && engine.lastRunAt > 0L
@@ -782,4 +798,49 @@ private fun FolderRow(folder: PhoneFolder, checked: Boolean, enabled: Boolean, o
             )
         }
     }
+}
+
+/** Finding and removing extra cloud copies of the same photos and videos. */
+@Composable
+private fun GalleryDuplicatesDialog(
+    state: GalleryBackupViewModel.DuplicatesUi,
+    onRemove: (com.awd.teledrive.gallery.GalleryBackupEngine.DuplicatePlan) -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (state == GalleryBackupViewModel.DuplicatesUi.Idle) return
+    val context = LocalContext.current
+    val busy = state == GalleryBackupViewModel.DuplicatesUi.Checking || state == GalleryBackupViewModel.DuplicatesUi.Removing
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(stringResource(R.string.gallery_dupes_title)) },
+        text = {
+            when (state) {
+                GalleryBackupViewModel.DuplicatesUi.Checking, GalleryBackupViewModel.DuplicatesUi.Removing -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(14.dp))
+                    Text(stringResource(if (state == GalleryBackupViewModel.DuplicatesUi.Checking) R.string.gallery_dupes_checking else R.string.gallery_dupes_removing))
+                }
+                GalleryBackupViewModel.DuplicatesUi.NotReadable -> Text(stringResource(R.string.gallery_dupes_not_readable))
+                GalleryBackupViewModel.DuplicatesUi.NoneFound -> Text(stringResource(R.string.gallery_dupes_none))
+                GalleryBackupViewModel.DuplicatesUi.Busy -> Text(stringResource(R.string.gallery_dupes_busy))
+                is GalleryBackupViewModel.DuplicatesUi.Done -> Text(pluralStringResource(R.plurals.gallery_dupes_done, state.files, state.files))
+                is GalleryBackupViewModel.DuplicatesUi.Found -> Text(
+                    pluralStringResource(R.plurals.gallery_dupes_found, state.plan.files, state.plan.files, Formatter.formatShortFileSize(context, state.plan.bytes))
+                )
+                GalleryBackupViewModel.DuplicatesUi.Idle -> Unit
+            }
+        },
+        confirmButton = {
+            if (state is GalleryBackupViewModel.DuplicatesUi.Found) {
+                Button(onClick = { onRemove(state.plan) }) { Text(stringResource(R.string.gallery_dupes_remove)) }
+            } else if (!busy) {
+                androidx.compose.material3.TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.ok)) }
+            }
+        },
+        dismissButton = {
+            if (state is GalleryBackupViewModel.DuplicatesUi.Found) {
+                androidx.compose.material3.TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) }
+            }
+        }
+    )
 }

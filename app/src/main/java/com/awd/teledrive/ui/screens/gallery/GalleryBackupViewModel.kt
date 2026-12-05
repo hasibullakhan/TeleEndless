@@ -149,6 +149,47 @@ class GalleryBackupViewModel @Inject constructor(
 
     /** The network choice in effect (the old shared Wi-Fi setting until one is picked here). */
     fun networkMode(s: GallerySlotSettings): GalleryPolicy.NetworkMode = s.effectiveNetworkMode(repository.wifiOnly())
+    // ---- duplicate copies in the cloud ----
+
+    sealed interface DuplicatesUi {
+        data object Idle : DuplicatesUi
+        data object Checking : DuplicatesUi
+        data object NotReadable : DuplicatesUi
+        data object NoneFound : DuplicatesUi
+        data class Found(val plan: com.awd.teledrive.gallery.GalleryBackupEngine.DuplicatePlan) : DuplicatesUi
+        data object Removing : DuplicatesUi
+        data object Busy : DuplicatesUi
+        data class Done(val files: Int) : DuplicatesUi
+    }
+
+    private val _duplicates = MutableStateFlow<DuplicatesUi>(DuplicatesUi.Idle)
+    val duplicates: StateFlow<DuplicatesUi> = _duplicates.asStateFlow()
+
+    fun checkDuplicates() {
+        if (_duplicates.value == DuplicatesUi.Checking || _duplicates.value == DuplicatesUi.Removing) return
+        _duplicates.value = DuplicatesUi.Checking
+        viewModelScope.launch {
+            val plan = runCatching { repository.findDuplicates() }.getOrNull()
+            _duplicates.value = when {
+                plan == null -> DuplicatesUi.NotReadable
+                plan.messages.isEmpty() -> DuplicatesUi.NoneFound
+                else -> DuplicatesUi.Found(plan)
+            }
+        }
+    }
+
+    fun removeDuplicates(plan: com.awd.teledrive.gallery.GalleryBackupEngine.DuplicatePlan) {
+        _duplicates.value = DuplicatesUi.Removing
+        viewModelScope.launch {
+            val n = runCatching { repository.removeDuplicates(plan) }.getOrNull()
+            _duplicates.value = if (n == null) DuplicatesUi.Busy else DuplicatesUi.Done(plan.files)
+        }
+    }
+
+    fun dismissDuplicates() {
+        if (_duplicates.value != DuplicatesUi.Checking && _duplicates.value != DuplicatesUi.Removing) _duplicates.value = DuplicatesUi.Idle
+    }
+
     fun retryFailed() = repository.retryFailed()
     fun backUpNow() = repository.backUpNow()
 }

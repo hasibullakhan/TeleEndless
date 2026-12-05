@@ -41,7 +41,13 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 
 ---
 
-## 🆕 What's new in 3.9.9
+## 🆕 What's new in 3.10.0
+
+- **Reinstalling never uploads your Gallery twice:** after a new install TeleNest first reads all your existing backups and also asks Telegram for each file's fingerprint (SHA-256) before uploading, so a photo that is already backed up is only recorded, never sent again.
+- **Remove duplicate backups:** *Gallery backup settings › Remove duplicate backups* finds photos and videos that are in the cloud more than once and deletes the extra copies (the oldest copy stays; phone files are never touched).
+- **Drive trash survives a reinstall:** the folder list and the trash are kept safely in your Telegram cloud, also when you have many files, so deleted items stay in the trash after reinstalling.
+
+## What's new in 3.9.9
 
 - **Correct Gallery thumbnails:** fixed tiles that could show an unrelated older Telegram photo after the app restarted (the photo that opened was already correct). Previews are re-created once after updating.
 - **Same fix for Drive previews and transfers:** sharp previews and download progress now always follow the right file.

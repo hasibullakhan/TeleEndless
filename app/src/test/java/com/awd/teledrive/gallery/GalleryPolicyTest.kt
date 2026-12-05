@@ -160,4 +160,33 @@ class GalleryPolicyTest {
         assertTrue(GalleryPolicy.presenceAnswerTrusted(presentCount = 0, knownOnPhone = 3))
         assertFalse(GalleryPolicy.presenceAnswerTrusted(presentCount = 0, knownOnPhone = 500))
     }
+
+    private fun part(chat: Long, msg: Long, sha: String, len: Long = 10, idx: Int = 0, n: Int = 1, group: String? = null, at: Long = msg) =
+        GalleryPolicy.CopyPart(chat, msg, sha, len, idx, n, group, at)
+
+    @Test
+    fun duplicates_keepOldestSingleCopy() {
+        val plan = GalleryPolicy.duplicateMessages(listOf(part(1, 5, "a"), part(1, 9, "a"), part(2, 3, "a", at = 100), part(1, 7, "b")))
+        assertEquals(setOf(1L to 9L, 2L to 3L), plan.toSet())
+    }
+
+    @Test
+    fun duplicates_sameShaDifferentLengthAreDifferentFiles() {
+        assertTrue(GalleryPolicy.duplicateMessages(listOf(part(1, 1, "a", len = 10), part(1, 2, "a", len = 11))).isEmpty())
+    }
+
+    @Test
+    fun duplicates_splitCopies() {
+        val first = listOf(part(1, 1, "s", idx = 0, n = 2, group = "g1"), part(1, 2, "s", idx = 1, n = 2, group = "g1"))
+        val second = listOf(part(1, 10, "s", idx = 0, n = 2, group = "g2"), part(1, 11, "s", idx = 1, n = 2, group = "g2"))
+        val incomplete = listOf(part(1, 20, "s", idx = 0, n = 2, group = "g3"))
+        val plan = GalleryPolicy.duplicateMessages(first + second + incomplete)
+        assertEquals(setOf(1L to 10L, 1L to 11L), plan.toSet())
+    }
+
+    @Test
+    fun duplicates_noneWhenNoCompleteCopy() {
+        val plan = GalleryPolicy.duplicateMessages(listOf(part(1, 1, "s", idx = 0, n = 2, group = "g1"), part(1, 2, "s", idx = 0, n = 2, group = "g2")))
+        assertTrue(plan.isEmpty())
+    }
 }

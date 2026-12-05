@@ -548,6 +548,12 @@ class GalleryRepository @Inject constructor(
     suspend fun deleteFromTrashNow(items: List<GalleryTrashItem>): Int =
         engine.purgeTrash(settingsStore.activeSlot, expiredOnly = false, only = items.map { it.entry })
 
+    /** Extra copies of the same files in the cloud (null when the cloud could not be read completely). */
+    suspend fun findDuplicates(): GalleryBackupEngine.DuplicatePlan? = engine.findDuplicates(settingsStore.activeSlot)
+
+    /** Deletes the extra copies; null while a backup is running. */
+    suspend fun removeDuplicates(plan: GalleryBackupEngine.DuplicatePlan): Int? = engine.removeDuplicates(settingsStore.activeSlot, plan)
+
     /** Empties the trash: every item in it is deleted from the cloud now. */
     suspend fun emptyTrash(): Int = engine.purgeTrash(settingsStore.activeSlot, expiredOnly = false)
 

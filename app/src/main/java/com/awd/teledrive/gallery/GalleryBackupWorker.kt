@@ -93,7 +93,7 @@ class GalleryBackupWorker(
         when (stop) {
             GalleryStopReason.WAITING_FOR_WIFI, GalleryStopReason.WAITING_FOR_MOBILE, GalleryStopReason.OFFLINE -> scheduler.resumeWhenNetworkAllows(slot)
             GalleryStopReason.WAITING_FOR_CHARGING -> scheduler.resumeWhenCharging(slot)
-            GalleryStopReason.ERROR, GalleryStopReason.CHANNEL_UNAVAILABLE, GalleryStopReason.SIGNED_OUT -> scheduler.retryLater(slot)
+            GalleryStopReason.ERROR, GalleryStopReason.CHANNEL_UNAVAILABLE, GalleryStopReason.INDEX_NOT_READY, GalleryStopReason.SIGNED_OUT -> scheduler.retryLater(slot)
             else -> Unit
         }
         scheduler.armContentTrigger(slot)
