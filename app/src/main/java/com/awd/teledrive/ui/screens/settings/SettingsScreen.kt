@@ -139,8 +139,6 @@ data class SettingsUiState(
     val internalCacheSize: Long,
     val cacheSizeLimit: Long,
     val cacheAgeLimit: Int,
-    val isAutoBackupEnabled: Boolean,
-    val lastBackupTime: Long,
     val currentLanguage: String,
     val downloadUri: String?,
     val versionName: String,
@@ -152,7 +150,6 @@ data class SettingsUiState(
 @Composable
 fun SettingsScreen(
     onBack: () -> Unit,
-    onNavigateToBackupFolders: () -> Unit,
     onNavigateToFeedback: () -> Unit,
     onNavigateToCacheDetails: () -> Unit,
     onNavigateToCloudAnalysis: () -> Unit,
@@ -165,7 +162,6 @@ fun SettingsScreen(
     themeViewModel: ThemeViewModel = hiltViewModel(),
     securityViewModel: SecurityViewModel = hiltViewModel(),
     homeViewModel: HomeViewModel = hiltViewModel(),
-    backupViewModel: BackupViewModel = hiltViewModel(),
     galleryBackupViewModel: com.awd.teledrive.ui.screens.gallery.GalleryBackupViewModel = hiltViewModel()
 ) {
     val gallerySettings by galleryBackupViewModel.settings.collectAsState()
@@ -188,9 +184,6 @@ fun SettingsScreen(
     val internalCacheSize by viewModel.internalCacheSize.collectAsState()
     val cacheSizeLimit by viewModel.cacheSizeLimit.collectAsState()
     val cacheAgeLimit by viewModel.cacheAgeLimit.collectAsState()
-    val isAutoBackupEnabled by backupViewModel.isAutoBackupEnabled.collectAsState()
-    val isBackupWifiOnly by backupViewModel.isBackupWifiOnly.collectAsState()
-    val lastBackupTime by backupViewModel.lastBackupTime.collectAsState()
     val currentLanguage by viewModel.currentLanguage.collectAsState()
     val downloadUri by viewModel.downloadUri.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
@@ -277,16 +270,6 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        backupViewModel.feedback.collect { feedback ->
-            val msg = when (feedback) {
-                BackupFeedback.NoFolders -> context.getString(R.string.no_backup_folders)
-                BackupFeedback.Starting -> context.getString(R.string.backup_starting)
-            }
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-        }
-    }
-
     val uiState = SettingsUiState(
         isDarkMode = isDarkMode ?: isSystemInDarkTheme(),
         themeMode = isDarkMode,
@@ -297,8 +280,6 @@ fun SettingsScreen(
         internalCacheSize = internalCacheSize,
         cacheSizeLimit = cacheSizeLimit,
         cacheAgeLimit = cacheAgeLimit,
-        isAutoBackupEnabled = isAutoBackupEnabled,
-        lastBackupTime = lastBackupTime,
         currentLanguage = currentLanguage,
         downloadUri = downloadUri,
         versionName = viewModel.versionName,
@@ -310,7 +291,6 @@ fun SettingsScreen(
     SettingsContent(
         uiState = uiState,
         isThumbnailAutoDownloadEnabled = isThumbnailAutoDownloadEnabled,
-        isBackupWifiOnly = isBackupWifiOnly,
         galleryRowSubtitle = galleryRowSubtitle,
         galleryActive = galleryActive,
         focusGallery = focusGallery,
@@ -324,7 +304,6 @@ fun SettingsScreen(
             context.startActivity(intent)
             (context as? android.app.Activity)?.finish()
         },
-        onNavigateToBackupFolders = onNavigateToBackupFolders,
         onNavigateToCacheDetails = onNavigateToCacheDetails,
         onNavigateToCloudAnalysis = onNavigateToCloudAnalysis,
         onNavigateToAbout = onNavigateToAbout,
@@ -333,9 +312,6 @@ fun SettingsScreen(
         onSetThemeColor = { themeViewModel.setThemeColor(it) },
         onSetAppLockEnabled = requestAppLockChange,
         onSetAppLockDelay = { securityViewModel.setLockDelayMs(it) },
-        onSetAutoBackupEnabled = { backupViewModel.setAutoBackupEnabled(it) },
-        onSetBackupWifiOnly = { backupViewModel.setBackupWifiOnly(it) },
-        onTriggerManualBackup = { backupViewModel.triggerManualBackup() },
         onNavigateToFeedback = onNavigateToFeedback,
         onClearCache = viewModel::clearCache,
         onSetLanguage = viewModel::setLanguage,
@@ -374,7 +350,6 @@ fun SettingsScreen(
 fun SettingsContent(
     uiState: SettingsUiState,
     isThumbnailAutoDownloadEnabled: Boolean,
-    isBackupWifiOnly: Boolean,
     showCacheWarning: Boolean,
     galleryRowSubtitle: String = "",
     galleryActive: Boolean = false,
@@ -382,7 +357,6 @@ fun SettingsContent(
     onNavigateToGalleryBackup: () -> Unit = {},
     onBack: () -> Unit,
     onLogout: () -> Unit,
-    onNavigateToBackupFolders: () -> Unit,
     onNavigateToCacheDetails: () -> Unit,
     onNavigateToCloudAnalysis: () -> Unit,
     onNavigateToAbout: () -> Unit,
@@ -391,9 +365,6 @@ fun SettingsContent(
     onSetThemeColor: (Color) -> Unit,
     onSetAppLockEnabled: (Boolean) -> Unit,
     onSetAppLockDelay: (Long) -> Unit = {},
-    onSetAutoBackupEnabled: (Boolean) -> Unit,
-    onSetBackupWifiOnly: (Boolean) -> Unit,
-    onTriggerManualBackup: () -> Unit,
     onNavigateToFeedback: () -> Unit,
     onClearCache: () -> Unit,
     onSetLanguage: (String) -> Unit,
@@ -837,15 +808,7 @@ fun SettingsContent(
                 )
             }
 
-            SettingsSection(
-                title = stringResource(R.string.settings_section_sync),
-                footer = if (uiState.lastBackupTime > 0) {
-                    stringResource(
-                        R.string.last_backup,
-                        SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(uiState.lastBackupTime))
-                    )
-                } else null
-            ) {
+            SettingsSection(title = stringResource(R.string.settings_section_sync)) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -860,41 +823,6 @@ fun SettingsContent(
                         onClick = onNavigateToGalleryBackup
                     )
                 }
-                SettingsToggleRow(
-                    icon = Icons.Default.Sync,
-                    title = "Enable autosync",
-                    subtitle = if (uiState.isAutoBackupEnabled) {
-                        if (isBackupWifiOnly) "Monitoring folders in background (Wi-Fi only)" else "Monitoring folders in background (Wi-Fi & Mobile data)"
-                    } else {
-                        "Monitor folders and sync automatically in background"
-                    },
-                    checked = uiState.isAutoBackupEnabled,
-                    accent = SettingsAccent.Green,
-                    onCheckedChange = onSetAutoBackupEnabled
-                )
-                SettingsToggleRow(
-                    icon = Icons.Default.Wifi,
-                    title = stringResource(R.string.backup_wifi_only),
-                    subtitle = stringResource(R.string.backup_wifi_only_shared_desc),
-                    checked = isBackupWifiOnly,
-                    // Gallery backup has its own network choice (in its settings).
-                    enabled = uiState.isAutoBackupEnabled,
-                    accent = SettingsAccent.Blue,
-                    onCheckedChange = onSetBackupWifiOnly
-                )
-                SettingsClickableRow(
-                    icon = Icons.Default.Folder,
-                    title = "Synced folders",
-                    subtitle = "Folder pairs, sync modes, schedule, battery and size limits",
-                    accent = SettingsAccent.Amber,
-                    onClick = onNavigateToBackupFolders
-                )
-                SettingsClickableRow(
-                    icon = Icons.Default.CloudUpload,
-                    title = "Sync all folders now",
-                    accent = SettingsAccent.Teal,
-                    onClick = onTriggerManualBackup
-                )
             }
 
             SettingsSection(title = stringResource(R.string.downloads)) {
@@ -1187,8 +1115,6 @@ fun SettingsPreview() {
                 internalCacheSize = 1000 * 1000 * 50,
                 cacheSizeLimit = 512 * 1000 * 1000L,
                 cacheAgeLimit = 30 * 24 * 60 * 60,
-                isAutoBackupEnabled = true,
-                lastBackupTime = System.currentTimeMillis(),
                 currentLanguage = "en",
                 downloadUri = null,
                 versionName = "2.9.0",
@@ -1196,20 +1122,15 @@ fun SettingsPreview() {
                 updateState = UpdateState.Idle
             ),
             isThumbnailAutoDownloadEnabled = true,
-            isBackupWifiOnly = true,
             showCacheWarning = false,
             onBack = {},
             onLogout = {},
-            onNavigateToBackupFolders = {},
             onNavigateToCacheDetails = {},
             onNavigateToCloudAnalysis = {},
             onNavigateToAbout = {},
             onSetDarkMode = {},
             onSetThemeColor = {},
             onSetAppLockEnabled = {},
-            onSetAutoBackupEnabled = {},
-            onSetBackupWifiOnly = {},
-            onTriggerManualBackup = {},
             onNavigateToFeedback = {},
             onClearCache = {},
             onSetLanguage = {},

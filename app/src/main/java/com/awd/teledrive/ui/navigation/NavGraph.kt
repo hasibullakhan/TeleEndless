@@ -57,7 +57,6 @@ import com.awd.teledrive.ui.screens.preview.VideoPlayerScreen
 import com.awd.teledrive.ui.screens.security.AppLockScreen
 import com.awd.teledrive.ui.screens.security.SecurityViewModel
 import com.awd.teledrive.ui.screens.settings.AboutScreen
-import com.awd.teledrive.ui.screens.settings.BackupSettingsScreen
 import com.awd.teledrive.ui.screens.settings.CacheDetailsScreen
 import com.awd.teledrive.ui.screens.settings.CloudAnalysisScreen
 import com.awd.teledrive.ui.screens.settings.ProfileScreen
@@ -86,7 +85,6 @@ sealed class Screen(val route: String, val icon: ImageVector? = null, val labelR
     object CacheDetails : Screen("cache_details")
     object CloudAnalysis : Screen("cloud_analysis")
     object Feedback : Screen("feedback")
-    object BackupSettings : Screen("backup_settings")
     object SecureStorage : Screen("secure_storage")
     object Vault : Screen("vault")
     object Preview : Screen("preview/{chatId}/{fileId}?isMediaOnly={isMediaOnly}&virtualParentId={virtualParentId}") {
@@ -313,7 +311,6 @@ fun NavGraph(navController: NavHostController) {
             composable(Screen.SettingsGallery.route) {
                 SettingsScreen(
                     onBack = { navController.popBackStack() },
-                    onNavigateToBackupFolders = { navController.navigate(Screen.BackupSettings.route) },
                     onNavigateToFeedback = { navController.navigate(Screen.Feedback.route) },
                     onNavigateToCacheDetails = { navController.navigate(Screen.CacheDetails.route) },
                     onNavigateToCloudAnalysis = { navController.navigate(Screen.CloudAnalysis.route) },
@@ -329,7 +326,6 @@ fun NavGraph(navController: NavHostController) {
             composable(Screen.Settings.route) {
                 SettingsScreen(
                     onBack = { navController.popBackStack() },
-                    onNavigateToBackupFolders = { navController.navigate(Screen.BackupSettings.route) },
                     onNavigateToFeedback = { navController.navigate(Screen.Feedback.route) },
                     onNavigateToCacheDetails = { navController.navigate(Screen.CacheDetails.route) },
                     onNavigateToCloudAnalysis = { navController.navigate(Screen.CloudAnalysis.route) },
@@ -349,9 +345,6 @@ fun NavGraph(navController: NavHostController) {
             }
             composable(Screen.CloudAnalysis.route) {
                 CloudAnalysisScreen(onBack = { navController.popBackStack() })
-            }
-            composable(Screen.BackupSettings.route) {
-                BackupSettingsScreen(onBack = { navController.popBackStack() })
             }
             composable(Screen.Feedback.route) {
                 com.awd.teledrive.ui.screens.feedback.FeedbackScreen(onBack = { navController.popBackStack() })

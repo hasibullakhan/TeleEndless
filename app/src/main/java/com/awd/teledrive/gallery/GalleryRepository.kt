@@ -55,7 +55,7 @@ class GalleryRepository @Inject constructor(
     private val telegram: GalleryTelegram,
     private val telegramClient: TelegramClient,
     private val network: GalleryNetwork,
-    private val autosyncManager: dagger.Lazy<com.awd.teledrive.data.repository.AutosyncManager>
+    private val secureSettings: com.awd.teledrive.data.secure.SecureSettings
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val thumbPermits = Semaphore(4)
@@ -142,7 +142,7 @@ class GalleryRepository @Inject constructor(
     }
 
     /** The old shared "Backup over Wi-Fi only" setting (used until Gallery's own network choice is made). */
-    fun wifiOnly(): Boolean = runCatching { autosyncManager.get().globalSettings.value.wifiOnly }.getOrDefault(true)
+    fun wifiOnly(): Boolean = secureSettings.legacySharedWifiOnly()
 
     fun networkMode(): GalleryPolicy.NetworkMode = settingsStore.active.value.effectiveNetworkMode(wifiOnly())
 

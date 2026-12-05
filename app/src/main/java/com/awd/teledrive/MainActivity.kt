@@ -134,9 +134,6 @@ class MainActivity : AppCompatActivity() {
     lateinit var workerManager: TeleDriveWorkerManager
 
     @Inject
-    lateinit var autosyncManager: com.awd.teledrive.data.repository.AutosyncManager
-
-    @Inject
     lateinit var secureSettings: SecureSettings
 
     @Inject
@@ -427,14 +424,8 @@ class MainActivity : AppCompatActivity() {
         // Gallery Backup: restore its background jobs for the open account (no work if it is off).
         try { galleryRepository.onAppStart() } catch (_: Exception) {}
 
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob()).launch {
-            try {
-                autosyncManager.reloadFromStorage()
-                autosyncManager.ensureBackgroundMonitoringState()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
+        // Folder Sync was removed (3.9.7-beta): stop its old background jobs on updated phones.
+        try { workerManager.cancelRemovedFolderSyncWork() } catch (_: Exception) {}
 
         lifecycle.addObserver(
             LifecycleEventObserver { _, event ->

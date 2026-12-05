@@ -182,7 +182,7 @@
     <!-- Settings sections -->
     <string name="settings_section_appearance">দেখতে কেমন</string>
     <string name="settings_section_privacy">প্রাইভেসি ও নিরাপত্তা</string>
-    <string name="settings_section_sync">অটোসিঙ্ক ও ব্যাকআপ</string>
+    <string name="settings_section_sync">ব্যাকআপ</string>
     <string name="settings_section_support">সাহায্য ও মতামত</string>
 
     <!-- Feedback -->

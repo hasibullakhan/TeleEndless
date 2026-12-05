@@ -3,7 +3,6 @@ package com.awd.teledrive.gallery
 import android.content.Context
 import android.util.Log
 import com.awd.teledrive.core.utils.FileUtils
-import com.awd.teledrive.data.repository.AutosyncManager
 import com.awd.teledrive.di.AccountDatabaseManager
 import com.awd.teledrive.gallery.data.GalleryDao
 import com.awd.teledrive.gallery.data.GalleryQueueEntity
@@ -83,7 +82,7 @@ class GalleryBackupEngine @Inject constructor(
     private val metadata: GalleryMetadata,
     private val telegram: GalleryTelegram,
     private val network: GalleryNetwork,
-    private val autosyncManager: dagger.Lazy<AutosyncManager>,
+    private val secureSettings: com.awd.teledrive.data.secure.SecureSettings,
     private val authRepository: dagger.Lazy<com.awd.teledrive.data.repository.AuthRepository>
 ) {
     companion object {
@@ -270,7 +269,7 @@ class GalleryBackupEngine @Inject constructor(
         }
     }
 
-    private fun sharedWifiOnly(): Boolean = runCatching { autosyncManager.get().globalSettings.value.wifiOnly }.getOrDefault(true)
+    private fun sharedWifiOnly(): Boolean = secureSettings.legacySharedWifiOnly()
 
     /** The networks this account's Gallery Backup may use right now. */
     fun networkMode(slot: String): GalleryPolicy.NetworkMode = settingsStore.read(clean(slot)).effectiveNetworkMode(sharedWifiOnly())

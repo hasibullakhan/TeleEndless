@@ -427,7 +427,7 @@
     <!-- Settings sections -->
     <string name="settings_section_appearance">Appearance</string>
     <string name="settings_section_privacy">Privacy &amp; security</string>
-    <string name="settings_section_sync">Autosync &amp; backup</string>
+    <string name="settings_section_sync">Backup</string>
     <string name="settings_section_support">Help &amp; feedback</string>
 
     <!-- Feedback -->
