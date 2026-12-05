@@ -163,6 +163,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -228,7 +229,8 @@ fun HomeScreen(
     onNavigateToPreview: (DriveItem.File) -> Unit,
     viewModel: HomeViewModel = hiltViewModel()
 ) {
-    val items by viewModel.items.collectAsState()
+    val folderContent by viewModel.folderContent.collectAsState()
+    val items = folderContent?.items ?: emptyList()
     val allFolders by viewModel.allFolders.collectAsState()
     val totalStorageUsed by viewModel.totalStorageUsed.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
@@ -273,6 +275,8 @@ fun HomeScreen(
         currentFolderName = currentFolderName,
         currentSection = currentSection,
         isGridView = isGridView,
+        itemsKey = folderContent?.key,
+        scrollMemory = viewModel.scrollMemory,
         connectivityStatus = connectivityStatus,
         pendingSharedUris = pendingSharedUris,
         onClearPendingSharedUris = com.awd.teledrive.MainActivity::clearPendingSharedUris,
@@ -341,6 +345,8 @@ fun HomeContent(
     currentFolderName: String?,
     currentSection: HomeSection = HomeSection.HOME,
     isGridView: Boolean,
+    itemsKey: String? = null,
+    scrollMemory: HomeScrollMemory = remember { HomeScrollMemory() },
     connectivityStatus: ConnectivityObserver.Status,
     pendingSharedUris: List<android.net.Uri> = emptyList(),
     onClearPendingSharedUris: () -> Unit = {},
@@ -639,79 +645,52 @@ fun HomeContent(
     val listState = rememberLazyListState()
     var isFabVisible by remember { mutableStateOf(true) }
 
-    // Folder scroll preservation map (key: "slotId_folderId_virtualId_section")
-    val folderScrollPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
-    val currentFolderKey = remember(userProfile?.slotId, currentFolderId, currentVirtualFolderId, currentSection) {
-        "${userProfile?.slotId ?: "default"}_${currentFolderId ?: "root"}_${currentVirtualFolderId}_${currentSection.name}"
+    // Folder scroll memory (key: "slotId_section_folderId_virtualId"). Kept in the ViewModel, so it
+    // survives opening a file. A position is only saved or restored while the items on screen belong
+    // to the current folder: right after a folder change the list still shows the old folder, and
+    // saving then wrote the child's position under the parent (the list jumped on the way back).
+    val folderScrollPositions = scrollMemory.positions
+    val contentKey = folderContentKey(currentSection, currentFolderId, currentVirtualFolderId)
+    val currentFolderKey = "${userProfile?.slotId ?: "default"}_$contentKey"
+    val contentReady = itemsKey == null || itemsKey == contentKey
+    val canSaveScroll by rememberUpdatedState(
+        contentReady && scrollMemory.restoredKey == currentFolderKey && items.isNotEmpty()
+    )
+    val saveKey by rememberUpdatedState(currentFolderKey)
+    val saveScroll: () -> Unit = {
+        if (canSaveScroll) {
+            folderScrollPositions["list_$saveKey"] = Pair(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+            folderScrollPositions["grid_$saveKey"] = Pair(gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
+        }
     }
 
-    // Preserve scroll state when scrolling settles (instead of mutating the map on every single scroll pixel)
-    LaunchedEffect(listState, currentFolderKey) {
-        snapshotFlow { listState.isScrollInProgress }
-            .collect { isScrolling ->
-                if (!isScrolling && items.isNotEmpty()) {
-                    folderScrollPositions["list_$currentFolderKey"] =
-                        Pair(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
-                }
-            }
-    }
-    LaunchedEffect(gridState, currentFolderKey) {
-        snapshotFlow { gridState.isScrollInProgress }
-            .collect { isScrolling ->
-                if (!isScrolling && items.isNotEmpty()) {
-                    folderScrollPositions["grid_$currentFolderKey"] =
-                        Pair(gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
-                }
-            }
+    // Save when a scroll settles (not on every pixel).
+    LaunchedEffect(listState, gridState) {
+        snapshotFlow { listState.isScrollInProgress || gridState.isScrollInProgress }
+            .collect { scrolling -> if (!scrolling) saveScroll() }
     }
 
     // State-preserving folder navigation helpers
-    val navigateToFolderWithState: (Long?, String?, String?) -> Unit = remember(currentFolderKey, onNavigateToFolder) {
-        { targetFolderId, targetVirtualId, targetName ->
-            folderScrollPositions["list_$currentFolderKey"] = Pair(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
-            folderScrollPositions["grid_$currentFolderKey"] = Pair(gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
-            onNavigateToFolder(targetFolderId, targetVirtualId, targetName)
-        }
+    val navigateToFolderWithState: (Long?, String?, String?) -> Unit = { targetFolderId, targetVirtualId, targetName ->
+        saveScroll()
+        onNavigateToFolder(targetFolderId, targetVirtualId, targetName)
     }
 
-    val navigateBackWithState: () -> Unit = remember(currentFolderKey, onNavigateBack) {
-        {
-            folderScrollPositions["list_$currentFolderKey"] = Pair(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
-            folderScrollPositions["grid_$currentFolderKey"] = Pair(gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
-            onNavigateBack()
-        }
+    val navigateBackWithState: () -> Unit = {
+        saveScroll()
+        onNavigateBack()
     }
 
-    // Restore scroll state when entering or returning to a folder
-    var lastRestoredKey by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(currentFolderKey) {
-        lastRestoredKey = null
+    // Restore the folder's position once its own items are on screen.
+    LaunchedEffect(currentFolderKey, contentReady, items.isEmpty(), isGridView) {
+        if (!contentReady) return@LaunchedEffect
+        if (scrollMemory.restoredKey == currentFolderKey) return@LaunchedEffect
         isFabVisible = true
-    }
-
-    LaunchedEffect(currentFolderKey, items.size, isGridView) {
-        if (lastRestoredKey != currentFolderKey) {
-            val savedPos = if (isGridView) folderScrollPositions["grid_$currentFolderKey"] else folderScrollPositions["list_$currentFolderKey"]
-            if (savedPos != null) {
-                val maxIdx = (items.size - 1).coerceAtLeast(0)
-                val targetIdx = savedPos.first.coerceAtMost(maxIdx)
-                if (isGridView) {
-                    gridState.scrollToItem(targetIdx, savedPos.second)
-                } else {
-                    listState.scrollToItem(targetIdx, savedPos.second)
-                }
-                if (items.isNotEmpty()) {
-                    lastRestoredKey = currentFolderKey
-                }
-            } else {
-                if (isGridView) {
-                    gridState.scrollToItem(0, 0)
-                } else {
-                    listState.scrollToItem(0, 0)
-                }
-                lastRestoredKey = currentFolderKey
-            }
-        }
+        val savedPos = folderScrollPositions[(if (isGridView) "grid_" else "list_") + currentFolderKey]
+        if (savedPos != null && items.isEmpty()) return@LaunchedEffect // wait for the folder's items
+        val (index, offset) = savedPos ?: Pair(0, 0)
+        if (isGridView) gridState.scrollToItem(index, offset) else listState.scrollToItem(index, offset)
+        scrollMemory.restoredKey = currentFolderKey
     }
 
     val pressBackMsg = stringResource(R.string.press_back_again)
@@ -2948,6 +2927,7 @@ fun NewActionItem(icon: ImageVector, label: String, onClick: () -> Unit) {
 }
 
 @Composable
+@Suppress("UNUSED_PARAMETER")
 fun GoogleDriveSectionHeader(
     title: String,
     sortOrder: SortOrder? = null,
@@ -2960,7 +2940,7 @@ fun GoogleDriveSectionHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp)
+            .padding(vertical = 10.dp)
     ) {
         Text(
             text = title,
@@ -2968,38 +2948,8 @@ fun GoogleDriveSectionHeader(
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        if (sortOrder != null && onToggleSortDirection != null) {
-            Surface(
-                color = Color.Transparent,
-                shape = RoundedCornerShape(50),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(onClick = onToggleSortDirection)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = when (sortOrder) {
-                            SortOrder.NAME -> stringResource(R.string.sort_name)
-                            SortOrder.DATE -> stringResource(R.string.sort_date)
-                            SortOrder.SIZE -> stringResource(R.string.sort_size)
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Icon(
-                        imageVector = if (sortAscending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
-                        contentDescription = "Toggle sort direction",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
-                }
-            }
-        }
+        // The sort control lives only in the sort pill above the list (owner's choice, 3.9.5):
+        // the small duplicate "Date ↓" next to "Folders"/"Files" is gone.
     }
 }
 

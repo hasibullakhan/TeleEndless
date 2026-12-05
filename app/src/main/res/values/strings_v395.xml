@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <!-- Gallery viewer -->
+    <string name="gallery_viewer_failed">This file could not be opened.</string>
+    <string name="gallery_viewer_try_again">Try again</string>
+    <string name="gallery_viewer_downloading">Downloading %1$d%%</string>
+    <string name="gallery_viewer_play">Play</string>
+    <string name="gallery_viewer_pause">Pause</string>
+</resources>

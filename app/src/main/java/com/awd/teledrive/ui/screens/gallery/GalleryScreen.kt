@@ -113,7 +113,7 @@ import java.util.TimeZone
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryScreen(
-    onOpenItem: (GalleryGridRow) -> Unit,
+    onOpenItem: (String) -> Unit,
     onOpenBackupSettings: () -> Unit,
     onFirstVisitSetup: () -> Unit,
     viewModel: GalleryViewModel = hiltViewModel()
@@ -216,10 +216,10 @@ fun GalleryScreen(
                         item = item,
                         loadThumbnail = viewModel::thumbnailPath,
                         onClick = {
-                            when (item) {
-                                is GalleryItemUi.Cloud -> if (item.row.partCount > 1) splitItem = item.row else onOpenItem(item.row)
-                                is GalleryItemUi.Local -> openOnPhone(context, item.uri, item.row.mimeType, item.isVideo)
-                            }
+                            // Our own viewer, over exactly this grid: the tapped tile is what opens,
+                            // and items on this phone are shown from the phone (no download).
+                            viewModel.prepareViewer()
+                            onOpenItem(item.key)
                         },
                         onLongClick = { detailsItem = item }
                     )
@@ -375,7 +375,26 @@ private fun BoxScope.CloudThumb(item: GalleryItemUi.Cloud, label: String, loadTh
         if (value == null) value = loadThumbnail(row)
     }
     val p = path
-    if (p != null) {
+    // A photo that is not on this phone: Telegram keeps only a small (blurry) preview, so a sharp
+    // copy is made from the original while it is on screen (same as Drive, see SharpPreviewManager).
+    val sharpFile = remember(row.chatId, row.messageId, p, row.localPath) {
+        if (row.isVideo || row.partCount > 1 || row.remoteUniqueId.isNullOrBlank()) null
+        else com.awd.teledrive.domain.model.DriveItem.File(
+            id = row.messageId,
+            parentChatId = row.chatId,
+            name = row.displayName,
+            size = row.byteLength,
+            mimeType = row.mimeType,
+            telegramFileId = row.telegramFileId,
+            thumbnailPath = p,
+            localPath = row.localPath?.takeIf { File(it).exists() },
+            remoteUniqueId = row.remoteUniqueId
+        )
+    }
+    val sharpRequest = sharpFile?.let { com.awd.teledrive.ui.screens.common.rememberThumbnailRequest(it, "gallery") }
+    if (sharpRequest != null) {
+        AsyncImage(model = sharpRequest, contentDescription = label, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+    } else if (p != null) {
         val request = remember(p) {
             ImageRequest.Builder(context).data(File(p)).memoryCacheKey("gallery_$p").crossfade(true).build()
         }
@@ -392,7 +411,7 @@ private fun BoxScope.PhoneThumb(uri: Uri, isVideo: Boolean, label: String, onFai
     if (PhoneThumbnails.isSupported) {
         val bitmap by produceState(initialValue = PhoneThumbnails.cached(uri), uri) {
             if (value == null) {
-                value = PhoneThumbnails.load(context, uri)
+                value = PhoneThumbnails.load(context, uri, isVideo)
                 if (value == null) onFailed()
             }
         }
@@ -648,7 +667,7 @@ private fun EmptyGallery(overall: GalleryPolicy.Overall) {
 }
 
 @Composable
-private fun RestoreDialog(state: GalleryViewModel.RestoreUi, onDismiss: () -> Unit) {
+internal fun RestoreDialog(state: GalleryViewModel.RestoreUi, onDismiss: () -> Unit) {
     when (state) {
         GalleryViewModel.RestoreUi.Idle -> Unit
         is GalleryViewModel.RestoreUi.Running -> AlertDialog(

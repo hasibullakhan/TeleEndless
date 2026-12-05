@@ -136,8 +136,11 @@ class HomeViewModel @Inject constructor(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    /** Scroll positions per folder; kept here so they survive opening a file and coming back. */
+    val scrollMemory = HomeScrollMemory()
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val items: StateFlow<List<DriveItem>> = combine<Any?, kotlinx.coroutines.flow.Flow<List<DriveItem>>>(
+    val folderContent: StateFlow<FolderContent?> = combine<Any?, kotlinx.coroutines.flow.Flow<FolderContent>>(
         listOf<kotlinx.coroutines.flow.Flow<Any?>>(
             _currentSection,
             _currentFolderId,
@@ -226,11 +229,15 @@ class HomeViewModel @Inject constructor(
                 }
             }
 
-            sortedFolders + sortedFiles
+            FolderContent(folderContentKey(section, folderId, virtualId), sortedFolders + sortedFiles)
         }
     }.flatMapLatest { it }
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val items: StateFlow<List<DriveItem>> = folderContent
+        .map { it?.items ?: emptyList() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
@@ -388,7 +395,7 @@ class HomeViewModel @Inject constructor(
 
     fun fetchItems(forceRefresh: Boolean = false) {
         viewModelScope.launch {
-            val hasLocalItems = items.value.isNotEmpty()
+            val hasLocalItems = !folderContent.value?.items.isNullOrEmpty()
             if (!hasLocalItems) {
                 _isInitialLoading.value = true
             } else if (forceRefresh) {
@@ -588,4 +595,16 @@ class HomeViewModel @Inject constructor(
         val chatId = _currentFolderId.value ?: driveRepository.getSavedMessagesChatId()
         shareRepository.shareFileToPhone(phoneNumber, messageId, chatId, onResult)
     }
+}
+
+/** The items on screen, with the place they belong to (so the screen knows they are not stale). */
+data class FolderContent(val key: String, val items: List<DriveItem>)
+
+fun folderContentKey(section: HomeSection, folderId: Long?, virtualId: String): String =
+    "${section.name}_${folderId ?: "root"}_$virtualId"
+
+/** Saved list/grid scroll positions per folder, and which folder's position is on screen now. */
+class HomeScrollMemory {
+    val positions = HashMap<String, Pair<Int, Int>>()
+    var restoredKey: String? = null
 }

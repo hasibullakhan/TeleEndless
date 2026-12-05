@@ -62,6 +62,7 @@ import com.awd.teledrive.data.repository.UpdateState
 import com.awd.teledrive.data.secure.SecureSettings
 import com.awd.teledrive.data.worker.TeleDriveWorkerManager
 import com.awd.teledrive.ui.navigation.NavGraph
+import androidx.navigation.compose.currentBackStackEntryAsState
 import com.awd.teledrive.ui.screens.security.SecurityViewModel
 import com.awd.teledrive.ui.screens.settings.SettingsViewModel
 import com.awd.teledrive.ui.theme.TeledriveTheme
@@ -146,6 +147,9 @@ class MainActivity : AppCompatActivity() {
 
     @Inject
     lateinit var vaultSession: com.awd.teledrive.vault.VaultSession
+
+    @Inject
+    lateinit var vaultManager: com.awd.teledrive.vault.VaultManager
 
     private val securityViewModel: SecurityViewModel by viewModels()
 
@@ -489,6 +493,25 @@ class MainActivity : AppCompatActivity() {
                                 .imePadding()
                         ) {
                             NavGraph(navController = navController)
+                        }
+
+                        // Safety net: whenever the Vault is no longer in the navigation stack (left by
+                        // any route, e.g. a share intent jumping to Home), lock it, so the rest of the
+                        // app never keeps the "no screenshots" flag of the Vault.
+                        val currentEntry by navController.currentBackStackEntryAsState()
+                        LaunchedEffect(currentEntry) {
+                            if (currentEntry == null) return@LaunchedEffect
+                            val vaultInStack = try {
+                                navController.getBackStackEntry(com.awd.teledrive.ui.navigation.Screen.Vault.route)
+                                true
+                            } catch (_: IllegalArgumentException) {
+                                false
+                            }
+                            if (!vaultInStack && (vaultSession.isScreenOpen() || vaultSession.currentKeys() != null)) {
+                                vaultSession.setScreenOpen(false)
+                                vaultSession.setAllowScreenshots(false)
+                                vaultManager.lock()
+                            }
                         }
 
                         GlobalUpdateDialog(

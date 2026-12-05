@@ -14,7 +14,7 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 2. Open a PR to `main` and merge it (the owner authorised Claude to do this).
 3. To publish an update, bump `versionName` AND `versionCode` in `app/build.gradle.kts` in that PR. A change to that file on `main` triggers `Build & Release APK` (`release.yml`), which builds the signed APK and creates the GitHub Release `vX.Y.Z` with `TeleNest-vX.Y.Z.apk`.
 4. Installed apps read `releases/latest` and offer "Update Now" when the tag is newer. Android only accepts the update if `versionCode` is higher and the APK is signed with the same key.
-- Current version: 3.9.4-beta (versionCode 57), a pre-release. A stable 3.8.x needs the owner's explicit approval first. Next release must use a higher versionCode.
+- Current version: 3.9.5-beta (versionCode 58), a pre-release. A stable 3.8.x needs the owner's explicit approval first. Next release must use a higher versionCode.
 - A versionName with a `-` (e.g. `3.6.0-beta`) is published as a GitHub **pre-release**: installed apps read `releases/latest`, which skips pre-releases, so only testers who download it get it. The final version (e.g. `3.6.0`, higher versionCode) then reaches everyone; `UpdateRepository.isNewerVersion` treats a final release as newer than its beta.
 - Signing secrets live in GitHub Actions Secrets: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD` (alias `upload`). Claude cannot read or set Secrets (the proxy blocks that API).
 - **Never commit a keystore, password or token.** `*.jks`, `debug.keystore*` are git-ignored.
@@ -65,6 +65,13 @@ Package/applicationId: `com.awd.teledrive` (never change it, it would become a d
 - Drive camera button: full-size `TakePicture()` to a FileProvider file (the old `TakePicturePreview` uploaded a tiny bitmap), asks for the CAMERA permission first (the manifest declares it for the intruder alert, so ACTION_IMAGE_CAPTURE needs it).
 - Leaving the Vault never re-shows the lock screen (`VaultScreen.leaving`, `VaultManager.completeUnlock` ignores an unlock after the screen closed); FLAG_SECURE only while the Vault screen is open and unlocked.
 - UI: slim bottom bar (`ui/navigation/SlimBottomBar.kt`), sort pill with menu (`ui/screens/home/FilterSortRow.kt`), Gallery folder list folded behind a tap, recents icon from the launcher icon (no TaskDescription bitmap), Home date cache keyed by locale.
+
+## 3.9.5-beta changes
+- Gallery viewer is our own screen `ui/screens/gallery/GalleryViewerScreen.kt` (route `gallery_viewer/{key}`), no longer Drive's Preview (gallery files are not in the Drive DB, so downloads never showed and the messageId lookup opened the wrong picture). It pages through `GalleryViewModel.viewerItems`, a snapshot of the grid taken on tap (`prepareViewer`), so the tapped tile is what opens. Phone copies (`Local.uri` / `Cloud.localUri`) are shown straight from MediaStore; cloud-only photos download when on screen, videos after a tap (`GalleryRepository.downloadForViewer`, cancels when swiped away). Inline ExoPlayer, pinch/double-tap zoom (one finger at 1x goes to the pager), black full-screen, system bars hide with the top bar. Split backups show "Save to phone".
+- Grid sharpness: `PhoneThumbnails` decodes the original at 480 px short side when the system thumbnail is small; cloud-only photos use `SharpPreviewManager` via `rememberThumbnailRequest`; the grid's `localKey` matches any queue row with the same sha (DONE first).
+- Home scroll: `HomeViewModel.folderContent` tags items with their folder (`folderContentKey`); positions live in `HomeViewModel.scrollMemory` and are only saved/restored while the items on screen belong to the current folder.
+- MainActivity locks the Vault (clears FLAG_SECURE) whenever the `vault` route is not in the back stack.
+- Folder/File section headers no longer have their own small sort toggle (the sort pill does it).
 
 ## Keyboard (since 3.9.2)
 - The app is edge-to-edge, so `adjustResize` alone does nothing on Android 11+. MainActivity wraps `NavGraph` in a Box with `imePadding()`: every screen sits above the keyboard (any height) and follows its animation. Screens with text fields must scroll (`verticalScroll`/Lazy) so the focused field is brought into view. The bottom nav hides while the keyboard is open (`WindowInsets.isImeVisible` in NavGraph). Inner `imePadding()` calls (Login, Feedback) become 0 because the root consumes the insets. Dialogs handle the keyboard themselves.

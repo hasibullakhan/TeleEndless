@@ -343,6 +343,53 @@ class GalleryRepository @Inject constructor(
         path
     }
 
+    /**
+     * Viewer: downloads a cloud-only backup (one part) and returns its path. Progress 0..1 goes to
+     * [onProgress]. Cancelling the caller (the page was swiped away) stops the transfer; TDLib keeps
+     * what arrived, so coming back continues where it stopped.
+     */
+    suspend fun downloadForViewer(row: GalleryGridRow, onProgress: (Float) -> Unit): String? = withContext(Dispatchers.IO) {
+        row.localPath?.takeIf { File(it).exists() }?.let { return@withContext it }
+        val slot = settingsStore.activeSlot
+        // The message gives a fresh file id (the stored one may be from an older session).
+        val fileId = (telegram.getMessage(slot, row.chatId, row.messageId)?.content as? org.drinkless.tdlib.TdApi.MessageDocument)
+            ?.document?.document?.id?.takeIf { it != 0 }
+            ?: row.telegramFileId.takeIf { it != 0 }
+            ?: return@withContext null
+        existingLocalPath(fileId)?.let { return@withContext it }
+        telegram.send(slot, org.drinkless.tdlib.TdApi.DownloadFile(fileId, 32, 0, 0, false))
+        var done = false
+        try {
+            var idleRounds = 0
+            while (true) {
+                val f = telegram.send(slot, org.drinkless.tdlib.TdApi.GetFile(fileId)) as? org.drinkless.tdlib.TdApi.File
+                if (f != null) {
+                    val path = f.local.path
+                    if (f.local.isDownloadingCompleted && path.isNotEmpty() && File(path).exists()) {
+                        done = true
+                        runCatching { accountDatabaseManager.getGalleryDatabase(slot).galleryDao().updateLocalPath(row.telegramFileId, path) }
+                        onProgress(1f)
+                        return@withContext path
+                    }
+                    val total = if (f.size > 0) f.size else f.expectedSize
+                    if (total > 0) onProgress((f.local.downloadedSize.toFloat() / total).coerceIn(0f, 1f))
+                    // Not downloading any more (network gone, file gone): ask again, then give up.
+                    if (!f.local.isDownloadingActive) {
+                        if (++idleRounds > 6) return@withContext null
+                        telegram.send(slot, org.drinkless.tdlib.TdApi.DownloadFile(fileId, 32, 0, 0, false))
+                    } else idleRounds = 0
+                }
+                kotlinx.coroutines.delay(400)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
+        } finally {
+            if (!done) {
+                telegramClient.sendToSlot(slot, org.drinkless.tdlib.TdApi.CancelDownloadFile(fileId, false)) { }
+            }
+        }
+    }
+
     sealed class RestoreResult {
         data class Saved(val displayPath: String) : RestoreResult()
         data object Mismatch : RestoreResult()
