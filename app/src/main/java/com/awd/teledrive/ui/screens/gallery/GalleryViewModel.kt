@@ -191,6 +191,7 @@ class GalleryViewModel @Inject constructor(
     fun resume() = repository.setEnabled(true)
 
     suspend fun thumbnailPath(row: GalleryGridRow): String? = repository.thumbnailPath(row)
+    suspend fun currentFileId(row: GalleryGridRow): Int? = repository.currentFileId(row)
 
     // ---- viewer ---------------------------------------------------------------------------------
 

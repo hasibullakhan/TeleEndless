@@ -130,12 +130,9 @@ class PreviewViewModel @Inject constructor(
             driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
             return
         }
-        // Gallery: reuse a copy TDLib already has (Drive's lookup would not record it for the Gallery).
-        viewModelScope.launch {
-            if (galleryRepository.existingLocalPath(file.telegramFileId) == null) {
-                driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
-            }
-        }
+        // Gallery items open in their own viewer since 3.9.5; a stored file id may be from an
+        // earlier app run, so the download always goes through the message.
+        driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
     }
 
     fun saveToDevice(file: DriveItem.File) {

@@ -100,19 +100,6 @@ class GalleryRepository @Inject constructor(
                 }
             )
         }
-        // Downloads finished anywhere in the app (viewer, thumbnails) are remembered for the Gallery.
-        scope.launch {
-            telegramClient.fileUpdates.collect { update ->
-                val f = update.file
-                if (f.local.isDownloadingCompleted && f.local.path.isNotEmpty()) {
-                    runCatching {
-                        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
-                        dao.updateLocalPath(f.id, f.local.path)
-                        dao.updateThumbnailPath(f.id, f.local.path)
-                    }
-                }
-            }
-        }
     }
 
     /**
@@ -319,6 +306,7 @@ class GalleryRepository @Inject constructor(
     fun onAppStart() {
         scope.launch {
             engine.cleanStaging()
+            runCatching { forgetWrongPreviewsOnce() }
             val slot = settingsStore.activeSlot
             if (settingsStore.read(slot).setupDone) pinNetworkMode(slot)
             scheduler.sync(slot)
@@ -328,6 +316,30 @@ class GalleryRepository @Inject constructor(
                 kotlinx.coroutines.delay(5_000L)
                 if (!engine.isRunning(slot)) runCatching { engine.run(slot) }
             }
+        }
+    }
+
+    /**
+     * 3.9.9: older versions reused Telegram file ids from an earlier app run, so some Gallery tiles
+     * showed another file's picture (e.g. an old Saved Messages photo). Once per account the stored
+     * paths are forgotten, and once per install the sharp previews and Coil's caches are emptied;
+     * correct previews are made again as tiles are shown.
+     */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    private suspend fun forgetWrongPreviewsOnce() {
+        val prefs = context.getSharedPreferences("gallery_fixes", Context.MODE_PRIVATE)
+        val slot = settingsStore.activeSlot
+        val slotKey = "paths_399_$slot"
+        if (!prefs.getBoolean(slotKey, false)) {
+            accountDatabaseManager.getGalleryDatabase(slot).galleryDao().forgetAllPaths()
+            prefs.edit().putBoolean(slotKey, true).apply()
+        }
+        if (!prefs.getBoolean("previews_399", false)) {
+            File(context.cacheDir, "sharp_previews").listFiles()?.forEach { it.deleteRecursively() }
+            val loader = coil.Coil.imageLoader(context)
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
+            prefs.edit().putBoolean("previews_399", true).apply()
         }
     }
 
@@ -366,25 +378,65 @@ class GalleryRepository @Inject constructor(
 
     // ---- thumbnails and files -------------------------------------------------------------------
 
+    // ---- fresh Telegram file ids ------------------------------------------------------------------
+
+    /** The file and preview of one backup message, as known in this app run. */
+    private data class FreshIds(val fileId: Int, val thumbId: Int?)
+
+    /**
+     * TDLib file ids are only valid while the app runs (after a restart the same number can mean
+     * another file, e.g. an old Saved Messages photo). Ids are read from the message once per run,
+     * stored with the row, and only then used.
+     */
+    private val freshIds = java.util.concurrent.ConcurrentHashMap<String, FreshIds>()
+
+    private suspend fun freshIds(slot: String, chatId: Long, messageId: Long): FreshIds? {
+        val key = "$slot:$chatId:$messageId"
+        freshIds[key]?.let { return it }
+        val doc = (telegram.getMessage(slot, chatId, messageId)?.content as? org.drinkless.tdlib.TdApi.MessageDocument)?.document
+            ?: return null
+        val file = doc.document
+        val thumb = doc.thumbnail?.file
+        val ids = FreshIds(file.id, thumb?.id?.takeIf { it != 0 })
+        runCatching {
+            accountDatabaseManager.getGalleryDatabase(slot).galleryDao().updateFileIds(
+                chatId, messageId, ids.fileId, ids.thumbId,
+                thumb?.local?.path?.takeIf { thumb.local.isDownloadingCompleted && it.isNotEmpty() && File(it).exists() },
+                file.local.path.takeIf { file.local.isDownloadingCompleted && it.isNotEmpty() && File(it).exists() }
+            )
+        }
+        freshIds[key] = ids
+        return ids
+    }
+
+    /** This run's id of the backup's file (for sharp previews), or null when the message is gone. */
+    suspend fun currentFileId(row: GalleryGridRow): Int? = withContext(Dispatchers.IO) {
+        thumbPermits.withPermit { freshIds(settingsStore.activeSlot, row.chatId, row.messageId) }?.fileId
+    }
+
+    // ---- thumbnails and files -------------------------------------------------------------------
+
     /** Local path of the item's small preview, downloading it if needed (limited concurrency). */
     suspend fun thumbnailPath(row: GalleryGridRow): String? = withContext(Dispatchers.IO) {
-        row.thumbnailPath?.takeIf { File(it).exists() }?.let { return@withContext it }
-        val fileId = row.thumbnailFileId ?: return@withContext null
+        val slot = settingsStore.activeSlot
         thumbPermits.withPermit {
-            telegram.downloadFile(settingsStore.activeSlot, fileId, 8, 60_000L)
+            val ids = freshIds(slot, row.chatId, row.messageId) ?: return@withPermit null
+            val thumbId = ids.thumbId ?: return@withPermit null
+            val path = telegram.downloadFile(slot, thumbId, 8, 60_000L) ?: return@withPermit null
+            runCatching { accountDatabaseManager.getGalleryDatabase(slot).galleryDao().updateThumbnailPath(row.chatId, row.messageId, path) }
+            path
         }
     }
 
-    /** Viewer: the full file's path when TDLib already has it (remembered for the Gallery), else null. */
-    suspend fun existingLocalPath(fileId: Int): String? = withContext(Dispatchers.IO) {
-        if (fileId == 0) return@withContext null
-        val slot = settingsStore.activeSlot
+    /** Viewer: the full file's path when TDLib already has it, else null. [fileId] must be from this run. */
+    private suspend fun existingLocalPath(slot: String, row: GalleryGridRow, fileId: Int): String? {
+        if (fileId == 0) return null
         val f = telegram.send(slot, org.drinkless.tdlib.TdApi.GetFile(fileId)) as? org.drinkless.tdlib.TdApi.File
-            ?: return@withContext null
+            ?: return null
         val path = f.local.path.takeIf { f.local.isDownloadingCompleted && it.isNotEmpty() && File(it).exists() }
-            ?: return@withContext null
-        runCatching { accountDatabaseManager.getGalleryDatabase(slot).galleryDao().updateLocalPath(fileId, path) }
-        path
+            ?: return null
+        runCatching { accountDatabaseManager.getGalleryDatabase(slot).galleryDao().updateLocalPath(row.chatId, row.messageId, path) }
+        return path
     }
 
     /**
@@ -393,14 +445,10 @@ class GalleryRepository @Inject constructor(
      * what arrived, so coming back continues where it stopped.
      */
     suspend fun downloadForViewer(row: GalleryGridRow, onProgress: (Float) -> Unit): String? = withContext(Dispatchers.IO) {
-        row.localPath?.takeIf { File(it).exists() }?.let { return@withContext it }
         val slot = settingsStore.activeSlot
-        // The message gives a fresh file id (the stored one may be from an older session).
-        val fileId = (telegram.getMessage(slot, row.chatId, row.messageId)?.content as? org.drinkless.tdlib.TdApi.MessageDocument)
-            ?.document?.document?.id?.takeIf { it != 0 }
-            ?: row.telegramFileId.takeIf { it != 0 }
-            ?: return@withContext null
-        existingLocalPath(fileId)?.let { return@withContext it }
+        // The message gives this run's file id (a stored id may mean another file after a restart).
+        val fileId = freshIds(slot, row.chatId, row.messageId)?.fileId?.takeIf { it != 0 } ?: return@withContext null
+        existingLocalPath(slot, row, fileId)?.let { return@withContext it }
         telegram.send(slot, org.drinkless.tdlib.TdApi.DownloadFile(fileId, 32, 0, 0, false))
         var done = false
         try {
@@ -411,7 +459,7 @@ class GalleryRepository @Inject constructor(
                     val path = f.local.path
                     if (f.local.isDownloadingCompleted && path.isNotEmpty() && File(path).exists()) {
                         done = true
-                        runCatching { accountDatabaseManager.getGalleryDatabase(slot).galleryDao().updateLocalPath(row.telegramFileId, path) }
+                        runCatching { accountDatabaseManager.getGalleryDatabase(slot).galleryDao().updateLocalPath(row.chatId, row.messageId, path) }
                         onProgress(1f)
                         return@withContext path
                     }
@@ -576,7 +624,8 @@ class GalleryRepository @Inject constructor(
         if (parts.size != row.partCount || parts.map { it.partIndex } != (0 until row.partCount).toList()) return@withContext RestoreResult.Failed
         val paths = ArrayList<String>()
         for ((i, p) in parts.withIndex()) {
-            val path = telegram.downloadFile(slot, p.telegramFileId, 16, 6 * 3_600_000L) ?: return@withContext RestoreResult.Failed
+            val fileId = freshIds(slot, p.chatId, p.messageId)?.fileId ?: return@withContext RestoreResult.Failed
+            val path = telegram.downloadFile(slot, fileId, 16, 6 * 3_600_000L) ?: return@withContext RestoreResult.Failed
             paths += path
             onProgress((i + 1).toFloat() / (parts.size + 1))
         }
