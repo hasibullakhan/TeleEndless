@@ -16,6 +16,7 @@
 [**Download**](https://github.com/hasibullakhan/TeleNest/releases/latest) •
 [**Features**](#-features) •
 [**Handbook**](docs/FEATURES.md) •
+[**Architecture**](docs/ARCHITECTURE.md) •
 [**Privacy & security**](#-privacy--security) •
 [**Limitations**](#-honest-limitations) •
 [**Build from source**](#-build-from-source) •
@@ -166,23 +167,45 @@ We prefer you know these before you rely on TeleNest:
 
 ## 🏗️ Architecture
 
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│ Jetpack Compose UI (Material 3)  ·  ViewModels + StateFlow  ·  Hilt  │
-└───────────────┬──────────────────────┬───────────────────┬───────────┘
-                │                      │                   │
-       ┌────────▼────────┐   ┌─────────▼────────┐   ┌──────▼─────────┐
-       │  Drive          │   │  Gallery backup  │   │  Vault         │
-       │  DriveRepository│   │  engine + worker │   │  crypto + cloud│
-       └────────┬────────┘   └─────────┬────────┘   └──────┬─────────┘
-                │   Room (per account) · WorkManager · Keystore         │
-                └──────────────────────┬───────────────────┘
-                              ┌────────▼────────┐
-                              │ TDLib (MTProto) │
-                              └────────┬────────┘
-                                       ▼
-                 Telegram cloud: Saved Messages · private channels
+TeleNest is a native client with **no server of its own**: the app embeds TDLib and everything is stored in your Telegram account.
+
+```mermaid
+flowchart LR
+    user(["You"]) --> app
+
+    subgraph phone["Android phone"]
+        app["TeleNest<br/>Compose UI, ViewModels, Hilt"]
+        engines["Drive · Gallery backup · Vault · Transfers"]
+        tdlib["TDLib<br/>MTProto, on device"]
+        cache[("Room per account<br/>WorkManager · Keystore")]
+        app --> engines --> tdlib
+        engines --- cache
+    end
+
+    tdlib <-->|"encrypted MTProto"| tg["Telegram cloud<br/>Saved Messages · private channels"]
+    app -->|"update check"| gh["GitHub Releases"]
 ```
+
+Where things live in your Telegram account:
+
+```mermaid
+flowchart LR
+    subgraph sm["Saved Messages"]
+        a["Drive files and the folder manifest"]
+        b["Gallery backups and the Gallery state file"]
+        c["Vault: encrypted files and the key file"]
+    end
+    subgraph ch["Private channels"]
+        d["Drive channel folders"]
+        e["Optional Gallery channel"]
+    end
+```
+
+- **Cloud is the source of truth.** Folders, trash, stars, favourites and the Vault are stored in Telegram with the time of each change, so a reinstall or a new phone shows the same state.
+- **Never delete on a guess.** Nothing is written to or deleted from the cloud before the cloud copy was read completely.
+- **Phone files are never deleted** by Gallery backup.
+
+**[Read the full architecture guide](docs/ARCHITECTURE.md)**: layers and packages, data model, upload / Gallery / Vault / sync flows with diagrams, security model and reliability rules.
 
 | Technology | Used for |
 |:--|:--|
