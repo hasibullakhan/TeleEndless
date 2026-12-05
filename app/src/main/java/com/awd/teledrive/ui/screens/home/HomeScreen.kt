@@ -4619,6 +4619,19 @@ fun DriveGridItem(
                                     .background(Color.Transparent),
                                 contentScale = ContentScale.Crop
                             )
+                            if ((item as? DriveItem.File)?.isEncrypted == true) {
+                                // Still locked: the preview is only shown inside TeleNest.
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(6.dp)
+                                        .size(22.dp)
+                                        .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                }
+                            }
                             if (isVideo) {
                                 Box(
                                     modifier = Modifier

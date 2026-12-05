@@ -62,6 +62,14 @@ interface GalleryDao {
     @Query("UPDATE gallery_queue SET status = 'GONE', updatedAt = :now WHERE lastSeenScan < :scanId AND status IN ('PENDING', 'FAILED', 'BLOCKED_ORIGINAL') AND volumeName IN (:volumes)")
     suspend fun markUnseenGone(scanId: Long, volumes: List<String>, now: Long): Int
 
+    /** Items whose cloud copy the user deleted and that left the phone: hidden, but still never re-uploaded. */
+    @Query("UPDATE gallery_queue SET status = 'REMOVED_GONE', updatedAt = :now WHERE lastSeenScan < :scanId AND status = 'REMOVED' AND volumeName IN (:volumes)")
+    suspend fun markUnseenRemovedGone(scanId: Long, volumes: List<String>, now: Long): Int
+
+    /** True when the user deleted the cloud copy of a file with these bytes (do not upload it again). */
+    @Query("SELECT COUNT(*) FROM gallery_queue WHERE sha256 = :sha AND status IN ('REMOVED', 'REMOVED_GONE')")
+    suspend fun removedCount(sha: String): Int
+
     /** Applies the user's filters: items of a type that is not backed up, or older than "only new", are skipped. */
     @Query(
         """UPDATE gallery_queue SET status = 'SKIPPED', updatedAt = :now
@@ -83,7 +91,7 @@ interface GalleryDao {
         """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
                   dateTakenMs, dateModifiedSec, status, lastError
            FROM gallery_queue
-           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')
+           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED', 'REMOVED')
            AND bucketKey IN (:buckets)"""
     )
     fun localNotBackedUpSelectedFlow(buckets: List<String>): Flow<List<GalleryLocalRow>>
@@ -92,7 +100,7 @@ interface GalleryDao {
         """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
                   dateTakenMs, dateModifiedSec, status, lastError
            FROM gallery_queue
-           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')"""
+           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED', 'REMOVED')"""
     )
     fun localNotBackedUpAllFlow(): Flow<List<GalleryLocalRow>>
 
@@ -156,6 +164,10 @@ interface GalleryDao {
 
     @Query("DELETE FROM gallery_remote WHERE chatId = :chatId AND messageId IN (:messageIds)")
     suspend fun deleteRemote(chatId: Long, messageIds: List<Long>)
+
+    /** The cloud copy was deleted by the user: keep the phone item, never upload it again. */
+    @Query("UPDATE gallery_queue SET status = 'REMOVED', remoteChatId = 0, remoteMessageIds = NULL, updatedAt = :now WHERE sha256 = :sha")
+    suspend fun markRemovedBySha(sha: String, now: Long)
 
     @Query("UPDATE gallery_remote SET thumbnailPath = :path WHERE thumbnailFileId = :fileId")
     suspend fun updateThumbnailPath(fileId: Int, path: String)

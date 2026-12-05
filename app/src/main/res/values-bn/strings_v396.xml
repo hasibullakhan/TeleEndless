@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Gallery selection -->
+    <string name="gallery_select">সিলেক্ট করুন</string>
+    <string name="gallery_select_all">সব সিলেক্ট করুন</string>
+    <plurals name="gallery_selected_count">
+        <item quantity="one">%dটি সিলেক্ট করা</item>
+        <item quantity="other">%dটি সিলেক্ট করা</item>
+    </plurals>
+    <string name="gallery_save_to_phone">ফোনে সেভ করুন</string>
+    <string name="gallery_copy_to_drive">Drive ফোল্ডারে কপি করুন</string>
+    <string name="gallery_delete_from_cloud">ক্লাউড থেকে ডিলিট করুন</string>
+    <plurals name="gallery_delete_title">
+        <item quantity="one">ক্লাউড থেকে %dটি ব্যাকআপ ডিলিট করবেন?</item>
+        <item quantity="other">ক্লাউড থেকে %dটি ব্যাকআপ ডিলিট করবেন?</item>
+    </plurals>
+    <string name="gallery_delete_message">Telegram থেকে ব্যাকআপ কপিটি ডিলিট হবে। ছবি বা ভিডিওটি এই ফোনে থেকে যাবে, আর TeleNest এটা আবার ব্যাকআপ করবে না।</string>
+    <string name="gallery_delete_local_skipped">সিলেক্ট করা %dটি আইটেম শুধু এই ফোনে আছে, তাই ওগুলোর জন্য ডিলিট করার কিছু নেই।</string>
+    <string name="gallery_delete_confirm">ডিলিট</string>
+    <string name="gallery_state_removed">আপনি ক্লাউড থেকে ডিলিট করেছেন (আর ব্যাকআপ হবে না)</string>
+    <string name="gallery_batch_deleting">ক্লাউড থেকে ডিলিট হচ্ছে…</string>
+    <string name="gallery_batch_copying">Drive-এ কপি হচ্ছে…</string>
+    <string name="gallery_batch_saving">ফোনে সেভ হচ্ছে…</string>
+    <plurals name="gallery_batch_deleted">
+        <item quantity="one">%dটি ব্যাকআপ ডিলিট হয়েছে</item>
+        <item quantity="other">%dটি ব্যাকআপ ডিলিট হয়েছে</item>
+    </plurals>
+    <plurals name="gallery_batch_copied">
+        <item quantity="one">%dটি আইটেম Drive-এ কপি হয়েছে</item>
+        <item quantity="other">%dটি আইটেম Drive-এ কপি হয়েছে</item>
+    </plurals>
+    <plurals name="gallery_batch_saved">
+        <item quantity="one">%dটি আইটেম সেভ হয়েছে</item>
+        <item quantity="other">%dটি আইটেম সেভ হয়েছে</item>
+    </plurals>
+    <string name="gallery_batch_saved_where">এই ফোনের Download/TeleNest ফোল্ডারে সেভ হয়েছে।</string>
+    <string name="gallery_batch_copied_note">এই ফোনের আইটেমগুলো পেছনে আপলোড হবে; Home স্ক্রিনে দেখতে পাবেন।</string>
+    <string name="gallery_batch_skipped_delete">%dটি আইটেম বাদ গেছে (শুধু এই ফোনে আছে, অথবা Telegram রাজি হয়নি)।</string>
+    <string name="gallery_batch_skipped_copy">%dটি আইটেম বাদ গেছে (খুব বড় ভাগ করা ব্যাকআপ, অথবা পড়া যায়নি)।</string>
+    <string name="gallery_batch_skipped_save">%dটি আইটেম বাদ গেছে (আগে থেকেই ফোনে আছে, অথবা ডাউনলোড হয়নি)।</string>
+    <!-- Viewer -->
+    <string name="viewer_info">তথ্য</string>
+</resources>

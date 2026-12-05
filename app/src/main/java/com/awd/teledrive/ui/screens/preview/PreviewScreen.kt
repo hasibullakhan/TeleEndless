@@ -87,6 +87,23 @@ import com.awd.teledrive.R
 import com.awd.teledrive.core.FileSharingHelper
 import com.awd.teledrive.data.model.TransferInfo
 import com.awd.teledrive.domain.model.DriveItem
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.luminance
+import coil.request.ImageRequest
+import coil.size.Precision
+import com.awd.teledrive.ui.screens.common.MediaViewerScaffold
+import com.awd.teledrive.ui.screens.common.ViewerAction
+import com.awd.teledrive.ui.screens.common.ViewerError
+import com.awd.teledrive.ui.screens.common.ViewerImagePage
+import com.awd.teledrive.ui.screens.common.ViewerPageState
+import com.awd.teledrive.ui.screens.common.ViewerProgress
+import com.awd.teledrive.ui.screens.common.ViewerVideoPage
+import com.awd.teledrive.ui.screens.common.rememberThumbnailRequest
+import java.io.File
 import kotlin.math.log10
 import kotlin.math.pow
 
@@ -177,7 +194,6 @@ fun PreviewPager(
     isGalleryMode: Boolean = false
 ) {
     val context = LocalContext.current
-    var isZoomEnabled by remember { mutableStateOf(false) }
     
     if (items.isEmpty() || pagerState.currentPage >= items.size) return
     
@@ -256,109 +272,89 @@ fun PreviewPager(
         )
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { 
-                    Column {
-                        Text(currentFile.name, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                        Text("${pagerState.currentPage + 1} / ${items.size}", style = MaterialTheme.typography.labelSmall)
-                    }
-                },
-                modifier = Modifier.statusBarsPadding(),
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.cancel))
-                    }
-                },
-                actions = {
-                    if (currentFile.mimeType.startsWith("image/")) {
-                        IconButton(onClick = { isZoomEnabled = !isZoomEnabled }) {
-                            Icon(
-                                imageVector = if (isZoomEnabled) Icons.Default.ZoomInMap else Icons.Default.ZoomOutMap,
-                                contentDescription = if (isZoomEnabled) "Disable Zoom" else "Enable Zoom",
-                                tint = if (isZoomEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    if (currentFile.localPath != null) {
-                        IconButton(onClick = { 
-                            onSaveToDevice(currentFile)
-                            Toast.makeText(context, context.getString(R.string.save_success), Toast.LENGTH_SHORT).show()
-                        }) {
-                            Icon(Icons.Default.DownloadForOffline, contentDescription = stringResource(R.string.save_success))
-                        }
-                        IconButton(onClick = { 
-                            FileSharingHelper.shareFile(context, currentFile.localPath!!, currentFile.mimeType)
-                        }) {
-                            Icon(Icons.Default.Share, contentDescription = stringResource(R.string.share))
-                        }
-                    }
-                    
-                    var showMenu by remember { mutableStateOf(false) }
-                    IconButton(onClick = { showMenu = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = null)
-                    }
-                    
-                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                        if (!isGalleryMode) DropdownMenuItem(
-                            text = { Text(if (currentFile.isStarred) stringResource(R.string.remove_star) else stringResource(R.string.add_star)) },
-                            onClick = { onToggleStarred(currentFile); showMenu = false },
-                            leadingIcon = { 
-                                Icon(
-                                    if (currentFile.isStarred) Icons.Default.Star else Icons.Outlined.StarOutline, 
-                                    null,
-                                    tint = if (currentFile.isStarred) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
-                                ) 
-                            }
-                        )
-                        if (currentFile.localPath != null) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.open_with_other)) },
-                                onClick = { 
-                                    FileSharingHelper.openFileExternally(context, currentFile.localPath!!, currentFile.mimeType)
-                                    showMenu = false 
-                                },
-                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) }
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.info)) },
-                            onClick = { showInfoDialog = true; showMenu = false },
-                            leadingIcon = { Icon(Icons.Default.Info, null) }
-                        )
-                        if (!isGalleryMode) DropdownMenuItem(
-                            text = { Text("Move to Trash") },
-                            onClick = { showDeleteConfirm = true; showMenu = false },
-                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
-                        )
+    MediaViewerScaffold(
+        count = items.size,
+        initialPage = pagerState.currentPage,
+        pagerState = pagerState,
+        keyOf = { "d_${items[it].parentChatId}_${items[it].id}" },
+        titleOf = { items[it].name },
+        onBack = onBack,
+        actions = { page ->
+            val file = items[page.coerceIn(0, items.lastIndex)]
+            val shown = if (file.isEncrypted) decryptedPaths[file.id] else file.localPath
+            if (file.localPath != null) {
+                ViewerAction(Icons.Default.DownloadForOffline, stringResource(R.string.save_success)) {
+                    onSaveToDevice(file)
+                    Toast.makeText(context, context.getString(R.string.save_success), Toast.LENGTH_SHORT).show()
+                }
+                if (shown != null) {
+                    ViewerAction(Icons.Default.Share, stringResource(R.string.share)) {
+                        FileSharingHelper.shareFile(context, shown, file.mimeType)
                     }
                 }
-            )
+            }
+            var showMenu by remember { mutableStateOf(false) }
+            Box {
+                ViewerAction(Icons.Default.MoreVert, stringResource(R.string.info)) { showMenu = true }
+                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                    if (!isGalleryMode) DropdownMenuItem(
+                        text = { Text(if (file.isStarred) stringResource(R.string.remove_star) else stringResource(R.string.add_star)) },
+                        onClick = { onToggleStarred(file); showMenu = false },
+                        leadingIcon = {
+                            Icon(
+                                if (file.isStarred) Icons.Default.Star else Icons.Outlined.StarOutline,
+                                null,
+                                tint = if (file.isStarred) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    )
+                    if (shown != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.open_with_other)) },
+                            onClick = {
+                                FileSharingHelper.openFileExternally(context, shown, file.mimeType)
+                                showMenu = false
+                            },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.info)) },
+                        onClick = { showInfoDialog = true; showMenu = false },
+                        leadingIcon = { Icon(Icons.Default.Info, null) }
+                    )
+                    if (!isGalleryMode) DropdownMenuItem(
+                        text = { Text("Move to Trash") },
+                        onClick = { showDeleteConfirm = true; showMenu = false },
+                        leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
+                    )
+                }
+            }
         }
-    ) { padding ->
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            userScrollEnabled = true,
-            beyondViewportPageCount = 1
-        ) { pageIndex ->
-            val file = items[pageIndex]
-            val transfer = transfers[file.remoteUniqueId] ?: transfers.values.find { it.fileId == file.telegramFileId }
-            
-            // CRITICAL FIX: If file is encrypted, NEVER use localPath (it's scrambled bytes). 
-            // Wait until decryptedPaths has the clean file.
-            val displayPath = if (file.isEncrypted) decryptedPaths[file.id] else file.localPath
-            
-            val decrypting = isDecrypting[file.id] ?: false
-            val opening = isOpening[file.id] ?: false
+    ) { pageIndex, state ->
+        val file = items[pageIndex]
+        val transfer = transfers[file.remoteUniqueId] ?: transfers.values.find { it.fileId == file.telegramFileId }
 
-            if (file.isSplit) {
-                SplitFilePreviewPlaceholder(file)
-            } else {
+        // An encrypted file's localPath is scrambled bytes: wait for the decrypted copy.
+        val displayPath = if (file.isEncrypted) decryptedPaths[file.id] else file.localPath
+
+        val decrypting = isDecrypting[file.id] ?: false
+        val opening = isOpening[file.id] ?: false
+        val isImage = file.mimeType.startsWith("image/")
+        val isVideo = file.mimeType.startsWith("video/")
+
+        when {
+            file.isSplit -> ViewerDarkTheme { SplitFilePreviewPlaceholder(file) }
+            isImage || isVideo -> DriveMediaPage(
+                file = file,
+                state = state,
+                displayPath = displayPath,
+                transfer = transfer,
+                isDecrypting = decrypting,
+                isOpening = opening,
+                onLoadFile = { onLoadFile(file) }
+            )
+            else -> ViewerDarkTheme {
                 PreviewContent(
                     file = file,
                     displayPath = displayPath,
@@ -368,13 +364,13 @@ fun PreviewPager(
                     onOpenPlayer = onOpenPlayer,
                     onOpenPdf = onOpenPdf,
                     onOpenText = onOpenText,
-                    isZoomEnabled = isZoomEnabled,
+                    isZoomEnabled = false,
                     onLoadFile = { onLoadFile(file) }
                 )
             }
         }
     }
-    
+
     if (showInfoDialog) {
         AlertDialog(
             onDismissRequest = { showInfoDialog = false },
@@ -397,6 +393,118 @@ fun PreviewPager(
                 TextButton(onClick = { showInfoDialog = false }) { Text(stringResource(R.string.close)) }
             }
         )
+    }
+}
+
+/** Readable colours for file pages (PDF, audio, other files) on the viewer's black screen. */
+@Composable
+private fun ViewerDarkTheme(content: @Composable () -> Unit) {
+    val primary = MaterialTheme.colorScheme.primary
+    val scheme = remember(primary) {
+        darkColorScheme(
+            primary = if (primary.luminance() < 0.25f) Color.White else primary,
+            onPrimary = if (primary.luminance() < 0.25f) Color.Black else Color.White,
+            secondary = Color(0xFFB7C4D8),
+            tertiary = Color(0xFFFFC107),
+            background = Color.Black,
+            surface = Color(0xFF171D27),
+            onSurface = Color(0xFFE5EBF5),
+            onSurfaceVariant = Color(0xFFB7C4D8)
+        )
+    }
+    MaterialTheme(colorScheme = scheme) {
+        CompositionLocalProvider(LocalContentColor provides Color.White) {
+            Box(Modifier.fillMaxSize().background(Color.Black).padding(top = 72.dp)) { content() }
+        }
+    }
+}
+
+/**
+ * A Drive photo or video in the full-screen viewer: the grid's preview at once, the full picture
+ * (or inline video) once the file is on this phone (and decrypted, for an encrypted file).
+ */
+@Composable
+private fun DriveMediaPage(
+    file: DriveItem.File,
+    state: ViewerPageState,
+    displayPath: String?,
+    transfer: TransferInfo?,
+    isDecrypting: Boolean,
+    isOpening: Boolean,
+    onLoadFile: () -> Unit
+) {
+    val context = LocalContext.current
+    var failed by remember(file.id, displayPath) { mutableStateOf(false) }
+    val isTransferring = transfer != null && (
+        transfer.status == com.awd.teledrive.data.repository.TransferRepository.Status.DOWNLOADING ||
+            transfer.status == com.awd.teledrive.data.repository.TransferRepository.Status.UPLOADING
+        )
+    val waitingForDecryption = file.isEncrypted && file.localPath != null && displayPath == null
+    val busy = isTransferring || isDecrypting || isOpening || waitingForDecryption
+    val overlay: @Composable BoxScope.() -> Unit = {
+        when {
+            busy && displayPath == null -> ViewerProgress(
+                progress = if (isTransferring) transfer?.progress else null,
+                label = when {
+                    isDecrypting || waitingForDecryption -> stringResource(R.string.decrypting)
+                    isOpening -> stringResource(R.string.preparing_media)
+                    else -> stringResource(R.string.loading_percentage, ((transfer?.progress ?: 0f) * 100).toInt())
+                }
+            )
+            failed -> ViewerError(stringResource(R.string.gallery_viewer_failed), onRetry = { failed = false; onLoadFile() })
+            displayPath == null && !file.mimeType.startsWith("video/") -> Column(
+                Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (file.isEncrypted) Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(28.dp))
+                Spacer(Modifier.height(8.dp))
+                FilledTonalButton(onClick = onLoadFile) {
+                    Icon(if (file.isEncrypted && file.localPath != null) Icons.Default.Lock else Icons.Default.CloudDownload, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(if (file.isEncrypted && file.localPath != null) R.string.decrypt else R.string.load_image))
+                }
+            }
+        }
+    }
+    val poster: @Composable BoxScope.() -> Unit = {
+        val thumb = rememberThumbnailRequest(file, "grid")
+        if (thumb != null) {
+            AsyncImage(model = thumb, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+        } else {
+            val (icon, color) = getFileIconAndColor(file)
+            Icon(icon, null, tint = color.copy(alpha = 0.4f), modifier = Modifier.align(Alignment.Center).size(96.dp))
+        }
+    }
+    if (file.mimeType.startsWith("video/")) {
+        ViewerVideoPage(
+            state = state,
+            source = displayPath,
+            canPlay = !busy && !failed,
+            onNeedSource = onLoadFile,
+            onPlayError = { failed = true },
+            poster = poster,
+            overlay = overlay
+        )
+    } else {
+        ViewerImagePage(state = state, poster = poster, overlay = overlay) {
+            if (displayPath != null) {
+                val request = remember(displayPath) {
+                    ImageRequest.Builder(context)
+                        .data(File(displayPath))
+                        .size(2048)
+                        .precision(Precision.INEXACT)
+                        .crossfade(150)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
+                    contentDescription = file.name,
+                    contentScale = ContentScale.Fit,
+                    onError = { failed = true },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
     }
 }
 

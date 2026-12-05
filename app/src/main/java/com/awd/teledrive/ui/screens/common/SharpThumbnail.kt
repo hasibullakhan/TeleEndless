@@ -22,19 +22,22 @@ interface SharpPreviewEntryPoint {
 
 /**
  * Picture request for a grid or list cell. Starts with Telegram's small thumbnail and switches to
- * a sharp copy as soon as it is ready (see SharpPreviewManager). Encrypted files get no picture.
+ * a sharp copy as soon as it is ready (see SharpPreviewManager). Encrypted photos/videos only get
+ * the preview TeleNest made itself after decrypting them (Telegram has none of them).
  *
  * Coil sizes the decode to the cell itself, so a large cell is never filled with a tiny bitmap.
  */
 @Composable
 fun rememberThumbnailRequest(file: DriveItem.File?, cachePrefix: String): ImageRequest? {
-    if (file == null || file.isEncrypted) return null
+    if (file == null) return null
     val context = LocalContext.current
     val manager = remember { sharpPreviewManager(context) }
 
     val isImage = file.mimeType.startsWith("image/")
-    val fullLocalImage = if (isImage) file.localPath?.takeIf { it.isNotEmpty() } else null
-    val baseModel = file.thumbnailPath?.takeIf { it.isNotEmpty() } ?: file.localPath?.takeIf { it.isNotEmpty() }
+    // An encrypted file's local copy is scrambled bytes: only the decrypted preview may be shown.
+    val fullLocalImage = if (isImage && !file.isEncrypted) file.localPath?.takeIf { it.isNotEmpty() } else null
+    val baseModel = if (file.isEncrypted) null
+        else file.thumbnailPath?.takeIf { it.isNotEmpty() } ?: file.localPath?.takeIf { it.isNotEmpty() }
 
     val sharp by produceState(
         initialValue = remember(file.remoteUniqueId) { manager.cachedPreview(file) },

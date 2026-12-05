@@ -37,7 +37,10 @@ import kotlin.coroutines.resume
 class SharpPreviewManager @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val telegramClient: TelegramClient,
-    private val driveRepository: DriveRepository
+    private val driveRepository: DriveRepository,
+    private val encryptionManager: com.awd.teledrive.data.secure.EncryptionManager,
+    private val secureSessionManager: com.awd.teledrive.data.secure.SecureSessionManager,
+    private val masterPasswordService: com.awd.teledrive.data.secure.MasterPasswordService
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val dir: File by lazy { File(context.cacheDir, "sharp_previews").apply { mkdirs() } }
@@ -47,14 +50,30 @@ class SharpPreviewManager @Inject constructor(
     @Volatile private var createdSinceTrim = 0
 
     init {
-        scope.launch { trimCache() }
+        scope.launch {
+            // Decrypted leftovers of an interrupted preview: never keep them.
+            File(context.cacheDir, "enc_preview_tmp").deleteRecursively()
+            trimCache()
+        }
     }
 
-    /** True for pictures that get a sharp preview (not encrypted, not split, not too large). */
+    /**
+     * True for pictures that get a sharp preview (not split, not too large). Encrypted photos and
+     * videos get one too: the file is downloaded and decrypted once inside the app, and only the
+     * small preview is kept in the app's private cache. Telegram itself never gets a preview of an
+     * encrypted file, so nothing of it is visible outside TeleNest.
+     */
     fun isEligible(file: DriveItem.File): Boolean {
-        if (file.isEncrypted || file.splitGroupId != null || file.telegramFileId == 0) return false
+        if (file.splitGroupId != null || file.totalParts > 1 || file.telegramFileId == 0) return false
         if (file.remoteUniqueId.isBlank()) return false
         val mime = file.mimeType.lowercase()
+        if (file.isEncrypted) {
+            return when {
+                mime.startsWith("video/") -> file.size in 1..MAX_ENCRYPTED_VIDEO_BYTES
+                mime.startsWith("image/") && !mime.contains("svg") -> file.size in 1..MAX_ENCRYPTED_IMAGE_BYTES
+                else -> false
+            }
+        }
         if (!mime.startsWith("image/") || mime == "image/gif" || mime.contains("svg")) return false
         return file.size in 1..MAX_SOURCE_BYTES
     }
@@ -110,7 +129,7 @@ class SharpPreviewManager @Inject constructor(
         }
 
         val ok = try {
-            writeSmallCopy(sourcePath, target)
+            if (file.isEncrypted) writeEncryptedPreview(file, sourcePath, target) else writeSmallCopy(sourcePath, target)
         } catch (e: OutOfMemoryError) {
             false
         } catch (e: Exception) {
@@ -156,6 +175,64 @@ class SharpPreviewManager @Inject constructor(
             }
         }
 
+    /**
+     * Decrypts an encrypted file into a private temp file (deleted right after), and makes the
+     * small preview from it: the picture itself, or a frame of the video. A file in a secure
+     * folder that was never encrypted (sent from another app) is read as it is.
+     */
+    private suspend fun writeEncryptedPreview(file: DriveItem.File, sourcePath: String, target: File): Boolean {
+        val tempDir = File(context.cacheDir, "enc_preview_tmp").apply { mkdirs() }
+        val plain = File(tempDir, keyOf(file))
+        try {
+            val password = secureSessionManager.decryptedPassword.value
+                ?: masterPasswordService.getOrCreateDefaultPassword().also { secureSessionManager.setSessionPassword(it) }
+            val decrypted = try {
+                encryptionManager.decryptFile(File(sourcePath), plain, password)
+                true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            val input = if (decrypted) plain.absolutePath else sourcePath
+            return if (file.mimeType.lowercase().startsWith("video/")) writeVideoFrame(input, target) else writeSmallCopy(input, target)
+        } finally {
+            plain.delete()
+        }
+    }
+
+    private fun writeVideoFrame(sourcePath: String, target: File): Boolean {
+        val retriever = android.media.MediaMetadataRetriever()
+        val frame = try {
+            retriever.setDataSource(sourcePath)
+            retriever.getFrameAtTime(1_000_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        } ?: return false
+        val shortSide = minOf(frame.width, frame.height)
+        val scale = TARGET_SHORT_SIDE.toFloat() / shortSide.coerceAtLeast(1)
+        val bitmap = if (scale < 1f) {
+            Bitmap.createScaledBitmap(frame, (frame.width * scale).toInt().coerceAtLeast(1), (frame.height * scale).toInt().coerceAtLeast(1), true)
+                .also { if (it !== frame) frame.recycle() }
+        } else frame
+        return saveJpeg(bitmap, target)
+    }
+
+    private fun saveJpeg(bitmap: Bitmap, target: File): Boolean {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        FileOutputStream(tmp).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out) }
+        bitmap.recycle()
+        if (tmp.length() == 0L) {
+            tmp.delete()
+            return false
+        }
+        if (target.exists()) target.delete()
+        return tmp.renameTo(target)
+    }
+
     private fun writeSmallCopy(sourcePath: String, target: File): Boolean {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(sourcePath, bounds)
@@ -174,15 +251,7 @@ class SharpPreviewManager @Inject constructor(
                 .also { if (it !== decoded) decoded.recycle() }
         } else decoded
 
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        FileOutputStream(tmp).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out) }
-        bitmap.recycle()
-        if (tmp.length() == 0L) {
-            tmp.delete()
-            return false
-        }
-        if (target.exists()) target.delete()
-        return tmp.renameTo(target)
+        return saveJpeg(bitmap, target)
     }
 
     /** Keeps the newest previews up to [MAX_CACHE_BYTES]; the oldest are deleted first. */
@@ -204,7 +273,7 @@ class SharpPreviewManager @Inject constructor(
     private fun keyOf(file: DriveItem.File): String =
         file.remoteUniqueId.replace(Regex("[^A-Za-z0-9_-]"), "_")
 
-    private fun previewFile(file: DriveItem.File) = File(dir, keyOf(file) + ".jpg")
+    private fun previewFile(file: DriveItem.File) = File(dir, keyOf(file) + if (file.isEncrypted) ".e.jpg" else ".jpg")
 
     companion object {
         private const val TAG = "SharpPreview"
@@ -213,6 +282,9 @@ class SharpPreviewManager @Inject constructor(
         private const val TARGET_SHORT_SIDE = 540
         /** Pictures above this size keep the normal thumbnail, so one grid never eats lots of data. */
         const val MAX_SOURCE_BYTES = 15L * 1024 * 1024
+        /** Encrypted files must be downloaded whole once to make a preview: keep that bounded. */
+        const val MAX_ENCRYPTED_IMAGE_BYTES = 30L * 1024 * 1024
+        const val MAX_ENCRYPTED_VIDEO_BYTES = 80L * 1024 * 1024
         private const val MAX_CACHE_BYTES = 80L * 1024 * 1024
     }
 }

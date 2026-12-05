@@ -390,6 +390,66 @@ class GalleryRepository @Inject constructor(
         }
     }
 
+    /**
+     * Deletes the cloud backups of [rows] (every copy with the same content, every part of a split
+     * file) from Telegram. The phone files stay, and their queue rows become [GalleryStatus.REMOVED]
+     * so they are never backed up again. Returns how many grid items were deleted.
+     */
+    suspend fun deleteFromCloud(rows: List<GalleryGridRow>): Int = withContext(Dispatchers.IO) {
+        val slot = settingsStore.activeSlot
+        val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
+        val now = System.currentTimeMillis()
+        var deleted = 0
+        for (row in rows) {
+            val copies = LinkedHashMap<Pair<Long, Long>, com.awd.teledrive.gallery.data.GalleryRemoteEntity>()
+            val sha = row.sha256
+            val heads = if (sha != null) {
+                dao.findRemoteBySha(sha).filter { row.byteLength <= 0 || it.byteLength == row.byteLength }
+            } else emptyList()
+            val start = heads.ifEmpty { listOfNotNull(dao.getRemote(row.chatId, row.messageId)) }
+            for (r in start) {
+                val group = r.groupId
+                val parts = if (r.partCount > 1 && group != null) dao.getGroupParts(r.chatId, group) else listOf(r)
+                parts.forEach { copies[it.chatId to it.messageId] = it }
+            }
+            if (copies.isEmpty()) continue
+            var allOk = true
+            copies.values.groupBy { it.chatId }.forEach { (chatId, list) ->
+                val ids = list.map { it.messageId }
+                val result = telegram.send(slot, org.drinkless.tdlib.TdApi.DeleteMessages(chatId, ids.toLongArray(), true))
+                if (result is org.drinkless.tdlib.TdApi.Ok) dao.deleteRemote(chatId, ids) else allOk = false
+            }
+            if (allOk) {
+                if (sha != null) dao.markRemovedBySha(sha, now)
+                deleted++
+            }
+        }
+        deleted
+    }
+
+    /**
+     * Copies a phone photo/video to a private staging file, so Drive can upload it. Old staged
+     * files (older than a day) are cleaned up first.
+     */
+    suspend fun stagePhoneFile(uri: android.net.Uri, name: String): File? = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "gallery_to_drive").apply { mkdirs() }
+        val dayAgo = System.currentTimeMillis() - 24 * 3_600_000L
+        dir.listFiles()?.forEach { if (it.lastModified() < dayAgo) it.deleteRecursively() }
+        val target = File(File(dir, System.nanoTime().toString()).apply { mkdirs() }, name.replace('/', '_'))
+        runCatching {
+            // The exact original (with its location data) when the app may read it, like the backup.
+            val source = if (Build.VERSION.SDK_INT >= 29 && mediaStore.hasOriginalAccess()) {
+                runCatching { MediaStore.setRequireOriginal(uri) }.getOrDefault(uri)
+            } else uri
+            (runCatching { context.contentResolver.openInputStream(source) }.getOrNull() ?: context.contentResolver.openInputStream(uri))?.use { input -> target.outputStream().use { input.copyTo(it, 256 * 1024) } }
+                ?: return@withContext null
+            target
+        }.getOrElse {
+            target.delete()
+            null
+        }
+    }
+
     sealed class RestoreResult {
         data class Saved(val displayPath: String) : RestoreResult()
         data object Mismatch : RestoreResult()

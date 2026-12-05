@@ -10,7 +10,17 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.shape.CircleShape
+import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.ui.draw.scale
+import androidx.compose.animation.core.animateFloatAsState
+import com.awd.teledrive.ui.screens.home.MoveCopyFolderDialog
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.ui.graphics.asImageBitmap
 import com.awd.teledrive.gallery.CaptureTime
@@ -124,8 +134,15 @@ fun GalleryScreen(
     val restore by viewModel.restore.collectAsState()
     var columns by rememberSaveable { mutableIntStateOf(4) }
     var splitItem by remember { mutableStateOf<GalleryGridRow?>(null) }
-    var detailsItem by remember { mutableStateOf<GalleryItemUi?>(null) }
+    val selected by viewModel.selected.collectAsState()
+    val batch by viewModel.batch.collectAsState()
+    val driveFolders by viewModel.driveFolders.collectAsState()
+    val selectionMode = selected.isNotEmpty()
+    var confirmDelete by remember { mutableStateOf<List<GalleryItemUi>?>(null) }
+    var copyItems by remember { mutableStateOf<List<GalleryItemUi>?>(null) }
     val context = LocalContext.current
+
+    BackHandler(enabled = selectionMode) { viewModel.clearSelection() }
 
     // First visit of an account that was never set up: show where Gallery backup is set up, once.
     LaunchedEffect(Unit) {
@@ -148,11 +165,59 @@ fun GalleryScreen(
         )
     }
     RestoreDialog(restore, onDismiss = viewModel::dismissRestore)
-    detailsItem?.let { item -> GalleryDetailsDialog(item, onDismiss = { detailsItem = null }) }
+    BatchDialog(batch, onDismiss = viewModel::dismissBatch)
+    confirmDelete?.let { list ->
+        val cloud = list.count { it is GalleryItemUi.Cloud }
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            icon = { Icon(Icons.Default.DeleteOutline, null) },
+            title = { Text(pluralStringResource(R.plurals.gallery_delete_title, cloud, cloud)) },
+            text = {
+                Text(
+                    stringResource(R.string.gallery_delete_message) +
+                        if (cloud < list.size) "\n\n" + stringResource(R.string.gallery_delete_local_skipped, list.size - cloud) else ""
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = cloud > 0,
+                    onClick = {
+                        viewModel.deleteSelectedFromCloud(list)
+                        confirmDelete = null
+                    }
+                ) { Text(stringResource(R.string.gallery_delete_confirm), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text(stringResource(R.string.cancel)) } }
+        )
+    }
+    copyItems?.let { list ->
+        MoveCopyFolderDialog(
+            isCopy = true,
+            folders = driveFolders,
+            currentFolderId = null,
+            currentVirtualFolderId = "",
+            itemCount = list.size,
+            onDismiss = { copyItems = null },
+            onCreateNewFolder = { name, isVirtual, parentVfId, onResult -> viewModel.createDriveFolder(name, isVirtual, parentVfId, onResult) },
+            onSelectDestination = { destination ->
+                viewModel.copySelectedToDrive(list, destination)
+                copyItems = null
+            }
+        )
+    }
 
     Scaffold(
         topBar = {
-            CenterAlignedTopAppBar(
+            if (selectionMode) {
+                SelectionTopBar(
+                    count = selected.size,
+                    onClose = viewModel::clearSelection,
+                    onSelectAll = viewModel::selectAll,
+                    onDelete = { confirmDelete = viewModel.selectedItems() },
+                    onCopy = { copyItems = viewModel.selectedItems() },
+                    onSave = { viewModel.saveSelectedToPhone(viewModel.selectedItems()) }
+                )
+            } else CenterAlignedTopAppBar(
                 title = {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(stringResource(R.string.gallery), fontWeight = FontWeight.SemiBold)
@@ -215,13 +280,19 @@ fun GalleryScreen(
                     GalleryTile(
                         item = item,
                         loadThumbnail = viewModel::thumbnailPath,
+                        selectionMode = selectionMode,
+                        isSelected = item.key in selected,
                         onClick = {
-                            // Our own viewer, over exactly this grid: the tapped tile is what opens,
-                            // and items on this phone are shown from the phone (no download).
-                            viewModel.prepareViewer()
-                            onOpenItem(item.key)
+                            if (selectionMode) {
+                                viewModel.toggleSelected(item.key)
+                            } else {
+                                // Our own viewer, over exactly this grid: the tapped tile is what opens,
+                                // and items on this phone are shown from the phone (no download).
+                                viewModel.prepareViewer()
+                                onOpenItem(item.key)
+                            }
                         },
-                        onLongClick = { detailsItem = item }
+                        onLongClick = { viewModel.toggleSelected(item.key) }
                     )
                 }
             }
@@ -299,19 +370,23 @@ private fun openOnPhone(context: Context, uri: Uri, mime: String?, isVideo: Bool
 private fun GalleryTile(
     item: GalleryItemUi,
     loadThumbnail: suspend (GalleryGridRow) -> String?,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val label = stringResource(if (item.isVideo) R.string.gallery_video_label else R.string.gallery_photo_label, item.displayName)
+    val scale by animateFloatAsState(if (isSelected) 0.86f else 1f, label = "tileScale")
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(4.dp))
+            .scale(scale)
+            .clip(RoundedCornerShape(if (isSelected) 10.dp else 4.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .combinedClickable(
                 onClickLabel = stringResource(R.string.gallery_open),
                 role = Role.Image,
-                onLongClickLabel = stringResource(R.string.gallery_details),
+                onLongClickLabel = stringResource(R.string.gallery_select),
                 onLongClick = onLongClick,
                 onClick = onClick
             )
@@ -338,6 +413,117 @@ private fun GalleryTile(
             }
         }
         if (item is GalleryItemUi.Local) LocalBadge(item.row.status, Modifier.align(Alignment.TopEnd))
+        if (selectionMode) {
+            if (isSelected) Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)))
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .size(22.dp)
+                    .background(if (isSelected) Color.White else Color.Black.copy(alpha = 0.25f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                    contentDescription = null,
+                    tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SelectionTopBar(
+    count: Int,
+    onClose: () -> Unit,
+    onSelectAll: () -> Unit,
+    onDelete: () -> Unit,
+    onCopy: () -> Unit,
+    onSave: () -> Unit
+) {
+    androidx.compose.material3.TopAppBar(
+        navigationIcon = {
+            IconButton(onClick = onClose) { Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel)) }
+        },
+        title = { Text(pluralStringResource(R.plurals.gallery_selected_count, count, count), fontWeight = FontWeight.SemiBold) },
+        actions = {
+            IconButton(onClick = onSelectAll) { Icon(Icons.Default.SelectAll, contentDescription = stringResource(R.string.gallery_select_all)) }
+            IconButton(onClick = onSave) { Icon(Icons.Default.FileDownload, contentDescription = stringResource(R.string.gallery_save_to_phone)) }
+            IconButton(onClick = onCopy) { Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = stringResource(R.string.gallery_copy_to_drive)) }
+            IconButton(onClick = onDelete) { Icon(Icons.Default.DeleteOutline, contentDescription = stringResource(R.string.gallery_delete_from_cloud)) }
+        },
+        modifier = Modifier.statusBarsPadding(),
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+    )
+}
+
+/** Progress and result of a batch action (delete, copy to Drive, save to phone). */
+@Composable
+private fun BatchDialog(batch: GalleryViewModel.BatchUi, onDismiss: () -> Unit) {
+    when (batch) {
+        GalleryViewModel.BatchUi.Idle -> Unit
+        is GalleryViewModel.BatchUi.Running -> AlertDialog(
+            onDismissRequest = {},
+            title = {
+                Text(
+                    stringResource(
+                        when (batch.kind) {
+                            GalleryViewModel.BatchKind.DELETE -> R.string.gallery_batch_deleting
+                            GalleryViewModel.BatchKind.COPY -> R.string.gallery_batch_copying
+                            GalleryViewModel.BatchKind.SAVE -> R.string.gallery_batch_saving
+                        }
+                    )
+                )
+            },
+            text = {
+                Column {
+                    Text("${batch.done} / ${batch.total}")
+                    Spacer(Modifier.height(10.dp))
+                    if (batch.total > 0) {
+                        LinearProgressIndicator(progress = { batch.done.toFloat() / batch.total }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {}
+        )
+        is GalleryViewModel.BatchUi.Done -> AlertDialog(
+            onDismissRequest = onDismiss,
+            icon = { Icon(if (batch.ok > 0) Icons.Default.CheckCircle else Icons.Default.ErrorOutline, null) },
+            title = {
+                Text(
+                    when (batch.kind) {
+                        GalleryViewModel.BatchKind.DELETE -> pluralStringResource(R.plurals.gallery_batch_deleted, batch.ok, batch.ok)
+                        GalleryViewModel.BatchKind.COPY -> pluralStringResource(R.plurals.gallery_batch_copied, batch.ok, batch.ok)
+                        GalleryViewModel.BatchKind.SAVE -> pluralStringResource(R.plurals.gallery_batch_saved, batch.ok, batch.ok)
+                    }
+                )
+            },
+            text = {
+                val lines = buildList {
+                    if (batch.kind == GalleryViewModel.BatchKind.SAVE && batch.ok > 0) add(stringResource(R.string.gallery_batch_saved_where))
+                    if (batch.kind == GalleryViewModel.BatchKind.COPY && batch.ok > 0) add(stringResource(R.string.gallery_batch_copied_note))
+                    if (batch.skipped > 0) {
+                        add(
+                            stringResource(
+                                when (batch.kind) {
+                                    GalleryViewModel.BatchKind.DELETE -> R.string.gallery_batch_skipped_delete
+                                    GalleryViewModel.BatchKind.COPY -> R.string.gallery_batch_skipped_copy
+                                    GalleryViewModel.BatchKind.SAVE -> R.string.gallery_batch_skipped_save
+                                },
+                                batch.skipped
+                            )
+                        )
+                    }
+                }
+                if (lines.isNotEmpty()) Text(lines.joinToString("\n\n"))
+            },
+            confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } }
+        )
     }
 }
 
@@ -728,7 +914,7 @@ internal fun problemText(stop: GalleryStopReason): Int = when (stop) {
 
 /** Name, date and time taken, camera, phone, folder, size and backup state of one item. */
 @Composable
-private fun GalleryDetailsDialog(item: GalleryItemUi, onDismiss: () -> Unit) {
+internal fun GalleryDetailsDialog(item: GalleryItemUi, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val rows = ArrayList<Pair<String, String>>()
     when (item) {
@@ -751,6 +937,7 @@ private fun GalleryDetailsDialog(item: GalleryItemUi, onDismiss: () -> Unit) {
                 GalleryStatus.FAILED -> R.string.gallery_state_failed
                 GalleryStatus.BLOCKED_ORIGINAL -> R.string.gallery_state_blocked
                 GalleryStatus.SKIPPED -> R.string.gallery_state_skipped
+                GalleryStatus.REMOVED -> R.string.gallery_state_removed
                 else -> R.string.gallery_state_waiting
             }
             rows += stringResource(R.string.gallery_details_status) to stringResource(state) + (r.lastError?.takeIf { r.status == GalleryStatus.FAILED }?.let { " ($it)" } ?: "")
