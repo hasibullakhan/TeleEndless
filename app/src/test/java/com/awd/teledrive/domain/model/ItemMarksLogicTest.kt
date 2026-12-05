@@ -136,6 +136,20 @@ class ItemMarksLogicTest {
     }
 
     @Test
+    fun trashAfterOldPurgeKeepsThirtyDays() {
+        // Deleted for good on one phone (clock ahead), later a copy came back and was trashed.
+        var m = L.purged(null, 500)
+        m = L.trashed(m, 300)
+        assertFalse(L.isPurged(m))
+        assertTrue(L.isTrashed(m))
+        assertFalse(L.autoDeleteDue(m, 400))
+        // The purge after those 30 days wins again.
+        m = L.purged(m, 450)
+        assertTrue(L.isPurged(m))
+        assertFalse(L.isTrashed(m))
+    }
+
+    @Test
     fun parseChatMessageKey() {
         assertEquals(-100123L to 456L, L.parseChatMessageKey("-100123_456"))
         assertNull(L.parseChatMessageKey("456"))

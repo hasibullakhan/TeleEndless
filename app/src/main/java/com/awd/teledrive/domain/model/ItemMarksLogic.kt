@@ -17,8 +17,12 @@ object ItemMarksLogic {
 
     fun isDriveKey(key: String): Boolean = key.startsWith(FILE) || key.startsWith(VFOLDER) || key.startsWith(CHAT)
 
-    /** Gallery: all cloud copies were deleted for good (and not backed up again since). */
-    fun isPurged(m: ItemMarks?): Boolean = m != null && m.pg > 0L && m.pg > m.un
+    /**
+     * Gallery: all cloud copies were deleted for good, and since then the bytes were neither allowed
+     * again ("back up again") nor put in the trash again (a copy that came back and was trashed gets
+     * its normal 30 days).
+     */
+    fun isPurged(m: ItemMarks?): Boolean = m != null && m.pg > 0L && m.pg > m.un && m.pg > m.tr
 
     fun isTrashed(m: ItemMarks?): Boolean = m != null && m.tr > m.un && !isPurged(m)
 
@@ -38,7 +42,7 @@ object ItemMarksLogic {
     // behind another phone's still sees its own action take effect.
     fun trashed(m: ItemMarks?, nowMs: Long): ItemMarks {
         val b = m ?: ItemMarks()
-        return b.copy(tr = maxOf(nowMs, b.un + 1, b.tr), lg = false)
+        return b.copy(tr = maxOf(nowMs, b.un + 1, b.pg + 1, b.tr), lg = false)
     }
 
     fun restored(m: ItemMarks?, nowMs: Long): ItemMarks {
