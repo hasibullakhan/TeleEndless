@@ -1,6 +1,7 @@
 package com.awd.teledrive.gallery.data
 
 import androidx.compose.runtime.Immutable
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 
@@ -18,7 +19,10 @@ object GalleryStatus {
     const val GONE = "GONE"
     /** Left out by the user's filters (media type, "only new"). Comes back when the filters change. */
     const val SKIPPED = "SKIPPED"
-    /** The user deleted its cloud copy from the Gallery: the phone file stays and is never backed up again. */
+    /**
+     * The user deleted it in TeleNest's Gallery (or chose "stop backing up"): the phone file stays,
+     * is hidden from the Gallery and is never backed up again until the user picks "Back up again".
+     */
     const val REMOVED = "REMOVED"
     /** A [REMOVED] item that is no longer on the phone; becomes [REMOVED] again if it comes back. */
     const val REMOVED_GONE = "REMOVED_GONE"
@@ -65,8 +69,40 @@ data class GalleryQueueEntity(
     val remoteMessageIds: String? = null,
     val uploadedAt: Long = 0L,
     val updatedAt: Long = System.currentTimeMillis(),
-    val lastSeenScan: Long = 0L
+    val lastSeenScan: Long = 0L,
+    /**
+     * False while the file is not on the phone right now (deleted, or in the phone's own trash).
+     * Checked often ([com.awd.teledrive.gallery.GalleryBackupEngine.checkPhonePresence]); such rows
+     * are hidden and never uploaded, and come back when the file does. Cloud copies are not touched.
+     */
+    @ColumnInfo(defaultValue = "1")
+    val onPhone: Boolean = true
 )
+
+/**
+ * A Gallery backup the user deleted in TeleNest: hidden at once, deleted from Telegram after
+ * [com.awd.teledrive.gallery.GalleryPolicy.TRASH_KEEP_MS] (or when the user empties the trash).
+ * Kept on this phone only. [chatId]/[messageId] is the first part of the copy that was shown;
+ * every copy and part with the same [sha256] and [byteLength] goes with it.
+ */
+@Immutable
+@Entity(
+    tableName = "gallery_trash",
+    primaryKeys = ["chatId", "messageId"],
+    indices = [Index(value = ["sha256"], name = "idx_gt_sha")]
+)
+data class GalleryTrashEntity(
+    val chatId: Long,
+    val messageId: Long,
+    val sha256: String?,
+    val byteLength: Long,
+    val displayName: String,
+    val isVideo: Boolean,
+    val trashedAt: Long
+)
+
+/** Light row for the phone-presence check. */
+data class GalleryPresenceRow(val sourceKey: String, val mediaId: Long, val onPhone: Boolean)
 
 /**
  * One Gallery file (or one part of a split file) that exists in the account's Gallery channel.

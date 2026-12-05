@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 
 /**
@@ -51,6 +52,14 @@ class GalleryBackupViewModel @Inject constructor(
 
     /** Live state of the backup (current file, speed, phase). */
     val engineState: StateFlow<GalleryEngineState> = repository.engineState
+
+    /** Sizes of the Gallery trash and of the "Backup stopped" list (rows in "Deleted items"). */
+    val trashCount: StateFlow<Int> = repository.trashItems
+        .map { it.size }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val stoppedCount: StateFlow<Int> = repository.removedRows
+        .map { it.size }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val lastBackupAt: StateFlow<Long> = repository.lastBackupAt
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)

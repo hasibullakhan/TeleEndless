@@ -32,7 +32,7 @@ interface GalleryDao {
     @Query(
         """SELECT * FROM gallery_queue
            WHERE (status = 'PENDING' OR (status = 'FAILED' AND attempts < :maxAttempts AND nextAttemptAt <= :now))
-           AND bucketKey IN (:buckets)
+           AND onPhone = 1 AND bucketKey IN (:buckets)
            ORDER BY CASE WHEN dateTakenMs > 0 THEN dateTakenMs ELSE dateModifiedSec * 1000 END DESC
            LIMIT :limit"""
     )
@@ -41,6 +41,7 @@ interface GalleryDao {
     @Query(
         """SELECT * FROM gallery_queue
            WHERE (status = 'PENDING' OR (status = 'FAILED' AND attempts < :maxAttempts AND nextAttemptAt <= :now))
+           AND onPhone = 1
            ORDER BY CASE WHEN dateTakenMs > 0 THEN dateTakenMs ELSE dateModifiedSec * 1000 END DESC
            LIMIT :limit"""
     )
@@ -86,12 +87,18 @@ interface GalleryDao {
     )
     suspend fun unskipIncluded(photos: Boolean, videos: Boolean, sinceSec: Long, now: Long): Int
 
-    /** Phone items of the chosen folders that are not in the cloud yet (for the Gallery grid). */
+    /**
+     * Phone items of the chosen folders that are not in the cloud yet (for the Gallery grid). Items
+     * the user deleted or stopped backing up ([GalleryStatus.REMOVED]) and files no longer on the
+     * phone are not shown.
+     */
     @Query(
         """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
                   dateTakenMs, dateModifiedSec, status, lastError
            FROM gallery_queue
-           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED', 'REMOVED')
+           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')
+           AND onPhone = 1
+           AND (sha256 IS NULL OR sha256 NOT IN (SELECT t.sha256 FROM gallery_trash t WHERE t.sha256 IS NOT NULL))
            AND bucketKey IN (:buckets)"""
     )
     fun localNotBackedUpSelectedFlow(buckets: List<String>): Flow<List<GalleryLocalRow>>
@@ -100,24 +107,26 @@ interface GalleryDao {
         """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
                   dateTakenMs, dateModifiedSec, status, lastError
            FROM gallery_queue
-           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED', 'REMOVED')"""
+           WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')
+           AND onPhone = 1
+           AND (sha256 IS NULL OR sha256 NOT IN (SELECT t.sha256 FROM gallery_trash t WHERE t.sha256 IS NOT NULL))"""
     )
     fun localNotBackedUpAllFlow(): Flow<List<GalleryLocalRow>>
 
     /** Bytes still to upload (pending + uploading + retryable failures), for the time estimate. */
-    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM gallery_queue WHERE status IN ('PENDING', 'UPLOADING', 'FAILED')")
+    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM gallery_queue WHERE status IN ('PENDING', 'UPLOADING', 'FAILED') AND onPhone = 1")
     suspend fun remainingBytesAll(): Long
 
-    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM gallery_queue WHERE status IN ('PENDING', 'UPLOADING', 'FAILED') AND bucketKey IN (:buckets)")
+    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM gallery_queue WHERE status IN ('PENDING', 'UPLOADING', 'FAILED') AND onPhone = 1 AND bucketKey IN (:buckets)")
     suspend fun remainingBytesSelected(buckets: List<String>): Long
 
     @Query("SELECT MAX(uploadedAt) FROM gallery_queue WHERE status = 'DONE'")
     fun lastBackupAtFlow(): Flow<Long?>
 
-    @Query("SELECT status, COUNT(*) AS count FROM gallery_queue WHERE bucketKey IN (:buckets) GROUP BY status")
+    @Query("SELECT status, COUNT(*) AS count FROM gallery_queue WHERE onPhone = 1 AND bucketKey IN (:buckets) GROUP BY status")
     fun statusCountsSelectedFlow(buckets: List<String>): Flow<List<GalleryStatusCount>>
 
-    @Query("SELECT status, COUNT(*) AS count FROM gallery_queue GROUP BY status")
+    @Query("SELECT status, COUNT(*) AS count FROM gallery_queue WHERE onPhone = 1 GROUP BY status")
     fun statusCountsAllFlow(): Flow<List<GalleryStatusCount>>
 
     @Query("SELECT lastError FROM gallery_queue WHERE status = 'FAILED' AND lastError IS NOT NULL ORDER BY updatedAt DESC LIMIT 1")
@@ -125,6 +134,74 @@ interface GalleryDao {
 
     @Query("SELECT COUNT(*) FROM gallery_queue")
     suspend fun queueSize(): Int
+
+    // ---- phone presence ------------------------------------------------------------------------
+
+    @Query("SELECT sourceKey, mediaId, onPhone FROM gallery_queue WHERE volumeName = :volume AND isVideo = :isVideo")
+    suspend fun presenceRows(volume: String, isVideo: Boolean): List<GalleryPresenceRow>
+
+    @Query("UPDATE gallery_queue SET onPhone = :onPhone WHERE sourceKey IN (:keys)")
+    suspend fun setOnPhone(keys: List<String>, onPhone: Boolean)
+
+    /** Files on a storage volume that is not mounted now (SD card taken out) are not on the phone. */
+    @Query("UPDATE gallery_queue SET onPhone = 0 WHERE onPhone = 1 AND volumeName NOT IN (:volumes)")
+    suspend fun markUnmountedVolumes(volumes: List<String>): Int
+
+    // ---- "Backup stopped" list -----------------------------------------------------------------
+
+    /** Phone items the user deleted in TeleNest or stopped backing up (shown in Gallery settings). */
+    @Query(
+        """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
+                  dateTakenMs, dateModifiedSec, status, lastError
+           FROM gallery_queue
+           WHERE status = 'REMOVED' AND onPhone = 1
+           AND (sha256 IS NULL OR sha256 NOT IN (SELECT t.sha256 FROM gallery_trash t WHERE t.sha256 IS NOT NULL))
+           ORDER BY CASE WHEN dateTakenMs > 0 THEN dateTakenMs ELSE dateModifiedSec * 1000 END DESC"""
+    )
+    fun removedOnPhoneFlow(): Flow<List<GalleryLocalRow>>
+
+    /** "Back up again": every row with these bytes is allowed again (on the phone: queued; gone: stays gone). */
+    @Query(
+        """UPDATE gallery_queue SET
+               status = CASE WHEN status = 'REMOVED_GONE' THEN 'GONE' ELSE 'PENDING' END,
+               attempts = 0, nextAttemptAt = 0, lastError = NULL, updatedAt = :now
+           WHERE sha256 = :sha AND status IN ('REMOVED', 'REMOVED_GONE')"""
+    )
+    suspend fun unremoveBySha(sha: String, now: Long): Int
+
+    @Query(
+        """UPDATE gallery_queue SET status = 'PENDING', attempts = 0, nextAttemptAt = 0, lastError = NULL, updatedAt = :now
+           WHERE sourceKey IN (:keys) AND status = 'REMOVED'"""
+    )
+    suspend fun unremoveByKeys(keys: List<String>, now: Long): Int
+
+    /** "Stop backing up" for phone items that are not in the cloud (never while one is being sent). */
+    @Query(
+        """UPDATE gallery_queue SET status = 'REMOVED', updatedAt = :now
+           WHERE sourceKey IN (:keys) AND status IN ('PENDING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')"""
+    )
+    suspend fun markRemovedByKeys(keys: List<String>, now: Long): Int
+
+    // ---- trash ---------------------------------------------------------------------------------
+
+    @Upsert
+    suspend fun upsertTrash(items: List<GalleryTrashEntity>)
+
+    @Query("SELECT * FROM gallery_trash ORDER BY trashedAt DESC")
+    fun trashFlow(): Flow<List<GalleryTrashEntity>>
+
+    @Query("SELECT * FROM gallery_trash")
+    suspend fun getTrash(): List<GalleryTrashEntity>
+
+    /** True when a backup with these bytes is in the Gallery trash (never upload it again meanwhile). */
+    @Query("SELECT COUNT(*) FROM gallery_trash WHERE sha256 = :sha")
+    suspend fun trashCount(sha: String): Int
+
+    @Query("SELECT * FROM gallery_trash WHERE trashedAt <= :before")
+    suspend fun getTrashBefore(before: Long): List<GalleryTrashEntity>
+
+    @Query("DELETE FROM gallery_trash WHERE chatId = :chatId AND messageId = :messageId")
+    suspend fun deleteTrash(chatId: Long, messageId: Long)
 
     // ---- cloud index ---------------------------------------------------------------------------
 
@@ -177,7 +254,8 @@ interface GalleryDao {
 
     /**
      * Completed Gallery items: single files, and split files only when every part arrived
-     * (shown once, as their first part).
+     * (shown once, as their first part). Items in the Gallery trash are left out. The phone copy
+     * ([GalleryGridRow.localKey]) is only used while that file is on the phone.
      */
     @Query(
         """SELECT chatId, messageId, telegramFileId, remoteUniqueId, thumbnailFileId, thumbnailPath, localPath,
@@ -186,6 +264,7 @@ interface GalleryDao {
                   cameraModel, deviceModel, folderName,
                   (SELECT q.isVideo || '|' || q.mediaId || '|' || q.volumeName FROM gallery_queue q
                    WHERE r.sha256 IS NOT NULL AND q.sha256 = r.sha256
+                   AND q.onPhone = 1 AND q.status NOT IN ('GONE', 'REMOVED_GONE')
                    ORDER BY CASE WHEN q.status = 'DONE' THEN 0 ELSE 1 END LIMIT 1) AS localKey
            FROM gallery_remote r
            WHERE partIndex = 0 AND (
@@ -194,9 +273,36 @@ interface GalleryDao {
                    (SELECT COUNT(DISTINCT r2.partIndex) FROM gallery_remote r2
                     WHERE r2.chatId = r.chatId AND r2.groupId = r.groupId) = r.partCount
                )
-           )"""
+           )
+           AND NOT EXISTS (SELECT 1 FROM gallery_trash t
+                   WHERE (r.sha256 IS NOT NULL AND t.sha256 = r.sha256 AND t.byteLength = r.byteLength)
+                   OR (t.chatId = r.chatId AND t.messageId = r.messageId))"""
     )
     fun galleryGridFlow(): Flow<List<GalleryGridRow>>
+
+    /** The same rows for the items in the Gallery trash (shown in the trash screen). */
+    @Query(
+        """SELECT chatId, messageId, telegramFileId, remoteUniqueId, thumbnailFileId, thumbnailPath, localPath,
+                  displayName, mimeType, byteLength, partSize, isVideo, captureSource, captureLocalMs,
+                  captureOffsetMin, captureInstantMs, fileModifiedMs, partCount, groupId, sha256, uploadedAt,
+                  cameraModel, deviceModel, folderName,
+                  (SELECT q.isVideo || '|' || q.mediaId || '|' || q.volumeName FROM gallery_queue q
+                   WHERE r.sha256 IS NOT NULL AND q.sha256 = r.sha256
+                   AND q.onPhone = 1 AND q.status NOT IN ('GONE', 'REMOVED_GONE')
+                   ORDER BY CASE WHEN q.status = 'DONE' THEN 0 ELSE 1 END LIMIT 1) AS localKey
+           FROM gallery_remote r
+           WHERE partIndex = 0 AND (
+               partCount = 1 OR (
+                   groupId IS NOT NULL AND
+                   (SELECT COUNT(DISTINCT r2.partIndex) FROM gallery_remote r2
+                    WHERE r2.chatId = r.chatId AND r2.groupId = r.groupId) = r.partCount
+               )
+           )
+           AND EXISTS (SELECT 1 FROM gallery_trash t
+                   WHERE (r.sha256 IS NOT NULL AND t.sha256 = r.sha256 AND t.byteLength = r.byteLength)
+                   OR (t.chatId = r.chatId AND t.messageId = r.messageId))"""
+    )
+    fun trashedGridFlow(): Flow<List<GalleryGridRow>>
 
     @Query(
         """SELECT COUNT(*) FROM gallery_remote r

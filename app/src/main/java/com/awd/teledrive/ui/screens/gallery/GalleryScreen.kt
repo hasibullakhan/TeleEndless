@@ -69,6 +69,8 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -129,6 +131,7 @@ fun GalleryScreen(
     onOpenItem: (String) -> Unit,
     onOpenBackupSettings: () -> Unit,
     onFirstVisitSetup: () -> Unit,
+    onOpenTrash: () -> Unit,
     viewModel: GalleryViewModel = hiltViewModel()
 ) {
     val sections by viewModel.sections.collectAsState()
@@ -140,6 +143,7 @@ fun GalleryScreen(
     val selected by viewModel.selected.collectAsState()
     val batch by viewModel.batch.collectAsState()
     val driveFolders by viewModel.driveFolders.collectAsState()
+    val trashCount by viewModel.trashCount.collectAsState()
     val selectionMode = selected.isNotEmpty()
     var confirmDelete by remember { mutableStateOf<List<GalleryItemUi>?>(null) }
     var copyItems by remember { mutableStateOf<List<GalleryItemUi>?>(null) }
@@ -171,45 +175,33 @@ fun GalleryScreen(
     BatchDialog(batch, onDismiss = viewModel::dismissBatch)
     confirmDelete?.let { list ->
         val cloud = list.count { it is GalleryItemUi.Cloud }
-        // Checked live: items whose only copy is in the cloud are gone for good once deleted.
+        // Checked live: items whose only copy is in the cloud are gone for good once the trash is emptied.
         val cloudOnly by produceState<Int?>(initialValue = null, list) { value = viewModel.countWithoutPhoneCopy(list) }
-        var understood by remember(list) { mutableStateOf(false) }
-        val needsAck = (cloudOnly ?: 0) > 0
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
             icon = { Icon(Icons.Default.DeleteOutline, null) },
-            title = { Text(pluralStringResource(R.plurals.gallery_delete_title, cloud, cloud)) },
+            title = { Text(pluralStringResource(R.plurals.gallery_delete_title, list.size, list.size)) },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         stringResource(R.string.gallery_delete_message) +
                             if (cloud < list.size) "\n\n" + stringResource(R.string.gallery_delete_local_skipped, list.size - cloud) else ""
                     )
-                    if (needsAck) {
+                    if ((cloudOnly ?: 0) > 0) {
                         Spacer(Modifier.height(12.dp))
                         Text(
                             stringResource(R.string.gallery_delete_cloud_only_warning, cloudOnly ?: 0),
                             color = MaterialTheme.colorScheme.error,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { understood = !understood }
-                                .padding(top = 8.dp)
-                        ) {
-                            androidx.compose.material3.Checkbox(checked = understood, onCheckedChange = { understood = it })
-                            Text(stringResource(R.string.gallery_delete_cloud_only_ack))
-                        }
                     }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = cloud > 0 && cloudOnly != null && (!needsAck || understood),
+                    enabled = list.isNotEmpty() && cloudOnly != null,
                     onClick = {
-                        viewModel.deleteSelectedFromCloud(list)
+                        viewModel.deleteSelected(list)
                         confirmDelete = null
                     }
                 ) { Text(stringResource(R.string.gallery_delete_confirm), color = MaterialTheme.colorScheme.error) }
@@ -264,6 +256,13 @@ fun GalleryScreen(
                                 if (columns >= 4) Icons.Default.GridView else Icons.Default.GridOn,
                                 contentDescription = stringResource(R.string.gallery_change_grid)
                             )
+                        }
+                    }
+                    if (trashCount > 0) {
+                        IconButton(onClick = onOpenTrash) {
+                            BadgedBox(badge = { Badge { Text(if (trashCount > 99) "99+" else trashCount.toString()) } }) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = stringResource(R.string.gallery_trash_open))
+                            }
                         }
                     }
                     IconButton(onClick = onOpenBackupSettings) {
@@ -394,13 +393,16 @@ private fun openOnPhone(context: Context, uri: Uri, mime: String?, isVideo: Bool
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GalleryTile(
+internal fun GalleryTile(
     item: GalleryItemUi,
     loadThumbnail: suspend (GalleryGridRow) -> String?,
     selectionMode: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onLongClick: () -> Unit,
+    /** Small text on the tile's top edge (the trash shows the days left). */
+    footer: String? = null,
+    showLocalBadge: Boolean = true
 ) {
     val label = stringResource(if (item.isVideo) R.string.gallery_video_label else R.string.gallery_photo_label, item.displayName)
     val scale by animateFloatAsState(if (isSelected) 0.86f else 1f, label = "tileScale")
@@ -439,7 +441,21 @@ private fun GalleryTile(
                 }
             }
         }
-        if (item is GalleryItemUi.Local) LocalBadge(item.row.status, Modifier.align(Alignment.TopEnd))
+        if (item is GalleryItemUi.Local && showLocalBadge) LocalBadge(item.row.status, Modifier.align(Alignment.TopEnd))
+        if (footer != null) {
+            Text(
+                footer,
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+            )
+        }
         if (selectionMode) {
             if (isSelected) Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)))
             Box(

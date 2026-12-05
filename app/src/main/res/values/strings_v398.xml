@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.9.8: Gallery trash and "Backup stopped" list -->
+    <string name="gallery_trash_title">Trash</string>
+    <string name="gallery_trash_open">Open trash</string>
+    <string name="gallery_trash_info">Items here are deleted from the cloud 30 days after you deleted them. Files on this phone are never deleted. This trash is kept on this phone only.</string>
+    <plurals name="gallery_trash_days_left">
+        <item quantity="one">%d day left</item>
+        <item quantity="other">%d days left</item>
+    </plurals>
+    <string name="gallery_trash_due">Deleted soon</string>
+    <string name="gallery_trash_empty">The trash is empty</string>
+    <string name="gallery_trash_restore">Restore</string>
+    <string name="gallery_trash_delete_now">Delete now</string>
+    <string name="gallery_trash_empty_action">Empty trash</string>
+    <plurals name="gallery_trash_delete_title">
+        <item quantity="one">Delete %d item from the cloud now?</item>
+        <item quantity="other">Delete %d items from the cloud now?</item>
+    </plurals>
+    <string name="gallery_trash_delete_message">Their backups are deleted from Telegram for good. This cannot be undone. Files on this phone stay and will not be backed up again.</string>
+    <string name="gallery_trash_working">Deleting from the cloud…</string>
+    <plurals name="gallery_trash_restored">
+        <item quantity="one">%d item restored</item>
+        <item quantity="other">%d items restored</item>
+    </plurals>
+    <plurals name="gallery_trash_deleted">
+        <item quantity="one">%d item deleted from the cloud</item>
+        <item quantity="other">%d items deleted from the cloud</item>
+    </plurals>
+    <string name="gallery_trash_delete_failed">Some items could not be deleted (offline, or Telegram refused). They stay in the trash and are tried again later.</string>
+    <string name="gallery_stopped_title">Backup stopped</string>
+    <string name="gallery_stopped_info">You deleted these in TeleNest, or chose not to back them up. They are still on this phone, but TeleNest does not back them up. Select them and tap \"Back up again\".</string>
+    <string name="gallery_stopped_empty">Nothing here</string>
+    <string name="gallery_back_up_again">Back up again</string>
+    <plurals name="gallery_back_up_again_done">
+        <item quantity="one">%d item will be backed up again</item>
+        <item quantity="other">%d items will be backed up again</item>
+    </plurals>
+    <string name="gallery_deleted_section">Deleted items</string>
+    <plurals name="gallery_trash_row_sub">
+        <item quantity="one">%d item, deleted from the cloud after 30 days</item>
+        <item quantity="other">%d items, deleted from the cloud after 30 days</item>
+    </plurals>
+    <plurals name="gallery_stopped_row_sub">
+        <item quantity="one">%d photo or video on this phone that is not backed up</item>
+        <item quantity="other">%d photos and videos on this phone that are not backed up</item>
+    </plurals>
+</resources>

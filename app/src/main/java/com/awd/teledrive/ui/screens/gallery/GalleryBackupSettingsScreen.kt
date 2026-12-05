@@ -28,6 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Info
@@ -90,6 +92,8 @@ import com.awd.teledrive.gallery.PhoneFolder
 fun GalleryBackupSettingsScreen(
     onBack: () -> Unit,
     onSetupComplete: () -> Unit,
+    onOpenTrash: () -> Unit = {},
+    onOpenStopped: () -> Unit = {},
     viewModel: GalleryBackupViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
@@ -105,6 +109,8 @@ fun GalleryBackupSettingsScreen(
     val lastBackupAt by viewModel.lastBackupAt.collectAsState()
     val lastRun by viewModel.lastRun.collectAsState()
     val remainingBytes by viewModel.remainingBytes.collectAsState()
+    val trashCount by viewModel.trashCount.collectAsState()
+    val stoppedCount by viewModel.stoppedCount.collectAsState()
     val networkMode = viewModel.networkMode(settings)
 
     val setupDone = settings.setupDone
@@ -462,6 +468,23 @@ fun GalleryBackupSettingsScreen(
                 InfoCard(icon = Icons.Default.Info, text = stringResource(R.string.gallery_one_way_note))
             }
             if (setupDone) {
+                item { SectionTitle(stringResource(R.string.gallery_deleted_section)) }
+                item {
+                    GalleryLinkRow(
+                        icon = Icons.Default.DeleteOutline,
+                        title = stringResource(R.string.gallery_trash_title),
+                        subtitle = pluralStringResource(R.plurals.gallery_trash_row_sub, trashCount, trashCount),
+                        onClick = onOpenTrash
+                    )
+                }
+                item {
+                    GalleryLinkRow(
+                        icon = Icons.Default.CloudOff,
+                        title = stringResource(R.string.gallery_stopped_title),
+                        subtitle = pluralStringResource(R.plurals.gallery_stopped_row_sub, stoppedCount, stoppedCount),
+                        onClick = onOpenStopped
+                    )
+                }
                 item { SectionTitle(stringResource(R.string.gallery_diag_title)) }
                 item {
                     val mine = engine.slot == settings.slot && engine.lastRunAt > 0L
