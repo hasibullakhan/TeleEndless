@@ -183,6 +183,23 @@ class GalleryViewModel @Inject constructor(
 
     suspend fun thumbnailPath(row: GalleryGridRow): String? = repository.thumbnailPath(row)
 
+    // ---- viewer ---------------------------------------------------------------------------------
+
+    /**
+     * The items the viewer swipes through: exactly the grid as it was when a tile was tapped, so
+     * the tapped tile is the picture that opens and left/right follow the grid's order.
+     */
+    var viewerItems: List<GalleryItemUi> = emptyList()
+        private set
+
+    fun prepareViewer() {
+        viewerItems = sections.value.flatMap { it.items }
+    }
+
+    /** Downloads a cloud-only item for the viewer (see [GalleryRepository.downloadForViewer]). */
+    suspend fun downloadForViewer(row: GalleryGridRow, onProgress: (Float) -> Unit): String? =
+        repository.downloadForViewer(row, onProgress)
+
     // ---- restoring split videos -----------------------------------------------------------------
 
     sealed class RestoreUi {

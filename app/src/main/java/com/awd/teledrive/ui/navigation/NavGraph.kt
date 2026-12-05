@@ -74,6 +74,9 @@ sealed class Screen(val route: String, val icon: ImageVector? = null, val labelR
     object Starred : Screen("starred", Icons.Default.Star, R.string.starred)
     object Gallery : Screen("gallery", Icons.Default.PhotoLibrary, R.string.gallery)
     object GalleryBackupSettings : Screen("gallery_backup_settings")
+    object GalleryViewer : Screen("gallery_viewer/{key}") {
+        fun createRoute(key: String) = "gallery_viewer/${android.net.Uri.encode(key)}"
+    }
     /** Settings opened once on the first Gallery visit, scrolled to the "Gallery backup" row. */
     object SettingsGallery : Screen("settings_gallery")
     object Transfers : Screen("transfers", Icons.Default.SwapVert, R.string.transfers)
@@ -263,14 +266,38 @@ fun NavGraph(navController: NavHostController) {
             }
             composable(Screen.Gallery.route) {
                 GalleryScreen(
-                    onOpenItem = { row ->
-                        navController.navigate(Screen.Preview.createRoute(row.chatId, row.messageId, isMediaOnly = true))
-                    },
+                    onOpenItem = { key -> navController.navigate(Screen.GalleryViewer.createRoute(key)) },
                     onOpenBackupSettings = { navController.navigate(Screen.GalleryBackupSettings.route) },
                     onFirstVisitSetup = {
                         navController.navigate(Screen.SettingsGallery.route) { launchSingleTop = true }
                     }
                 )
+            }
+            composable(
+                route = Screen.GalleryViewer.route,
+                arguments = listOf(navArgument("key") { type = NavType.StringType })
+            ) { entry ->
+                val key = entry.arguments?.getString("key").orEmpty() // Navigation decodes it
+                // The Gallery's own ViewModel (the grid stays below in the back stack), so the viewer
+                // swipes through exactly what the grid shows.
+                val galleryEntry = remember(entry) {
+                    try { navController.getBackStackEntry(Screen.Gallery.route) } catch (_: IllegalArgumentException) { null }
+                }
+                if (galleryEntry == null) {
+                    LaunchedEffect(Unit) { navController.popBackStack() }
+                } else {
+                    val galleryViewModel: com.awd.teledrive.ui.screens.gallery.GalleryViewModel = hiltViewModel(galleryEntry)
+                    val live by galleryViewModel.sections.collectAsState()
+                    val items = remember(galleryViewModel, live.isEmpty()) {
+                        galleryViewModel.viewerItems.ifEmpty { live.flatMap { it.items } }
+                    }
+                    com.awd.teledrive.ui.screens.gallery.GalleryViewerScreen(
+                        items = items,
+                        startKey = key,
+                        viewModel = galleryViewModel,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
             }
             composable(Screen.GalleryBackupSettings.route) {
                 GalleryBackupSettingsScreen(

@@ -173,7 +173,8 @@ interface GalleryDao {
                   captureOffsetMin, captureInstantMs, fileModifiedMs, partCount, groupId, sha256, uploadedAt,
                   cameraModel, deviceModel, folderName,
                   (SELECT q.isVideo || '|' || q.mediaId || '|' || q.volumeName FROM gallery_queue q
-                   WHERE r.sha256 IS NOT NULL AND q.sha256 = r.sha256 AND q.status = 'DONE' LIMIT 1) AS localKey
+                   WHERE r.sha256 IS NOT NULL AND q.sha256 = r.sha256
+                   ORDER BY CASE WHEN q.status = 'DONE' THEN 0 ELSE 1 END LIMIT 1) AS localKey
            FROM gallery_remote r
            WHERE partIndex = 0 AND (
                partCount = 1 OR (

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Gallery viewer -->
+    <string name="gallery_viewer_failed">ফাইলটি খোলা গেল না।</string>
+    <string name="gallery_viewer_try_again">আবার চেষ্টা করুন</string>
+    <string name="gallery_viewer_downloading">ডাউনলোড হচ্ছে %1$d%%</string>
+    <string name="gallery_viewer_play">চালান</string>
+    <string name="gallery_viewer_pause">থামান</string>
+</resources>
