@@ -646,6 +646,7 @@ class GalleryBackupEngine @Inject constructor(
             if (full && okVolumes.isNotEmpty()) {
                 // Items that left the phone before they were uploaded. Cloud copies are never touched.
                 dao.markUnseenGone(scanId, okVolumes, now)
+                dao.markUnseenRemovedGone(scanId, okVolumes, now)
                 if (okVolumes.size == volumes.size) {
                     settingsStore.putLong(s, K_LAST_FULL_SCAN, now)
                     settingsStore.putInt(s, K_SCAN_SELECTION_VERSION, settings.selectionVersion)
@@ -686,6 +687,8 @@ class GalleryBackupEngine @Inject constructor(
             when {
                 ex == null -> fresh
                 ex.status == GalleryStatus.GONE -> fresh
+                // Its cloud copy was deleted by the user: back on the phone, but still never uploaded.
+                ex.status == GalleryStatus.REMOVED_GONE -> ex.copy(status = GalleryStatus.REMOVED, displayName = m.displayName, lastSeenScan = scanId, updatedAt = now)
                 // Edited on the phone: back up the new version too (the old cloud copy stays).
                 ex.status == GalleryStatus.DONE && (ex.sizeBytes != m.sizeBytes || ex.dateModifiedSec != m.dateModifiedSec) -> fresh
                 else -> ex.copy(
@@ -740,6 +743,12 @@ class GalleryBackupEngine @Inject constructor(
             if (item.sizeBytes > 0L && staged.length != item.sizeBytes) {
                 // The file changed while it was read (still being saved, or edited). Try again later.
                 return fail(dao, row, "changed_while_reading", null)
+            }
+
+            // 2a. The user deleted the cloud copy of these bytes from the Gallery: never upload them again.
+            if (dao.removedCount(staged.sha256) > 0) {
+                dao.upsertQueue(row.copy(status = GalleryStatus.REMOVED, sha256 = staged.sha256, lastError = null, updatedAt = System.currentTimeMillis()))
+                return GalleryStopReason.NONE
             }
 
             // 2. Already in the cloud (same bytes)? Then only record it.

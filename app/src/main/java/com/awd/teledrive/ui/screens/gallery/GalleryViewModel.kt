@@ -5,6 +5,9 @@ import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.awd.teledrive.data.repository.DriveRepository
+import com.awd.teledrive.domain.model.DriveItem
+import com.awd.teledrive.domain.model.MoveCopyDestination
 import com.awd.teledrive.gallery.CaptureSource
 import com.awd.teledrive.gallery.CaptureTime
 import com.awd.teledrive.gallery.CaptureTimeParser
@@ -83,7 +86,8 @@ data class GallerySectionUi(
 @OptIn(FlowPreview::class)
 @HiltViewModel
 class GalleryViewModel @Inject constructor(
-    private val repository: GalleryRepository
+    private val repository: GalleryRepository,
+    private val driveRepository: DriveRepository
 ) : ViewModel() {
 
     /** Bumped when the screen comes back to the front (permissions or network may have changed). */
@@ -228,6 +232,131 @@ class GalleryViewModel @Inject constructor(
 
     fun dismissRestore() {
         if (_restore.value !is RestoreUi.Running) _restore.value = RestoreUi.Idle
+    }
+
+    // ---- selection and batch actions ------------------------------------------------------------
+
+    private val _selected = MutableStateFlow<Set<String>>(emptySet())
+    /** Keys of the selected tiles; not empty means the grid is in selection mode. */
+    val selected: StateFlow<Set<String>> = _selected.asStateFlow()
+
+    fun toggleSelected(key: String) {
+        _selected.value = _selected.value.let { if (key in it) it - key else it + key }
+    }
+
+    fun selectAll() {
+        _selected.value = sections.value.flatMap { s -> s.items.map { it.key } }.toSet()
+    }
+
+    fun clearSelection() {
+        _selected.value = emptySet()
+    }
+
+    fun selectedItems(): List<GalleryItemUi> {
+        val keys = _selected.value
+        return sections.value.flatMap { it.items }.filter { it.key in keys }
+    }
+
+    enum class BatchKind { DELETE, COPY, SAVE }
+
+    sealed class BatchUi {
+        data object Idle : BatchUi()
+        data class Running(val kind: BatchKind, val done: Int, val total: Int) : BatchUi()
+        /** [ok] items handled, [skipped] left out (not in the cloud, split, or failed). */
+        data class Done(val kind: BatchKind, val ok: Int, val skipped: Int) : BatchUi()
+    }
+
+    private val _batch = MutableStateFlow<BatchUi>(BatchUi.Idle)
+    val batch: StateFlow<BatchUi> = _batch.asStateFlow()
+
+    fun dismissBatch() {
+        if (_batch.value !is BatchUi.Running) _batch.value = BatchUi.Idle
+    }
+
+    /** Drive folders for the "Copy to Drive folder" picker. */
+    val driveFolders: StateFlow<List<DriveItem.Folder>> = driveRepository.getAllAvailableFolders()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun createDriveFolder(name: String, isVirtual: Boolean, parentVirtualId: String, onCreated: (MoveCopyDestination?) -> Unit) =
+        driveRepository.createFolderForPicker(name, isVirtual, parentVirtualId, onCreated)
+
+    /** Deletes the cloud backups of the selected items (phone files stay, never backed up again). */
+    fun deleteSelectedFromCloud(items: List<GalleryItemUi>) {
+        if (_batch.value is BatchUi.Running) return
+        val rows = items.filterIsInstance<GalleryItemUi.Cloud>().map { it.row }
+        clearSelection()
+        viewModelScope.launch {
+            _batch.value = BatchUi.Running(BatchKind.DELETE, 0, rows.size)
+            var ok = 0
+            rows.forEachIndexed { i, row ->
+                ok += repository.deleteFromCloud(listOf(row))
+                _batch.value = BatchUi.Running(BatchKind.DELETE, i + 1, rows.size)
+            }
+            _batch.value = BatchUi.Done(BatchKind.DELETE, ok, items.size - ok)
+        }
+    }
+
+    /**
+     * Copies the selected items into a Drive folder. Cloud backups are copied inside Telegram (no
+     * upload); phone-only items are uploaded from the phone. Split backups are left out.
+     */
+    fun copySelectedToDrive(items: List<GalleryItemUi>, destination: MoveCopyDestination) {
+        if (_batch.value is BatchUi.Running) return
+        clearSelection()
+        viewModelScope.launch {
+            val total = items.size
+            _batch.value = BatchUi.Running(BatchKind.COPY, 0, total)
+            val cloud = items.filterIsInstance<GalleryItemUi.Cloud>().filter { it.row.partCount <= 1 }
+            val local = items.filterIsInstance<GalleryItemUi.Local>()
+            var ok = 0
+            if (cloud.isNotEmpty()) {
+                val files = cloud.map { c ->
+                    DriveItem.File(
+                        id = c.row.messageId,
+                        parentChatId = c.row.chatId,
+                        name = c.row.displayName,
+                        size = c.row.byteLength,
+                        mimeType = c.row.mimeType,
+                        telegramFileId = c.row.telegramFileId,
+                        remoteUniqueId = c.row.remoteUniqueId.orEmpty()
+                    )
+                }
+                val copied = kotlinx.coroutines.CompletableDeferred<Int>()
+                driveRepository.moveOrCopyItems(files, destination, isCopy = true) { copied.complete(it) }
+                ok += kotlinx.coroutines.withTimeoutOrNull(10 * 60_000L) { copied.await() } ?: 0
+                _batch.value = BatchUi.Running(BatchKind.COPY, cloud.size, total)
+            }
+            val chatId = destination.targetChatId.takeUnless { destination.isRoot || it == 0L }
+            val virtualId = if (destination.isVirtual && !destination.isRoot) destination.targetVirtualId.ifBlank { "0" } else "0"
+            local.forEachIndexed { i, item ->
+                val staged = repository.stagePhoneFile(item.uri, item.displayName)
+                if (staged != null) {
+                    runCatching {
+                        driveRepository.uploadFile(staged.absolutePath, item.displayName, chatId, virtualId)
+                        ok++
+                    }
+                }
+                _batch.value = BatchUi.Running(BatchKind.COPY, cloud.size + i + 1, total)
+            }
+            _batch.value = BatchUi.Done(BatchKind.COPY, ok, total - ok)
+        }
+    }
+
+    /** Saves cloud-only items to the phone (Download/TeleNest). Items already on this phone are left out. */
+    fun saveSelectedToPhone(items: List<GalleryItemUi>) {
+        if (_batch.value is BatchUi.Running) return
+        val rows = items.filterIsInstance<GalleryItemUi.Cloud>().filter { it.localUri == null }.map { it.row }
+        clearSelection()
+        viewModelScope.launch {
+            _batch.value = BatchUi.Running(BatchKind.SAVE, 0, rows.size)
+            var ok = 0
+            rows.forEachIndexed { i, row ->
+                val result = repository.restoreToPhone(row) { }
+                if (result is GalleryRepository.RestoreResult.Saved) ok++
+                _batch.value = BatchUi.Running(BatchKind.SAVE, i + 1, rows.size)
+            }
+            _batch.value = BatchUi.Done(BatchKind.SAVE, ok, items.size - ok)
+        }
     }
 
     companion object {

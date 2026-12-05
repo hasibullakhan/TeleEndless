@@ -219,7 +219,8 @@ private fun BrowserMain(
     var moveTargets by remember { mutableStateOf<List<VaultEntry>?>(null) }
     var trashTargets by remember { mutableStateOf<List<VaultEntry>?>(null) }
     var menuEntry by remember { mutableStateOf<VaultEntry?>(null) }
-    var imageFile by remember { mutableStateOf<File?>(null) }
+    // Full-screen viewer over the pictures and videos of this view (snapshot taken on tap).
+    var viewer by remember { mutableStateOf<Pair<List<VaultEntry.File>, String>?>(null) }
     var opening by remember { mutableStateOf(false) }
     var pendingExport by remember { mutableStateOf<VaultEntry.File?>(null) }
 
@@ -252,14 +253,16 @@ private fun BrowserMain(
     fun openEntry(entry: VaultEntry) {
         when (entry) {
             is VaultEntry.Folder -> viewModel.openFolder(entry.id)
-            is VaultEntry.File -> scope.launch {
+            is VaultEntry.File -> if (entry.isImage || entry.isVideo) {
+                val media = viewModel.visible.value.filterIsInstance<VaultEntry.File>().filter { it.isImage || it.isVideo }
+                viewer = media.ifEmpty { listOf(entry) } to entry.id
+            } else scope.launch {
                 opening = true
                 val file = manager.openFile(entry)
                 opening = false
                 if (file != null) {
                     when {
-                        entry.isImage -> imageFile = file
-                        entry.isVideo || entry.isAudio -> onOpenVideo(file.absolutePath)
+                        entry.isAudio -> onOpenVideo(file.absolutePath)
                         entry.isPdf -> onOpenPdf(file.absolutePath)
                         entry.isText -> onOpenText(file.absolutePath)
                         else -> FileSharingHelper.openFileExternally(context, file.absolutePath, entry.mime.ifBlank { "*/*" })
@@ -596,28 +599,14 @@ private fun BrowserMain(
         }
     }
 
-    imageFile?.let { file ->
-        Dialog(
-            onDismissRequest = { imageFile = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)
-        ) {
-            Box(Modifier.fillMaxSize().background(Color.Black)) {
-                // Decrypted temp file, shown without Coil's disk cache.
-                AsyncImage(
-                    model = coil.request.ImageRequest.Builder(LocalContext.current)
-                        .data(file)
-                        .diskCachePolicy(coil.request.CachePolicy.DISABLED)
-                        .memoryCachePolicy(coil.request.CachePolicy.DISABLED)
-                        .build(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                )
-                IconButton(onClick = { imageFile = null }, modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = stringResource(R.string.vault_close), tint = Color.White)
-                }
-            }
-        }
+    viewer?.let { (media, startId) ->
+        VaultMediaViewer(
+            files = media,
+            startId = startId,
+            manager = manager,
+            thumbCache = thumbCache,
+            onClose = { viewer = null }
+        )
     }
 
     if (showNewFolder) {
@@ -1427,7 +1416,7 @@ private const val THUMB_CACHE_MAX = 60
 
 /** Decrypted preview of a picture or video, cached in memory while the Vault is open. */
 @Composable
-private fun rememberVaultThumb(file: VaultEntry.File, manager: VaultManager, cache: SnapshotStateMap<String, ImageBitmap>): ImageBitmap? {
+internal fun rememberVaultThumb(file: VaultEntry.File, manager: VaultManager, cache: SnapshotStateMap<String, ImageBitmap>): ImageBitmap? {
     if (!file.isImage && !file.isVideo) return null
     val cached = cache[file.id]
     if (cached != null) return cached

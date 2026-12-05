@@ -18,6 +18,10 @@ object GalleryStatus {
     const val GONE = "GONE"
     /** Left out by the user's filters (media type, "only new"). Comes back when the filters change. */
     const val SKIPPED = "SKIPPED"
+    /** The user deleted its cloud copy from the Gallery: the phone file stays and is never backed up again. */
+    const val REMOVED = "REMOVED"
+    /** A [REMOVED] item that is no longer on the phone; becomes [REMOVED] again if it comes back. */
+    const val REMOVED_GONE = "REMOVED_GONE"
 }
 
 /**
