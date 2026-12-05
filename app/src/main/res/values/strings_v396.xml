@@ -9,23 +9,23 @@
     </plurals>
     <string name="gallery_save_to_phone">Save to phone</string>
     <string name="gallery_copy_to_drive">Copy to Drive folder</string>
-    <string name="gallery_delete_from_cloud">Delete from cloud</string>
+    <string name="gallery_delete_from_cloud">Delete</string>
     <plurals name="gallery_delete_title">
-        <item quantity="one">Delete %d backup from the cloud?</item>
-        <item quantity="other">Delete %d backups from the cloud?</item>
+        <item quantity="one">Delete %d item?</item>
+        <item quantity="other">Delete %d items?</item>
     </plurals>
-    <string name="gallery_delete_message">The backup copy is deleted from Telegram for good (Telegram has no trash). Photos and videos that are still on this phone stay there, and TeleNest will not back them up again.</string>
-    <string name="gallery_delete_cloud_only_warning">%d of them are NOT on this phone. The cloud copy is their only copy: they will be lost for good.</string>
+    <string name="gallery_delete_message">Backups go to the Gallery trash and are deleted from the cloud after 30 days. Files on this phone are never deleted, and TeleNest will not back them up again (you can turn that back on in Gallery backup settings, under \"Backup stopped\").</string>
+    <string name="gallery_delete_cloud_only_warning">%d of them are NOT on this phone. After 30 days their cloud copy, the only copy, is deleted for good. Until then you can restore them from the trash.</string>
     <string name="gallery_delete_cloud_only_ack">I understand, delete them anyway</string>
-    <string name="gallery_delete_local_skipped">%d selected items are only on this phone, so there is nothing to delete for them.</string>
+    <string name="gallery_delete_local_skipped">%d selected items are not backed up yet: they stay on this phone and will not be backed up.</string>
     <string name="gallery_delete_confirm">Delete</string>
-    <string name="gallery_state_removed">Deleted from the cloud by you (will not be backed up again)</string>
-    <string name="gallery_batch_deleting">Deleting from the cloud…</string>
+    <string name="gallery_state_removed">Deleted in TeleNest (will not be backed up again)</string>
+    <string name="gallery_batch_deleting">Deleting…</string>
     <string name="gallery_batch_copying">Copying to Drive…</string>
     <string name="gallery_batch_saving">Saving to phone…</string>
     <plurals name="gallery_batch_deleted">
-        <item quantity="one">%d backup deleted</item>
-        <item quantity="other">%d backups deleted</item>
+        <item quantity="one">%d item deleted from the Gallery</item>
+        <item quantity="other">%d items deleted from the Gallery</item>
     </plurals>
     <plurals name="gallery_batch_copied">
         <item quantity="one">%d item copied to Drive</item>
@@ -37,7 +37,7 @@
     </plurals>
     <string name="gallery_batch_saved_where">Saved in Download/TeleNest on this phone.</string>
     <string name="gallery_batch_copied_note">Items from this phone upload in the background; you can follow them on the Home screen.</string>
-    <string name="gallery_batch_skipped_delete">%d items were left out (only on this phone, or Telegram refused).</string>
+    <string name="gallery_batch_skipped_delete">%d items were left out (they are being uploaded right now).</string>
     <string name="gallery_batch_skipped_copy">%d items were left out (very large split backups, or they could not be read).</string>
     <string name="gallery_batch_skipped_save">%d items were left out (already on this phone, or the download failed).</string>
     <!-- Viewer -->

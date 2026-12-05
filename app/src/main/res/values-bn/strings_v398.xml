@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.9.8: Gallery trash and "Backup stopped" list -->
+    <string name="gallery_trash_title">ট্র্যাশ</string>
+    <string name="gallery_trash_open">ট্র্যাশ খুলুন</string>
+    <string name="gallery_trash_info">এখানের আইটেমগুলো ডিলিট করার ৩০ দিন পর ক্লাউড থেকে ডিলিট হবে। এই ফোনের ফাইল কখনো ডিলিট হবে না। এই ট্র্যাশ শুধু এই ফোনে থাকে।</string>
+    <plurals name="gallery_trash_days_left">
+        <item quantity="one">%d দিন বাকি</item>
+        <item quantity="other">%d দিন বাকি</item>
+    </plurals>
+    <string name="gallery_trash_due">শিগগির ডিলিট হবে</string>
+    <string name="gallery_trash_empty">ট্র্যাশ খালি</string>
+    <string name="gallery_trash_restore">ফেরত আনুন</string>
+    <string name="gallery_trash_delete_now">এখনই ডিলিট করুন</string>
+    <string name="gallery_trash_empty_action">ট্র্যাশ খালি করুন</string>
+    <plurals name="gallery_trash_delete_title">
+        <item quantity="one">%dটি আইটেম এখনই ক্লাউড থেকে ডিলিট করবেন?</item>
+        <item quantity="other">%dটি আইটেম এখনই ক্লাউড থেকে ডিলিট করবেন?</item>
+    </plurals>
+    <string name="gallery_trash_delete_message">ব্যাকআপগুলো Telegram থেকে চিরতরে ডিলিট হবে, আর ফেরত আনা যাবে না। এই ফোনের ফাইল থেকে যাবে, কিন্তু আর ব্যাকআপ হবে না।</string>
+    <string name="gallery_trash_working">ক্লাউড থেকে ডিলিট হচ্ছে…</string>
+    <plurals name="gallery_trash_restored">
+        <item quantity="one">%dটি আইটেম ফেরত এসেছে</item>
+        <item quantity="other">%dটি আইটেম ফেরত এসেছে</item>
+    </plurals>
+    <plurals name="gallery_trash_deleted">
+        <item quantity="one">ক্লাউড থেকে %dটি আইটেম ডিলিট হয়েছে</item>
+        <item quantity="other">ক্লাউড থেকে %dটি আইটেম ডিলিট হয়েছে</item>
+    </plurals>
+    <string name="gallery_trash_delete_failed">কিছু আইটেম ডিলিট করা যায়নি (ইন্টারনেট নেই, অথবা Telegram রাজি হয়নি)। ওগুলো ট্র্যাশে থাকবে, পরে আবার চেষ্টা হবে।</string>
+    <string name="gallery_stopped_title">ব্যাকআপ বন্ধ করা ছবি</string>
+    <string name="gallery_stopped_info">এগুলো আপনি TeleNest-এ ডিলিট করেছেন, অথবা ব্যাকআপ না করতে বলেছেন। ফাইলগুলো এখনো এই ফোনে আছে, কিন্তু TeleNest ব্যাকআপ করছে না। সিলেক্ট করে \"আবার ব্যাকআপ করুন\" চাপুন।</string>
+    <string name="gallery_stopped_empty">এখানে কিছু নেই</string>
+    <string name="gallery_back_up_again">আবার ব্যাকআপ করুন</string>
+    <plurals name="gallery_back_up_again_done">
+        <item quantity="one">%dটি আইটেম আবার ব্যাকআপ হবে</item>
+        <item quantity="other">%dটি আইটেম আবার ব্যাকআপ হবে</item>
+    </plurals>
+    <string name="gallery_deleted_section">ডিলিট করা আইটেম</string>
+    <plurals name="gallery_trash_row_sub">
+        <item quantity="one">%dটি আইটেম, ৩০ দিন পর ক্লাউড থেকে ডিলিট হবে</item>
+        <item quantity="other">%dটি আইটেম, ৩০ দিন পর ক্লাউড থেকে ডিলিট হবে</item>
+    </plurals>
+    <plurals name="gallery_stopped_row_sub">
+        <item quantity="one">এই ফোনের %dটি ছবি বা ভিডিও ব্যাকআপ হচ্ছে না</item>
+        <item quantity="other">এই ফোনের %dটি ছবি বা ভিডিও ব্যাকআপ হচ্ছে না</item>
+    </plurals>
+</resources>

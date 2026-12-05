@@ -99,6 +99,8 @@ Backs up the phone's photos and videos to your own Telegram account (Saved Messa
 - **Original files, byte for byte:** sent as documents, never re-compressed. Each file's SHA-256 is computed on the phone and stored with it; a restore is only kept when the SHA-256 and size match.
 - **Marked as backed up only when Telegram confirms it:** files over 2 GB are split into parts and count as backed up only when every part arrived.
 - **One-way and safe:** Gallery Backup never deletes or changes anything on the phone. If a backup message is deleted outside TeleNest, the item is uploaded again.
+- **Delete with a 30-day trash:** deleting in TeleNest's Gallery hides the item at once and puts it in the Gallery trash (kept on this phone only); its cloud backup is deleted after 30 days, or right away with "Delete now". Phone files are never deleted, and deleted items are not backed up again unless you pick "Back up again" in Gallery settings › Backup stopped.
+- **Phone deletes keep the backup:** a photo deleted on the phone (or moved to the phone's trash) leaves the phone section of the grid within seconds; its cloud backup stays.
 - **Dates:** the timeline uses the EXIF / video capture date, else the phone's capture date, else the file date. Restored files get that date in the phone's media library (Android 10+: `DATE_TAKEN`; older: file time).
 - **Conditions:** Wi-Fi only / Wi-Fi + mobile / mobile only, charging only, chosen folders, photos and/or videos, "only new from now".
 - **Limits:** the first backup of a big library can take days (Android limits long background work); restore runs while the screen is open. Folder Sync (two-way / mirror folder pairs) was removed in 3.9.7-beta.

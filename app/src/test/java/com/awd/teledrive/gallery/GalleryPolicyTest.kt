@@ -123,4 +123,41 @@ class GalleryPolicyTest {
         assertTrue(GalleryPolicy.cloudCopyMissing(null, indexed))
         assertTrue(GalleryPolicy.cloudCopyMissing("", indexed))
     }
+
+    @Test
+    fun trash_keepsItemsThirtyDays() {
+        val day = 24 * 3_600_000L
+        val t0 = 1_700_000_000_000L
+        assertFalse(GalleryPolicy.isTrashExpired(t0, t0))
+        assertFalse(GalleryPolicy.isTrashExpired(t0, t0 + 30 * day - 1))
+        assertTrue(GalleryPolicy.isTrashExpired(t0, t0 + 30 * day))
+        assertTrue(GalleryPolicy.isTrashExpired(t0, t0 + 400 * day))
+        assertEquals(30, GalleryPolicy.trashDaysLeft(t0, t0))
+        assertEquals(30, GalleryPolicy.trashDaysLeft(t0, t0 + 1))
+        assertEquals(29, GalleryPolicy.trashDaysLeft(t0, t0 + day))
+        assertEquals(1, GalleryPolicy.trashDaysLeft(t0, t0 + 30 * day - 1))
+        assertEquals(0, GalleryPolicy.trashDaysLeft(t0, t0 + 30 * day))
+        // A clock that went backwards never shows more than 30 days.
+        assertEquals(30, GalleryPolicy.trashDaysLeft(t0, t0 - 5 * day))
+    }
+
+    private data class Row(val key: String, val id: Long, val onPhone: Boolean)
+
+    @Test
+    fun presence_findsFilesThatLeftOrCameBack() {
+        val rows = listOf(Row("a", 1, true), Row("b", 2, true), Row("c", 3, false), Row("d", 4, false))
+        // 2 was deleted (or moved to the phone's trash), 3 came back, 4 is still away.
+        val (left, back) = GalleryPolicy.presenceChanges(rows, setOf(1L, 3L), { it.id }, { it.onPhone })
+        assertEquals(listOf("b"), left.map { it.key })
+        assertEquals(listOf("c"), back.map { it.key })
+        val (none1, none2) = GalleryPolicy.presenceChanges(rows, setOf(1L, 2L), { it.id }, { it.onPhone })
+        assertTrue(none1.isEmpty() && none2.isEmpty())
+    }
+
+    @Test
+    fun presence_distrustsSuddenEmptyAnswer() {
+        assertTrue(GalleryPolicy.presenceAnswerTrusted(presentCount = 5, knownOnPhone = 500))
+        assertTrue(GalleryPolicy.presenceAnswerTrusted(presentCount = 0, knownOnPhone = 3))
+        assertFalse(GalleryPolicy.presenceAnswerTrusted(presentCount = 0, knownOnPhone = 500))
+    }
 }

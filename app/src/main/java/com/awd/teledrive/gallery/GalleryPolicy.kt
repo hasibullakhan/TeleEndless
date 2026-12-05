@@ -109,6 +109,49 @@ object GalleryPolicy {
         return ids.isEmpty() || ids.any { it !in indexed }
     }
 
+    // ---- Gallery trash ------------------------------------------------------------------------
+
+    /** How long a deleted Gallery item stays in the trash before it is deleted from the cloud. */
+    const val TRASH_KEEP_MS: Long = 30L * 24 * 3_600_000L
+
+    /** True when an item put in the trash at [trashedAt] is due to be deleted from the cloud. */
+    fun isTrashExpired(trashedAt: Long, now: Long): Boolean = now - trashedAt >= TRASH_KEEP_MS
+
+    /** Whole days left before the item is deleted from the cloud (at least 1 while it waits, 0 when due). */
+    fun trashDaysLeft(trashedAt: Long, now: Long): Int {
+        val left = TRASH_KEEP_MS - (now - trashedAt).coerceAtLeast(0L)
+        if (left <= 0L) return 0
+        val day = 24 * 3_600_000L
+        return ((left + day - 1) / day).toInt()
+    }
+
+    // ---- is the file on the phone right now ---------------------------------------------------
+
+    /**
+     * Compares queue rows with the media ids the phone has right now ([present]: finished files
+     * that are not in the phone's trash). Returns the rows that left the phone and the rows that
+     * came back. A row's cloud copy is never touched by this.
+     */
+    fun <T> presenceChanges(rows: List<T>, present: Set<Long>, mediaId: (T) -> Long, onPhone: (T) -> Boolean): Pair<List<T>, List<T>> {
+        val left = ArrayList<T>()
+        val back = ArrayList<T>()
+        for (r in rows) {
+            val there = mediaId(r) in present
+            if (onPhone(r) && !there) left += r
+            else if (!onPhone(r) && there) back += r
+        }
+        return left to back
+    }
+
+    /**
+     * An empty answer from the phone while many files were there a moment ago is more likely a
+     * media database that is being rebuilt than the user deleting everything: wait for the next check.
+     */
+    fun presenceAnswerTrusted(presentCount: Int, knownOnPhone: Int): Boolean =
+        presentCount > 0 || knownOnPhone < PRESENCE_EMPTY_DOUBT
+
+    private const val PRESENCE_EMPTY_DOUBT = 20
+
     /** Number of parts a file of [sizeBytes] is uploaded in, given the per-part limit. */
     fun partCount(sizeBytes: Long, partLimit: Long): Int {
         if (sizeBytes <= partLimit) return 1

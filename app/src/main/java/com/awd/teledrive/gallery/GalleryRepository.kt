@@ -10,6 +10,7 @@ import com.awd.teledrive.di.AccountDatabaseManager
 import com.awd.teledrive.gallery.data.GalleryGridRow
 import com.awd.teledrive.gallery.data.GalleryLocalRow
 import com.awd.teledrive.gallery.data.GalleryStatus
+import com.awd.teledrive.gallery.data.GalleryTrashEntity
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,10 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -42,8 +47,14 @@ data class GalleryQueueCounts(
     val waiting: Int get() = pending + uploading
 }
 
+/** One item in the Gallery trash: the cloud backup as shown, and when it was deleted. */
+@androidx.compose.runtime.Immutable
+data class GalleryTrashItem(val row: GalleryGridRow, val entry: GalleryTrashEntity) {
+    val key: String get() = "t_${entry.chatId}_${entry.messageId}"
+}
+
 /** What the Gallery screens use. */
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 @Singleton
 class GalleryRepository @Inject constructor(
     @param:ApplicationContext private val context: Context,
@@ -59,6 +70,7 @@ class GalleryRepository @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val thumbPermits = Semaphore(4)
+    private val mediaChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
 
     val settings: StateFlow<GallerySlotSettings> = settingsStore.active
     val engineState: StateFlow<GalleryEngineState> = engine.state
@@ -69,6 +81,24 @@ class GalleryRepository @Inject constructor(
             settingsStore.active.map { it.slot }.distinctUntilChanged().collect { slot ->
                 runCatching { scheduler.sync(slot) }
             }
+        }
+        // Photos/videos deleted on the phone (or moved to its trash) leave the Gallery grid within
+        // seconds while the app runs, instead of waiting for the daily full scan.
+        scope.launch {
+            mediaChanges.debounce(2_500L).collect {
+                runCatching { engine.checkPhonePresence(settingsStore.activeSlot) }
+            }
+        }
+        runCatching {
+            context.contentResolver.registerContentObserver(
+                android.net.Uri.parse("content://media"),
+                true,
+                object : android.database.ContentObserver(null) {
+                    override fun onChange(selfChange: Boolean) {
+                        mediaChanges.tryEmit(Unit)
+                    }
+                }
+            )
         }
         // Downloads finished anywhere in the app (viewer, thumbnails) are remembered for the Gallery.
         scope.launch {
@@ -319,6 +349,12 @@ class GalleryRepository @Inject constructor(
             if (!s.setupDone) return@launch
             // New phone photos show up at once (also offline).
             if (s.enabled && mediaStore.mediaAccess() != MediaAccess.NONE) runCatching { engine.scan(slot, force = false) }
+            // Files deleted on the phone (or in its trash) leave the grid; their backups stay.
+            runCatching { engine.checkPhonePresence(slot) }
+            if (telegram.isAuthorized(slot)) {
+                // Items 30 days in the Gallery trash are deleted from the cloud.
+                runCatching { engine.purgeTrash(slot, expiredOnly = true) }
+            }
             if ((force || !s.enabled) && telegram.isAuthorized(slot)) {
                 // Safe next to a running pass: unfinished sends are left alone here.
                 runCatching { engine.refreshAllLocations(slot, force = force, cleanupStalePending = false) }
@@ -398,41 +434,106 @@ class GalleryRepository @Inject constructor(
         }
     }
 
-    /**
-     * Deletes the cloud backups of [rows] (every copy with the same content, every part of a split
-     * file) from Telegram. The phone files stay, and their queue rows become [GalleryStatus.REMOVED]
-     * so they are never backed up again. Returns how many grid items were deleted.
-     */
-    suspend fun deleteFromCloud(rows: List<GalleryGridRow>): Int = withContext(Dispatchers.IO) {
-        val slot = settingsStore.activeSlot
-        val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
-        val now = System.currentTimeMillis()
-        var deleted = 0
-        for (row in rows) {
-            val copies = LinkedHashMap<Pair<Long, Long>, com.awd.teledrive.gallery.data.GalleryRemoteEntity>()
-            val sha = row.sha256
-            val heads = if (sha != null) {
-                dao.findRemoteBySha(sha).filter { row.byteLength <= 0 || it.byteLength == row.byteLength }
-            } else emptyList()
-            val start = heads.ifEmpty { listOfNotNull(dao.getRemote(row.chatId, row.messageId)) }
-            for (r in start) {
-                val group = r.groupId
-                val parts = if (r.partCount > 1 && group != null) dao.getGroupParts(r.chatId, group) else listOf(r)
-                parts.forEach { copies[it.chatId to it.messageId] = it }
-            }
-            if (copies.isEmpty()) continue
-            var allOk = true
-            copies.values.groupBy { it.chatId }.forEach { (chatId, list) ->
-                val ids = list.map { it.messageId }
-                val result = telegram.send(slot, org.drinkless.tdlib.TdApi.DeleteMessages(chatId, ids.toLongArray(), true))
-                if (result is org.drinkless.tdlib.TdApi.Ok) dao.deleteRemote(chatId, ids) else allOk = false
-            }
-            if (allOk) {
-                if (sha != null) dao.markRemovedBySha(sha, now)
-                deleted++
+    // ---- Gallery trash and "Backup stopped" -----------------------------------------------------
+
+    /** Items in the Gallery trash of the open account, newest first, with the time they were deleted. */
+    val trashItems: Flow<List<GalleryTrashItem>> = settingsStore.active
+        .map { it.slot }
+        .distinctUntilChanged()
+        .flatMapLatest { slot ->
+            val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
+            combine(dao.trashedGridFlow(), dao.trashFlow()) { rows, trash ->
+                val bySha = HashMap<String, GalleryTrashEntity>()
+                val byMessage = HashMap<Pair<Long, Long>, GalleryTrashEntity>()
+                trash.forEach { t ->
+                    t.sha256?.let { sha -> bySha.putIfAbsent("$sha:${t.byteLength}", t) }
+                    byMessage[t.chatId to t.messageId] = t
+                }
+                val seen = HashSet<String>(rows.size)
+                rows.mapNotNull { row ->
+                    val t = byMessage[row.chatId to row.messageId]
+                        ?: row.sha256?.let { bySha["$it:${row.byteLength}"] }
+                        ?: return@mapNotNull null
+                    // One tile per trashed item, even when it has copies in several places.
+                    if (!seen.add("${t.chatId}:${t.messageId}")) return@mapNotNull null
+                    GalleryTrashItem(row, t)
+                }.sortedByDescending { it.entry.trashedAt }
             }
         }
-        deleted
+
+    /** Phone photos/videos the user deleted in TeleNest or stopped backing up ("Backup stopped" list). */
+    val removedRows: Flow<List<GalleryLocalRow>> = settingsStore.active
+        .map { it.slot }
+        .distinctUntilChanged()
+        .flatMapLatest { slot -> accountDatabaseManager.getGalleryDatabase(slot).galleryDao().removedOnPhoneFlow() }
+
+    /**
+     * Deletes Gallery items in TeleNest: they go to the Gallery trash and are hidden at once. Their
+     * cloud backups are deleted after 30 days (or when the trash is emptied). Phone files are never
+     * touched. Returns how many items were moved.
+     */
+    suspend fun moveToTrash(rows: List<GalleryGridRow>): Int = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext 0
+        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val now = System.currentTimeMillis()
+        dao.upsertTrash(rows.map { r ->
+            GalleryTrashEntity(r.chatId, r.messageId, r.sha256, r.byteLength, r.displayName, r.isVideo, now)
+        })
+        rows.size
+    }
+
+    /** Takes items out of the trash: shown in the Gallery again and kept in the cloud. */
+    suspend fun restoreFromTrash(items: List<GalleryTrashItem>): Int = withContext(Dispatchers.IO) {
+        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val now = System.currentTimeMillis()
+        for (item in items) {
+            val t = item.entry
+            dao.deleteTrash(t.chatId, t.messageId)
+            // A delete that failed half way already marked the phone copies "removed": undo that.
+            t.sha256?.let { dao.unremoveBySha(it, now) }
+        }
+        if (items.isNotEmpty()) kickAfterChange()
+        items.size
+    }
+
+    /** Deletes these trashed items from the cloud now. Returns how many were deleted. */
+    suspend fun deleteFromTrashNow(items: List<GalleryTrashItem>): Int =
+        engine.purgeTrash(settingsStore.activeSlot, expiredOnly = false, only = items.map { it.entry })
+
+    /** Empties the trash: every item in it is deleted from the cloud now. */
+    suspend fun emptyTrash(): Int = engine.purgeTrash(settingsStore.activeSlot, expiredOnly = false)
+
+    /**
+     * "Back up again" for items in the "Backup stopped" list: the phone files are queued again
+     * (also other phone copies with the same bytes).
+     */
+    suspend fun backUpAgain(rows: List<GalleryLocalRow>): Int = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext 0
+        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val now = System.currentTimeMillis()
+        val keys = rows.map { it.sourceKey }
+        dao.getQueueItems(keys).mapNotNull { it.sha256 }.distinct().forEach { dao.unremoveBySha(it, now) }
+        keys.chunked(500).forEach { dao.unremoveByKeys(it, now) }
+        kickAfterChange()
+        rows.size
+    }
+
+    /**
+     * "Don't back up" for phone items that are not in the cloud yet: hidden from the Gallery and
+     * listed under "Backup stopped". The phone files are not touched. Items being sent right now
+     * are left as they are.
+     */
+    suspend fun stopBackingUp(rows: List<GalleryLocalRow>): Int = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext 0
+        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val now = System.currentTimeMillis()
+        rows.map { it.sourceKey }.chunked(500).sumOf { dao.markRemovedByKeys(it, now) }
+    }
+
+    private fun kickAfterChange() {
+        val slot = settingsStore.activeSlot
+        val s = settingsStore.read(slot)
+        if (s.setupDone && s.enabled) startNow(slot, rescan = false)
     }
 
     /**

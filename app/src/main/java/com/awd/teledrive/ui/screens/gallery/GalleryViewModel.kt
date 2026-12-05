@@ -117,6 +117,11 @@ class GalleryViewModel @Inject constructor(
         .map { list -> list.sumOf { it.items.size } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
+    /** Items in the Gallery trash (the trash button shows only when there are some). */
+    val trashCount: StateFlow<Int> = repository.trashItems
+        .map { it.size }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
     val cloudCount: StateFlow<Int> = repository.gridRows
         .map { it.size }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
@@ -287,18 +292,20 @@ class GalleryViewModel @Inject constructor(
     suspend fun countWithoutPhoneCopy(items: List<GalleryItemUi>): Int =
         items.filterIsInstance<GalleryItemUi.Cloud>().count { !repository.phoneCopyExists(it.localUri) }
 
-    /** Deletes the cloud backups of the selected items (phone files stay, never backed up again). */
-    fun deleteSelectedFromCloud(items: List<GalleryItemUi>) {
+    /**
+     * Deletes the selected items in TeleNest: cloud backups go to the Gallery trash (deleted from
+     * the cloud after 30 days), phone items that are not backed up yet stop being backed up. Both
+     * are hidden at once. Phone files are never deleted.
+     */
+    fun deleteSelected(items: List<GalleryItemUi>) {
         if (_batch.value is BatchUi.Running) return
-        val rows = items.filterIsInstance<GalleryItemUi.Cloud>().map { it.row }
+        val cloud = items.filterIsInstance<GalleryItemUi.Cloud>().map { it.row }
+        val local = items.filterIsInstance<GalleryItemUi.Local>().map { it.row }
         clearSelection()
         viewModelScope.launch {
-            _batch.value = BatchUi.Running(BatchKind.DELETE, 0, rows.size)
-            var ok = 0
-            rows.forEachIndexed { i, row ->
-                ok += repository.deleteFromCloud(listOf(row))
-                _batch.value = BatchUi.Running(BatchKind.DELETE, i + 1, rows.size)
-            }
+            _batch.value = BatchUi.Running(BatchKind.DELETE, 0, items.size)
+            val ok = runCatching { repository.moveToTrash(cloud) }.getOrDefault(0) +
+                runCatching { repository.stopBackingUp(local) }.getOrDefault(0)
             _batch.value = BatchUi.Done(BatchKind.DELETE, ok, items.size - ok)
         }
     }

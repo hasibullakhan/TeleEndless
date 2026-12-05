@@ -118,7 +118,10 @@ class AccountDatabaseManager @Inject constructor(
             getGalleryDatabaseFile(clean).absolutePath
         )
             .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            .addMigrations(com.awd.teledrive.gallery.data.GalleryDatabase.MIGRATION_1_2)
+            .addMigrations(
+                com.awd.teledrive.gallery.data.GalleryDatabase.MIGRATION_1_2,
+                com.awd.teledrive.gallery.data.GalleryDatabase.MIGRATION_2_3
+            )
             // Only a local cache: the cloud index is rebuilt from the Gallery channel and the
             // queue from the phone's media, so a schema reset loses nothing that matters.
             .fallbackToDestructiveMigration(true)

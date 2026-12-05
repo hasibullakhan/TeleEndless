@@ -188,6 +188,28 @@ class GalleryMediaStore @Inject constructor(
         return ok
     }
 
+    /**
+     * Ids of every finished photo ([video] false) or video on [volume] that is not in the phone's
+     * trash, read in one light query. Null when it cannot be trusted: no full media access (with
+     * "selected photos only" the answer would miss files that are still there) or the query failed.
+     */
+    fun presentIds(volume: String, video: Boolean): Set<Long>? {
+        if (mediaAccess() != MediaAccess.FULL) return null
+        val where = StringBuilder("${MediaStore.MediaColumns.SIZE} > 0")
+        if (Build.VERSION.SDK_INT >= 29) where.append(" AND ${MediaStore.MediaColumns.IS_PENDING} = 0")
+        if (Build.VERSION.SDK_INT >= 30) where.append(" AND ${MediaStore.MediaColumns.IS_TRASHED} = 0")
+        val cursor = runCatching {
+            resolver.query(collectionUri(volume, video), arrayOf(MediaStore.MediaColumns._ID), where.toString(), null, null)
+        }.getOrNull() ?: return null
+        return cursor.use { c ->
+            val out = HashSet<Long>(c.count.coerceAtLeast(16))
+            val i = c.getColumnIndex(MediaStore.MediaColumns._ID)
+            if (i < 0) return null
+            while (c.moveToNext()) out += c.getLong(i)
+            out
+        }
+    }
+
     /** Current row of one item, or null when it is no longer on the phone. */
     fun lookup(volume: String, mediaId: Long, video: Boolean): PhoneMedia? {
         var found: PhoneMedia? = null

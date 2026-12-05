@@ -73,6 +73,8 @@ sealed class Screen(val route: String, val icon: ImageVector? = null, val labelR
     object Starred : Screen("starred", Icons.Default.Star, R.string.starred)
     object Gallery : Screen("gallery", Icons.Default.PhotoLibrary, R.string.gallery)
     object GalleryBackupSettings : Screen("gallery_backup_settings")
+    object GalleryTrash : Screen("gallery_trash")
+    object GalleryStopped : Screen("gallery_stopped")
     object GalleryViewer : Screen("gallery_viewer/{key}") {
         fun createRoute(key: String) = "gallery_viewer/${android.net.Uri.encode(key)}"
     }
@@ -268,7 +270,8 @@ fun NavGraph(navController: NavHostController) {
                     onOpenBackupSettings = { navController.navigate(Screen.GalleryBackupSettings.route) },
                     onFirstVisitSetup = {
                         navController.navigate(Screen.SettingsGallery.route) { launchSingleTop = true }
-                    }
+                    },
+                    onOpenTrash = { navController.navigate(Screen.GalleryTrash.route) { launchSingleTop = true } }
                 )
             }
             composable(
@@ -300,6 +303,8 @@ fun NavGraph(navController: NavHostController) {
             composable(Screen.GalleryBackupSettings.route) {
                 GalleryBackupSettingsScreen(
                     onBack = { navController.popBackStack() },
+                    onOpenTrash = { navController.navigate(Screen.GalleryTrash.route) { launchSingleTop = true } },
+                    onOpenStopped = { navController.navigate(Screen.GalleryStopped.route) { launchSingleTop = true } },
                     onSetupComplete = {
                         // Back to the Gallery tab (also when setup was reached through Settings).
                         if (!navController.popBackStack(Screen.Gallery.route, inclusive = false)) {
@@ -307,6 +312,12 @@ fun NavGraph(navController: NavHostController) {
                         }
                     }
                 )
+            }
+            composable(Screen.GalleryTrash.route) {
+                com.awd.teledrive.ui.screens.gallery.GalleryTrashScreen(onBack = { navController.popBackStack() })
+            }
+            composable(Screen.GalleryStopped.route) {
+                com.awd.teledrive.ui.screens.gallery.GalleryStoppedScreen(onBack = { navController.popBackStack() })
             }
             composable(Screen.SettingsGallery.route) {
                 SettingsScreen(
