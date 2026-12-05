@@ -562,7 +562,7 @@ There are no ads, no analytics and no tracking SDKs.
 | Telegram session | Stays on the phone; Android backup and device transfer are off | |
 | Local databases | Private app storage | Room cache is not encrypted |
 | Feedback | Anon key can only insert (row-level security) | Content is read by the developer |
-| Releases | APK signed with the project key, built by GitHub Actions from the repository | The signing key was once public in git history; rotation is planned |
+| Releases | APK signed with the project key, built by GitHub Actions from the repository | The signing key lives only in GitHub Actions Secrets |
 
 Report problems privately, see [SECURITY.md](../SECURITY.md).
 
