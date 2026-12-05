@@ -27,6 +27,13 @@ class VaultCloud @Inject constructor(
 
     private fun captionOf(message: TdApi.Message): String? = (message.content as? TdApi.MessageDocument)?.caption?.text
 
+    /** SearchChatMessages answers FoundChatMessages (older TDLib versions answered Messages). */
+    private fun searchResultMessages(result: Any?): Array<TdApi.Message>? = when (result) {
+        is TdApi.FoundChatMessages -> result.messages
+        is TdApi.Messages -> result.messages
+        else -> null
+    }
+
     private fun documentFileId(message: TdApi.Message): Int = (message.content as? TdApi.MessageDocument)?.document?.document?.id ?: 0
 
     // ---- key file ------------------------------------------------------------------------------
@@ -43,10 +50,10 @@ class VaultCloud @Inject constructor(
         request.chatId = chatId
         request.query = VaultTag.KEY_MARKER
         request.limit = 50
-        val found = telegram.send(slot, request) as? TdApi.Messages
+        val found = searchResultMessages(telegram.send(slot, request))
         if (found != null) {
             anyAnswer = true
-            candidate = found.messages
+            candidate = found
                 .filter { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }
                 .maxByOrNull { it.id }
         }
@@ -97,8 +104,8 @@ class VaultCloud @Inject constructor(
         request.chatId = chatId
         request.query = VaultTag.KEY_MARKER
         request.limit = 50
-        val found = telegram.send(slot, request) as? TdApi.Messages ?: return emptyList()
-        return found.messages.filter { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }.map { it.id }
+        val found = searchResultMessages(telegram.send(slot, request)) ?: return emptyList()
+        return found.filter { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }.map { it.id }
     }
 
     // ---- the vault's files and folders ----------------------------------------------------------
