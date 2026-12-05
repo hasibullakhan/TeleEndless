@@ -35,7 +35,7 @@
         android:supportsRtl="true"
         android:localeConfig="@xml/locales_config"
         android:theme="@style/Theme.Teledrive"
-        tools:replace="android:label">
+        tools:replace="android:label,android:allowBackup">
 
         <!-- Modern formats are handled, so Android never transcodes the originals we back up. -->
         <property
