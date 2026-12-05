@@ -79,8 +79,19 @@ jobs:
           # releases/latest, which skips pre-releases, so a beta reaches only testers.
           PRE=""
           case "$V" in *-*) PRE="--prerelease" ;; esac
+          # Release notes: the matching "## <version>" section of CHANGELOG.md; if there is
+          # none, GitHub's generated notes (a list of merged pull requests) are used instead.
+          awk -v v="$V" '
+            /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) found = 1; next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md" || true
+          if [ -s "$RUNNER_TEMP/notes.md" ] && grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            NOTES=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            NOTES=(--generate-notes)
+          fi
           gh release create "v$V" "TeleNest-v$V.apk" \
             --title "TeleNest v$V" \
-            --generate-notes \
+            "${NOTES[@]}" \
             $PRE \
             --target "${{ github.sha }}"

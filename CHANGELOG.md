@@ -1,0 +1,72 @@
+# Changelog
+
+What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
+Versions ending in `-beta` were test releases; their changes are included in the next normal version.
+
+## 3.11.0 (2026-12-05)
+
+**Everything comes back after a reinstall, a data clear, an update or on a new phone.**
+- Drive: folders, which file is in which folder, the trash, stars and secure folders are kept in your Telegram cloud with the time of each change. Two phones' changes are merged item by item, so every phone shows the same Drive. Nothing is written or deleted before the cloud copy was read completely.
+- Gallery: the trash, items deleted for good, "Back up again" and favourites are kept in your cloud too. Bytes that were deleted or are in the trash are never uploaded again.
+- Gallery favourites: star button in the Gallery top bar (Favourites view), star in the viewer and in selection mode, star badge on tiles. Drive can star several selected items at once.
+
+**Reliable uploads** (Drive, Gallery backup and Vault)
+- Selecting many files no longer stops after 2-3 files or skips one. The cause was that thumbnail, Vault and manifest transfers were mixed up with the running upload.
+- A send that gets no answer fails after 2 minutes instead of blocking the rest; Telegram's "retry after" waits are waited out; files are not dropped while Saved Messages is still loading.
+- Vault: queued uploads finish even if the vault locks; a hanging video preview no longer blocks an upload slot.
+
+**Vault recovery sheet**
+- Finishing the recovery-code page saves a one-page PDF (`Download/TeleNest Recovery`) and a picture with the same design (`Pictures/TeleNest Recovery`): the code, where it comes from, why to keep it, and that the password and the code are the only keys.
+- The Vault finds its key file faster after a reinstall.
+
+## 3.10.0 (2026-12-05)
+
+- Reinstalling no longer uploads the whole Gallery again: uploads wait until all existing backups were read, and Telegram is searched for each file's SHA-256 before every upload.
+- New: *Gallery backup settings › Remove duplicate backups* (keeps the oldest copy; phone files are never touched).
+- Drive trash survives a reinstall: fixed the manifest search and saving of large manifests.
+
+## 3.9.9 (2026-12-05)
+
+- Fixed Gallery tiles that could show an unrelated older photo after the app restarted. Previews are re-created once after updating.
+- Same fix for Drive previews and download progress.
+- Includes everything from the 3.9.x betas: Gallery trash (30 days), "Backup stopped" list, the backup stays when a photo is deleted on the phone, Folder Sync removed (it could delete phone files), Android cloud backup of the Telegram session turned off.
+- New Feature Handbook (`docs/FEATURES.md`) and a rewritten README.
+
+## 3.9.0-beta to 3.9.8-beta (2026-12-04 to 2026-12-05)
+
+- New **Vault**: end-to-end encrypted files in Saved Messages, password + 25-character recovery code, fingerprint shortcut, intruder photo, 30-day trash, files up to 8 GB.
+- One shared full-screen viewer for photos and videos (Drive, Gallery, Vault).
+- Gallery: own viewer, selection mode, copy to Drive, save to phone, Gallery trash; files deleted on the phone keep their cloud backup.
+- Backups can go to Saved Messages (new default) or the private channel.
+- Slim bottom bar, sort menu, keyboard handling, fixes found in an audit.
+
+## 3.8.0-beta and 3.8.1-beta (2026-12-04)
+
+- New **Gallery backup**: byte-exact photo and video backup with SHA-256 check, Wi-Fi / mobile / charging rules, timeline grid, status details.
+
+## 3.7.0-beta (2026-12-04)
+
+- App lock is off by default until you turn it on.
+- Feedback with screenshots, sharper grid thumbnails.
+- Only files uploaded by TeleNest are shown in Drive.
+
+## 3.6.0-beta (2026-12-04)
+
+- App lock uses the phone's own screen lock (fingerprint, face, PIN or pattern).
+- In-app feedback, new settings design.
+
+## 3.5.1 (2026-12-03)
+
+- Cleaner home screen; fixed an upload notification that stayed stuck.
+
+## 3.5.0 (2026-11-28)
+
+- Drive redesign and smoother batch uploads.
+
+## 3.4.0 (2026-11-27)
+
+- Biometric unlock bound to the Android Keystore, stronger vault encryption, redesigned Transfers screen, automatic releases from GitHub.
+
+## 3.3.0 (2026-11-02) and 3.1.0 (2026-10-31)
+
+- Faster folders (database indexes), folder auto-sync, new login screen. Folder Sync was removed again in 3.9.7-beta.

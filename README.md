@@ -19,7 +19,8 @@
 [**Privacy & security**](#-privacy--security) •
 [**Limitations**](#-honest-limitations) •
 [**Build from source**](#-build-from-source) •
-[**Report a bug**](https://github.com/hasibullakhan/TeleNest/issues)
+[**Changelog**](CHANGELOG.md) •
+[**Report a bug**](https://github.com/hasibullakhan/TeleNest/issues/new/choose)
 
 </div>
 
@@ -229,6 +230,10 @@ Telegram API credentials are built in for normal use; developers can also get th
 ## 👤 Author
 
 **Hasibulla Khan** · [GitHub @hasibullakhan](https://github.com/hasibullakhan) · [Facebook](https://www.facebook.com/HasibullaKhanHK)
+
+## 🤝 Contributing and security
+
+[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## 📄 License
 
