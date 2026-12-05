@@ -95,18 +95,18 @@ interface DriveDao {
             val existing = existingMap[incoming.id to incoming.parentChatId]
             if (existing != null) {
                 incoming.copy(
+                    // Stars: a star of this phone from before stars were kept in the cloud is kept until it
+                    // has been copied there; an unstar from another phone is applied by the repository.
                     isStarred = existing.isStarred || incoming.isStarred,
-                    isTrashed = existing.isTrashed || incoming.isTrashed,
-                    trashedAt = existing.trashedAt ?: incoming.trashedAt,
+                    // Trash and folder come from the manifest when the message is read: they follow
+                    // what was decided on any phone (also a restore or a move to the top level).
+                    isTrashed = incoming.isTrashed,
+                    trashedAt = if (incoming.isTrashed) incoming.trashedAt ?: existing.trashedAt else null,
                     isOffline = existing.isOffline || incoming.isOffline,
                     offlinePath = existing.offlinePath ?: incoming.offlinePath,
                     localPath = incoming.localPath ?: existing.localPath,
                     thumbnailPath = incoming.thumbnailPath ?: existing.thumbnailPath,
-                    virtualParentId = if (incoming.virtualParentId.isNullOrEmpty() || incoming.virtualParentId == "0") {
-                        existing.virtualParentId ?: "0"
-                    } else {
-                        incoming.virtualParentId
-                    }
+                    virtualParentId = incoming.virtualParentId?.ifEmpty { null } ?: existing.virtualParentId ?: "0"
                 )
             } else {
                 incoming

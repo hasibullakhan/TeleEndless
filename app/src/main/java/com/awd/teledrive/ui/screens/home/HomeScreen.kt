@@ -102,6 +102,7 @@ import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ArrowDownward
@@ -306,6 +307,7 @@ fun HomeScreen(
         onRestoreItems = viewModel::restoreItemsFromTrash,
         onEmptyTrash = viewModel::emptyTrash,
         onSetItemsOffline = viewModel::setItemsOfflineAvailable,
+        onSetItemsStarred = viewModel::setItemsStarred,
         onMoveItems = viewModel::moveItems,
         onMoveOrCopyItems = viewModel::moveOrCopyItems,
         onMoveFolderContents = viewModel::moveFolderContentsAndDelete,
@@ -379,6 +381,7 @@ fun HomeContent(
     onRestoreItems: (List<DriveItem>) -> Unit = {},
     onEmptyTrash: () -> Unit = {},
     onSetItemsOffline: (List<DriveItem>, Boolean) -> Unit = { _, _ -> },
+    onSetItemsStarred: (List<DriveItem>, Boolean) -> Unit = { _, _ -> },
     onMoveItems: (Set<Long>, Long) -> Unit,
     onMoveOrCopyItems: (List<DriveItem>, MoveCopyDestination, Boolean, (Int) -> Unit) -> Unit = { _, _, _, cb -> cb(0) },
     onMoveFolderContents: (Long, Long) -> Unit,
@@ -1932,46 +1935,30 @@ fun HomeContent(
                                         )
                                     }
                                 } else {
-                                    // Make Selected Items Available Offline / Remove from Offline
                                     val selectedList = items.filter { it.id in selectedItems }
                                     val allSelectedOffline = selectedList.isNotEmpty() && selectedList.all { it.isOffline }
+                                    val allSelectedStarred = selectedList.isNotEmpty() && selectedList.all { it.isStarred }
+                                    // Star / unstar all selected items (kept in the cloud, so it survives a reinstall).
                                     IconButton(
                                         onClick = {
-                                            val makeOffline = !allSelectedOffline
-                                            onSetItemsOffline(selectedList, makeOffline)
+                                            val star = !allSelectedStarred
+                                            onSetItemsStarred(selectedList, star)
                                             Toast.makeText(
                                                 context,
-                                                if (makeOffline) "Making ${selectedList.size} item(s) available offline"
-                                                else "Removed ${selectedList.size} item(s) from offline",
+                                                context.resources.getQuantityString(
+                                                    if (star) R.plurals.drive_starred_n else R.plurals.drive_unstarred_n,
+                                                    selectedList.size, selectedList.size
+                                                ),
                                                 Toast.LENGTH_SHORT
                                             ).show()
                                             selectedItems = emptySet()
                                         }
                                     ) {
                                         Icon(
-                                            imageVector = if (allSelectedOffline) Icons.Default.OfflinePin else Icons.Default.DownloadForOffline,
-                                            contentDescription = stringResource(R.string.available_offline),
-                                            tint = if (allSelectedOffline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                            imageVector = if (allSelectedStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                                            contentDescription = stringResource(if (allSelectedStarred) R.string.drive_unstar else R.string.drive_star),
+                                            tint = if (allSelectedStarred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                         )
-                                    }
-
-                                    IconButton(
-                                        onClick = {
-                                            if (isOffline) {
-                                                Toast.makeText(context, context.getString(R.string.offline_msg), Toast.LENGTH_SHORT).show()
-                                                return@IconButton
-                                            }
-                                            val selectedFiles = items.filter { it.id in selectedItems }.filterIsInstance<DriveItem.File>()
-                                            val selectedFolders = items.filter { it.id in selectedItems }.filterIsInstance<DriveItem.Folder>()
-                                            
-                                            selectedFiles.forEach { onDownloadFile(it.id, it.parentChatId, it.name) }
-                                            selectedFolders.forEach { onDownloadFolderContents(it) }
-                                            
-                                            selectedItems = emptySet()
-                                            Toast.makeText(context, context.getString(R.string.starting_downloads, selectedFiles.size + selectedFolders.size), Toast.LENGTH_SHORT).show()
-                                        }
-                                    ) {
-                                        Icon(Icons.Default.Download, contentDescription = stringResource(R.string.download))
                                     }
                                     val selectedContainsFolder = items.filter { it.id in selectedItems }.any { it is DriveItem.Folder }
                                     if (!selectedContainsFolder) {
@@ -2007,6 +1994,52 @@ fun HomeContent(
                                         }
                                     ) {
                                         Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.delete))
+                                    }
+                                    var showSelectionMenu by remember { mutableStateOf(false) }
+                                    Box {
+                                        IconButton(onClick = { showSelectionMenu = true }) {
+                                            Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.drive_more_actions))
+                                        }
+                                        DropdownMenu(expanded = showSelectionMenu, onDismissRequest = { showSelectionMenu = false }) {
+                                            DropdownMenuItem(
+                                                text = { Text(stringResource(R.string.download)) },
+                                                leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                                onClick = {
+                                                    showSelectionMenu = false
+                                                    if (isOffline) {
+                                                        Toast.makeText(context, context.getString(R.string.offline_msg), Toast.LENGTH_SHORT).show()
+                                                        return@DropdownMenuItem
+                                                    }
+                                                    val selectedFiles = selectedList.filterIsInstance<DriveItem.File>()
+                                                    val selectedFolders = selectedList.filterIsInstance<DriveItem.Folder>()
+                                                    selectedFiles.forEach { onDownloadFile(it.id, it.parentChatId, it.name) }
+                                                    selectedFolders.forEach { onDownloadFolderContents(it) }
+                                                    selectedItems = emptySet()
+                                                    Toast.makeText(context, context.getString(R.string.starting_downloads, selectedFiles.size + selectedFolders.size), Toast.LENGTH_SHORT).show()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text(stringResource(R.string.available_offline)) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        if (allSelectedOffline) Icons.Default.OfflinePin else Icons.Default.DownloadForOffline,
+                                                        contentDescription = null
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showSelectionMenu = false
+                                                    val makeOffline = !allSelectedOffline
+                                                    onSetItemsOffline(selectedList, makeOffline)
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (makeOffline) "Making ${selectedList.size} item(s) available offline"
+                                                        else "Removed ${selectedList.size} item(s) from offline",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                    selectedItems = emptySet()
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }

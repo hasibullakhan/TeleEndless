@@ -7,6 +7,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.awd.teledrive.data.remote.TelegramClient
 import com.awd.teledrive.di.AccountDatabaseManager
+import com.awd.teledrive.domain.model.ItemMarksLogic
 import com.awd.teledrive.gallery.data.GalleryGridRow
 import com.awd.teledrive.gallery.data.GalleryLocalRow
 import com.awd.teledrive.gallery.data.GalleryStatus
@@ -66,7 +67,8 @@ class GalleryRepository @Inject constructor(
     private val telegram: GalleryTelegram,
     private val telegramClient: TelegramClient,
     private val network: GalleryNetwork,
-    private val secureSettings: com.awd.teledrive.data.secure.SecureSettings
+    private val secureSettings: com.awd.teledrive.data.secure.SecureSettings,
+    private val cloudState: GalleryCloudState
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val thumbPermits = Semaphore(4)
@@ -110,11 +112,29 @@ class GalleryRepository @Inject constructor(
         .map { it.slot }
         .distinctUntilChanged()
         .flatMapLatest { slot ->
-            accountDatabaseManager.getGalleryDatabase(slot).galleryDao().galleryGridFlow().map { rows ->
+            // Items in the trash on another phone (or before a reinstall) are hidden at once, also
+            // before this phone's trash list was brought in line.
+            val trashedKeys = cloudState.marksFlow(slot)
+                .map { marks -> marks.filterValues { ItemMarksLogic.isTrashed(it) }.keys }
+                .distinctUntilChanged()
+            combine(accountDatabaseManager.getGalleryDatabase(slot).galleryDao().galleryGridFlow(), trashedKeys) { rows, trashed ->
                 val seen = HashSet<String>(rows.size)
-                rows.filter { row -> seen.add(row.sha256?.let { "s:$it:${row.byteLength}" } ?: "m:${row.chatId}:${row.messageId}") }
+                rows.filter { row ->
+                    val sha = row.sha256
+                    (sha == null || ItemMarksLogic.galleryKey(sha, row.byteLength) !in trashed) &&
+                        seen.add(sha?.let { "s:$it:${row.byteLength}" } ?: "m:${row.chatId}:${row.messageId}")
+                }
             }
         }
+
+    /** Favourite Gallery items of the open account ("<sha256>:<length>"), the same on every phone. */
+    val favoriteKeys: Flow<Set<String>> = settingsStore.active
+        .map { it.slot }
+        .distinctUntilChanged()
+        .flatMapLatest { slot ->
+            cloudState.marksFlow(slot).map { marks -> marks.filterValues { ItemMarksLogic.isStarred(it) }.keys }
+        }
+        .distinctUntilChanged()
 
     val queueCounts: Flow<GalleryQueueCounts> = settingsStore.active
         .map { Triple(it.slot, it.mode, it.selectedBuckets) }
@@ -364,6 +384,9 @@ class GalleryRepository @Inject constructor(
             // Files deleted on the phone (or in its trash) leave the grid; their backups stay.
             runCatching { engine.checkPhonePresence(slot) }
             if (telegram.isAuthorized(slot)) {
+                // Trash, restores and favourites made on other phones (or before a reinstall).
+                runCatching { cloudState.load(slot) }
+                runCatching { engine.applyCloudMarks(slot) }
                 // Items 30 days in the Gallery trash are deleted from the cloud.
                 runCatching { engine.purgeTrash(slot, expiredOnly = true) }
             }
@@ -522,17 +545,22 @@ class GalleryRepository @Inject constructor(
      */
     suspend fun moveToTrash(rows: List<GalleryGridRow>): Int = withContext(Dispatchers.IO) {
         if (rows.isEmpty()) return@withContext 0
-        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val slot = settingsStore.activeSlot
+        val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
         val now = System.currentTimeMillis()
         dao.upsertTrash(rows.map { r ->
             GalleryTrashEntity(r.chatId, r.messageId, r.sha256, r.byteLength, r.displayName, r.isVideo, now)
         })
+        // Kept in the cloud: the item stays in the trash after a reinstall and on every phone.
+        val keys = rows.mapNotNull { r -> r.sha256?.let { ItemMarksLogic.galleryKey(it, r.byteLength) } }
+        if (keys.isNotEmpty()) cloudState.change(slot) { marks -> keys.forEach { k -> marks[k] = ItemMarksLogic.trashed(marks[k], now) } }
         rows.size
     }
 
     /** Takes items out of the trash: shown in the Gallery again and kept in the cloud. */
     suspend fun restoreFromTrash(items: List<GalleryTrashItem>): Int = withContext(Dispatchers.IO) {
-        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val slot = settingsStore.activeSlot
+        val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
         val now = System.currentTimeMillis()
         for (item in items) {
             val t = item.entry
@@ -540,6 +568,8 @@ class GalleryRepository @Inject constructor(
             // A delete that failed half way already marked the phone copies "removed": undo that.
             t.sha256?.let { dao.unremoveBySha(it, now) }
         }
+        val keys = items.mapNotNull { i -> i.entry.sha256?.let { ItemMarksLogic.galleryKey(it, i.entry.byteLength) } }
+        if (keys.isNotEmpty()) cloudState.change(slot) { marks -> keys.forEach { k -> marks[k] = ItemMarksLogic.restored(marks[k], now) } }
         if (items.isNotEmpty()) kickAfterChange()
         items.size
     }
@@ -563,11 +593,18 @@ class GalleryRepository @Inject constructor(
      */
     suspend fun backUpAgain(rows: List<GalleryLocalRow>): Int = withContext(Dispatchers.IO) {
         if (rows.isEmpty()) return@withContext 0
-        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val slot = settingsStore.activeSlot
+        val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
         val now = System.currentTimeMillis()
         val keys = rows.map { it.sourceKey }
-        dao.getQueueItems(keys).mapNotNull { it.sha256 }.distinct().forEach { dao.unremoveBySha(it, now) }
+        val items = keys.chunked(500).flatMap { dao.getQueueItems(it) }
+        items.mapNotNull { it.sha256 }.distinct().forEach { dao.unremoveBySha(it, now) }
         keys.chunked(500).forEach { dao.unremoveByKeys(it, now) }
+        // Allowed again on every phone (and after a reinstall).
+        val shas = items.mapNotNull { it.sha256?.lowercase() }.toHashSet()
+        if (shas.isNotEmpty()) cloudState.change(slot) { m ->
+            m.keys.filter { it.substringBeforeLast(':') in shas }.forEach { k -> m[k] = ItemMarksLogic.restored(m[k], now) }
+        }
         kickAfterChange()
         rows.size
     }
@@ -579,9 +616,60 @@ class GalleryRepository @Inject constructor(
      */
     suspend fun stopBackingUp(rows: List<GalleryLocalRow>): Int = withContext(Dispatchers.IO) {
         if (rows.isEmpty()) return@withContext 0
-        val dao = accountDatabaseManager.getGalleryDatabase(settingsStore.activeSlot).galleryDao()
+        val slot = settingsStore.activeSlot
+        val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
         val now = System.currentTimeMillis()
-        rows.map { it.sourceKey }.chunked(500).sumOf { dao.markRemovedByKeys(it, now) }
+        val changed = rows.map { it.sourceKey }.chunked(500).sumOf { dao.markRemovedByKeys(it, now) }
+        // Kept in the cloud too, so a reinstall (or another phone) does not back them up after all.
+        // The bytes are read in the background; files that are in the cloud already are left alone.
+        scope.launch {
+            for (r in rows) {
+                val q = dao.getQueueItems(listOf(r.sourceKey)).firstOrNull() ?: continue
+                if (q.status != GalleryStatus.REMOVED) continue
+                val (sha, length) = q.sha256?.let { it to q.sizeBytes }
+                    ?: engine.hashPhoneItem(q.volumeName, q.mediaId, q.isVideo)?.also { (h, _) -> dao.setShaIfMissing(q.sourceKey, h) }
+                    ?: continue
+                if (dao.findRemoteBySha(sha).any { it.byteLength == length }) continue
+                val key = ItemMarksLogic.galleryKey(sha, length)
+                cloudState.change(slot) { m -> m[key] = ItemMarksLogic.purged(m[key], now) }
+            }
+        }
+        changed
+    }
+
+    /**
+     * Stars or unstars Gallery items. Kept in the cloud by their bytes (SHA-256), so a favourite
+     * stays one after a reinstall and on every phone. Phone items whose bytes were never read are
+     * read now. Returns how many items were changed.
+     */
+    suspend fun setFavorite(cloud: List<GalleryGridRow>, local: List<GalleryLocalRow>, favorite: Boolean): Int = withContext(Dispatchers.IO) {
+        val slot = settingsStore.activeSlot
+        val dao = accountDatabaseManager.getGalleryDatabase(slot).galleryDao()
+        val keys = LinkedHashSet<String>()
+        cloud.forEach { r -> r.sha256?.let { keys += ItemMarksLogic.galleryKey(it, r.byteLength) } }
+        for (r in local) {
+            val known = r.sha256
+            if (known != null) {
+                keys += ItemMarksLogic.galleryKey(known, r.sizeBytes)
+                continue
+            }
+            val (sha, length) = engine.hashPhoneItem(r.volumeName, r.mediaId, r.isVideo) ?: continue
+            dao.setShaIfMissing(r.sourceKey, sha)
+            keys += ItemMarksLogic.galleryKey(sha, length)
+        }
+        if (keys.isEmpty()) return@withContext 0
+        val now = System.currentTimeMillis()
+        val shas = keys.mapTo(HashSet()) { it.substringBeforeLast(':') }
+        cloudState.change(slot) { m ->
+            if (favorite) {
+                keys.forEach { k -> m[k] = ItemMarksLogic.starred(m[k], true, now) }
+            } else {
+                // Every entry of these bytes (a size reported differently by another phone too).
+                (m.keys.filter { it.substringBeforeLast(':') in shas } + keys).toSet()
+                    .forEach { k -> m[k] = ItemMarksLogic.starred(m[k], false, now) }
+            }
+        }
+        keys.size
     }
 
     private fun kickAfterChange() {

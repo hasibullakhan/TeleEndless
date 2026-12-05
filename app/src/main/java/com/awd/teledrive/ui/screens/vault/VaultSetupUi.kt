@@ -1,5 +1,6 @@
 package com.awd.teledrive.ui.screens.vault
 
+import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -61,12 +62,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.ui.text.input.ImeAction
 import com.awd.teledrive.R
 import com.awd.teledrive.vault.RecoveryCode
-import com.awd.teledrive.vault.RecoveryCodePicture
+import com.awd.teledrive.vault.RecoverySheet
 import com.awd.teledrive.vault.SetupResult
 import com.awd.teledrive.vault.VaultPasswordPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
 
 private const val CONFIRM_WORD = "confirm"
 
@@ -233,14 +237,43 @@ internal fun RecoveryStep(
     var typed by remember { mutableStateOf("") }
     // The owner asked for a simple check: typing the word "confirm" (any upper/lower case) finishes.
     val confirmed = typed.trim().equals(CONFIRM_WORD, ignoreCase = true)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    var saveFailed by remember(code) { mutableStateOf(false) }
+
+    // Finishing first saves the recovery sheet (PDF + picture) unless it was saved already. When
+    // neither file could be saved, the code stays on screen with a hint and the next tap finishes.
+    val finish: () -> Unit = finish@{
+        if (!confirmed || busy || saving) return@finish
+        if (saveFailed || RecoverySheet.isSaved(code)) {
+            onFinish()
+            return@finish
+        }
+        saving = true
+        val texts = recoverySheetTexts(context)
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { RecoverySheet.saveAll(context, code, texts, inUse = false) }
+            saving = false
+            Toast.makeText(context, recoverySheetMessage(context, result), Toast.LENGTH_LONG).show()
+            if (result.any) onFinish() else saveFailed = true
+        }
+    }
 
     Scaffold(topBar = { VaultTopBar(stringResource(R.string.vault_recovery_title), onBack) }) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).padding(horizontal = 20.dp).verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            RecoveryCodeBlock(code)
-            Spacer(Modifier.height(16.dp))
+            RecoveryCodeBlock(code, inUse = false)
+            Spacer(Modifier.height(12.dp))
+            Text(
+                stringResource(R.string.vault_recovery_autosave),
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = typed,
                 onValueChange = { typed = it.take(20) },
@@ -253,11 +286,19 @@ internal fun RecoveryStep(
                 },
                 textStyle = LocalTextStyle.current.copy(textAlign = TextAlign.Center),
                 singleLine = true,
-                enabled = !busy,
+                enabled = !busy && !saving,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { if (confirmed && !busy) onFinish() }),
+                keyboardActions = KeyboardActions(onDone = { finish() }),
                 modifier = Modifier.fillMaxWidth()
             )
+            if (saveFailed) {
+                Text(
+                    stringResource(R.string.vault_sheet_failed_finish),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                )
+            }
             if (error != null) {
                 Text(
                     stringResource(if (error == SetupResult.ALREADY_EXISTS) R.string.vault_notice_already_exists else R.string.vault_setup_upload_failed),
@@ -267,27 +308,49 @@ internal fun RecoveryStep(
                 )
             }
             Spacer(Modifier.height(12.dp))
-            Button(onClick = onFinish, enabled = confirmed && !busy, modifier = Modifier.fillMaxWidth()) {
-                if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.vault_recovery_finish))
+            Button(onClick = finish, enabled = confirmed && !busy && !saving, modifier = Modifier.fillMaxWidth()) {
+                if (busy || saving) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.vault_recovery_finish))
             }
             Spacer(Modifier.height(24.dp))
         }
     }
 }
 
-/** The code in big letters, how to keep it, and the "save as picture" button with its warning. */
+/** Texts of the recovery sheet in the app's language, with the current date and time. */
+internal fun recoverySheetTexts(context: Context): RecoverySheet.Texts {
+    val locale = context.resources.configuration.locales[0] ?: Locale.getDefault()
+    val date = DateFormat.getDateTimeInstance(DateFormat.LONG, DateFormat.SHORT, locale).format(Date())
+    return RecoverySheet.Texts(
+        subtitle = context.getString(R.string.vault_sheet_subtitle),
+        codeLabel = context.getString(R.string.vault_sheet_code_label),
+        created = context.getString(R.string.vault_sheet_created, date),
+        keepTitle = context.getString(R.string.vault_sheet_keep_title),
+        keepBody = context.getString(R.string.vault_sheet_keep_body),
+        keysTitle = context.getString(R.string.vault_sheet_keys_title),
+        keysBody = context.getString(R.string.vault_sheet_keys_body),
+        shareBody = context.getString(R.string.vault_sheet_share_body),
+        footer = context.getString(R.string.vault_sheet_footer)
+    )
+}
+
+internal fun recoverySheetMessage(context: Context, result: RecoverySheet.Result): String = context.getString(
+    when {
+        result.pdf && result.picture -> R.string.vault_sheet_saved_both
+        result.pdf -> R.string.vault_sheet_saved_pdf
+        result.picture -> R.string.vault_sheet_saved_picture
+        else -> R.string.vault_sheet_failed
+    }
+)
+
+/**
+ * The code in big letters, how to keep it, and the "save PDF and picture" button with its warning.
+ * [inUse] is false during setup (the code does not work until the Vault is created).
+ */
 @Composable
-internal fun RecoveryCodeBlock(code: String) {
+internal fun RecoveryCodeBlock(code: String, inUse: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val pictureLines = listOf(
-        stringResource(R.string.vault_picture_title),
-        stringResource(R.string.vault_picture_line1),
-        stringResource(R.string.vault_picture_line2),
-        stringResource(R.string.vault_picture_line3)
-    )
-    val savedToast = stringResource(R.string.vault_picture_saved)
-    val failedToast = stringResource(R.string.vault_picture_failed)
+    var saving by remember { mutableStateOf(false) }
 
     Text(stringResource(R.string.vault_recovery_intro), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
     Spacer(Modifier.height(12.dp))
@@ -308,18 +371,20 @@ internal fun RecoveryCodeBlock(code: String) {
         }
     }
     Spacer(Modifier.height(12.dp))
-    Button(
+    OutlinedButton(
         onClick = {
+            if (saving) return@OutlinedButton
+            saving = true
+            val texts = recoverySheetTexts(context)
             scope.launch {
-                val ok = withContext(Dispatchers.IO) {
-                    val bitmap = RecoveryCodePicture.render(code, pictureLines)
-                    RecoveryCodePicture.save(context, bitmap)
-                }
-                Toast.makeText(context, if (ok) savedToast else failedToast, Toast.LENGTH_LONG).show()
+                val result = withContext(Dispatchers.IO) { RecoverySheet.saveAll(context, code, texts, inUse) }
+                saving = false
+                Toast.makeText(context, recoverySheetMessage(context, result), Toast.LENGTH_LONG).show()
             }
         },
+        enabled = !saving,
         modifier = Modifier.fillMaxWidth()
-    ) { Text(stringResource(R.string.vault_recovery_save_picture)) }
+    ) { Text(stringResource(R.string.vault_recovery_save_sheet)) }
     Spacer(Modifier.height(12.dp))
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
         Column(Modifier.padding(12.dp)) {

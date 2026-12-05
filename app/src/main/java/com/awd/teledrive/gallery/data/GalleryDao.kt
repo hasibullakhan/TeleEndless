@@ -94,7 +94,7 @@ interface GalleryDao {
      */
     @Query(
         """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
-                  dateTakenMs, dateModifiedSec, status, lastError
+                  dateTakenMs, dateModifiedSec, status, lastError, sha256
            FROM gallery_queue
            WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')
            AND onPhone = 1
@@ -105,7 +105,7 @@ interface GalleryDao {
 
     @Query(
         """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
-                  dateTakenMs, dateModifiedSec, status, lastError
+                  dateTakenMs, dateModifiedSec, status, lastError, sha256
            FROM gallery_queue
            WHERE status IN ('PENDING', 'UPLOADING', 'FAILED', 'BLOCKED_ORIGINAL', 'SKIPPED')
            AND onPhone = 1
@@ -152,7 +152,7 @@ interface GalleryDao {
     /** Phone items the user deleted in TeleNest or stopped backing up (shown in Gallery settings). */
     @Query(
         """SELECT sourceKey, volumeName, mediaId, isVideo, bucketName, displayName, mimeType, sizeBytes,
-                  dateTakenMs, dateModifiedSec, status, lastError
+                  dateTakenMs, dateModifiedSec, status, lastError, sha256
            FROM gallery_queue
            WHERE status = 'REMOVED' AND onPhone = 1
            AND (sha256 IS NULL OR sha256 NOT IN (SELECT t.sha256 FROM gallery_trash t WHERE t.sha256 IS NOT NULL))
@@ -253,6 +253,34 @@ interface GalleryDao {
     /** The cloud copy was deleted by the user: keep the phone item, never upload it again. */
     @Query("UPDATE gallery_queue SET status = 'REMOVED', remoteChatId = 0, remoteMessageIds = NULL, updatedAt = :now WHERE sha256 = :sha")
     suspend fun markRemovedBySha(sha: String, now: Long)
+
+    // ---- cloud state (trash, deleted for good, favourites kept in Saved Messages) ---------------
+
+    /** Items deleted in TeleNest or no longer backed up, with known bytes (for the cloud state). */
+    @Query("SELECT * FROM gallery_queue WHERE status IN ('REMOVED', 'REMOVED_GONE') AND sha256 IS NOT NULL")
+    suspend fun getRemovedWithSha(): List<GalleryQueueEntity>
+
+    /** Deleted for good on another phone: never back these bytes up (a file being sent is left alone). */
+    @Query(
+        """UPDATE gallery_queue SET status = 'REMOVED', remoteChatId = 0, remoteMessageIds = NULL, updatedAt = :now
+           WHERE sha256 = :sha AND status NOT IN ('REMOVED', 'REMOVED_GONE', 'UPLOADING')"""
+    )
+    suspend fun markRemovedByShaIfActive(sha: String, now: Long): Int
+
+    /** "Back up again" / restore made on another phone: rows removed before that time are allowed again. */
+    @Query(
+        """UPDATE gallery_queue SET
+               status = CASE WHEN status = 'REMOVED_GONE' THEN 'GONE' ELSE 'PENDING' END,
+               attempts = 0, nextAttemptAt = 0, lastError = NULL, updatedAt = :now
+           WHERE sha256 = :sha AND status IN ('REMOVED', 'REMOVED_GONE') AND updatedAt < :before"""
+    )
+    suspend fun unremoveByShaBefore(sha: String, before: Long, now: Long): Int
+
+    @Query("UPDATE gallery_queue SET sha256 = :sha WHERE sourceKey = :key AND sha256 IS NULL")
+    suspend fun setShaIfMissing(key: String, sha: String)
+
+    @Query("DELETE FROM gallery_trash WHERE sha256 = :sha")
+    suspend fun deleteTrashBySha(sha: String)
 
     /*
      * Telegram (TDLib) file ids are only valid while the app runs: after a restart the same number

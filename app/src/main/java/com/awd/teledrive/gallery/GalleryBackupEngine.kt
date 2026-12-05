@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.awd.teledrive.core.utils.FileUtils
 import com.awd.teledrive.di.AccountDatabaseManager
+import com.awd.teledrive.domain.model.ItemMarks
+import com.awd.teledrive.domain.model.ItemMarksLogic
 import com.awd.teledrive.gallery.data.GalleryDao
 import com.awd.teledrive.gallery.data.GalleryQueueEntity
 import com.awd.teledrive.gallery.data.GalleryRemoteEntity
@@ -84,7 +86,8 @@ class GalleryBackupEngine @Inject constructor(
     private val telegram: GalleryTelegram,
     private val network: GalleryNetwork,
     private val secureSettings: com.awd.teledrive.data.secure.SecureSettings,
-    private val authRepository: dagger.Lazy<com.awd.teledrive.data.repository.AuthRepository>
+    private val authRepository: dagger.Lazy<com.awd.teledrive.data.repository.AuthRepository>,
+    private val cloudState: GalleryCloudState
 ) {
     companion object {
         private const val TAG = "GalleryBackup"
@@ -122,6 +125,8 @@ class GalleryBackupEngine @Inject constructor(
         private const val AUTH_WAIT_MS = 45_000L
         /** Short pause between two uploads, so thousands of files never flood Telegram or the phone. */
         private const val ITEM_PAUSE_MS = 250L
+        /** Telegram's "retry after" up to this long is waited out inside the pass. */
+        private const val MAX_INLINE_FLOOD_WAIT_SEC = 300
     }
 
     private val runLocks = ConcurrentHashMap<String, Mutex>()
@@ -233,6 +238,8 @@ class GalleryBackupEngine @Inject constructor(
         }
 
         setPhase(GalleryPhase.PREPARING)
+        // The Gallery trash, "deleted for good" and favourites of every phone of this account.
+        runCatching { cloudState.load(slot) }.onFailure { if (it is CancellationException) throw it }
         val places = resolveLocations(slot, createChannel = settings.enabled, lookForChannel = false)
         for (id in places.indexed) {
             // A chat never read completely on this install (fresh install, reinstall, cleared data)
@@ -242,8 +249,10 @@ class GalleryBackupEngine @Inject constructor(
                 .onFailure { if (it is CancellationException) throw it }
         }
         runCatching { handleGoneChats(slot) }.onFailure { if (it is CancellationException) throw it }
+        val indexComplete = places.indexed.all { settingsStore.getBoolean(slot, K_INDEX_OK_PREFIX + it) }
+        runCatching { applyCloudMarks(slot) }.onFailure { if (it is CancellationException) throw it }
         // Items 30 days in the Gallery trash are deleted from the cloud (also while backup is paused).
-        runCatching { purgeTrash(slot, expiredOnly = true) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { purgeTrash(slot, expiredOnly = true, indexComplete = indexComplete) }.onFailure { if (it is CancellationException) throw it }
         runCatching { checkPhonePresence(slot) }.onFailure { if (it is CancellationException) throw it }
         if (!settings.enabled) return GalleryStopReason.PAUSED
         val chatId = places.destination ?: return GalleryStopReason.CHANNEL_UNAVAILABLE
@@ -292,6 +301,8 @@ class GalleryBackupEngine @Inject constructor(
     fun indexReady(slot: String, places: GalleryPlaces): Boolean {
         val s = clean(slot)
         if (places.indexed.any { !settingsStore.getBoolean(s, K_INDEX_OK_PREFIX + it) }) return false
+        // What was deleted in the Gallery (on any phone) must be known first, or it would come back.
+        if (!cloudState.isLoaded(s)) return false
         val settings = settingsStore.read(s)
         if (settings.galleryChatId == 0L && settingsStore.getLong(s, K_LAST_CHANNEL_LOOKUP) == 0L) return false
         return true
@@ -464,7 +475,7 @@ class GalleryBackupEngine @Inject constructor(
         for (key in gone) {
             val chatId = key.toLongOrNull() ?: continue
             lock(indexLocks, s).withLock { dao.deleteRemoteChat(chatId) }
-            requeueWithoutCloudCopy(dao, dao.getDoneInChat(chatId))
+            requeueWithoutCloudCopy(dao, dao.getDoneInChat(chatId), cloudState.marks(s))
         }
         settingsStore.putStringSet(s, K_GONE_CHATS, settingsStore.getStringSet(s, K_GONE_CHATS) - gone)
     }
@@ -474,12 +485,12 @@ class GalleryBackupEngine @Inject constructor(
      * the same bytes if one exists, otherwise put them back in the queue (uploaded again if the file
      * is still on the phone, marked gone otherwise). Returns how many were re-queued.
      */
-    private suspend fun requeueWithoutCloudCopy(dao: GalleryDao, rows: List<GalleryQueueEntity>): Int {
+    private suspend fun requeueWithoutCloudCopy(dao: GalleryDao, rows: List<GalleryQueueEntity>, marks: Map<String, ItemMarks>): Int {
         val now = System.currentTimeMillis()
         var requeued = 0
         for (row in rows) {
             val sha = row.sha256
-            if (sha != null && dao.trashCount(sha) > 0) {
+            if (sha != null && (dao.trashCount(sha) > 0 || deletedInGallery(marks, sha, row.sizeBytes))) {
                 // Deleted in TeleNest (waiting in the trash) and now also gone from Telegram: never upload again.
                 dao.upsertQueue(row.copy(status = GalleryStatus.REMOVED, remoteChatId = 0L, remoteMessageIds = null, updatedAt = now))
                 continue
@@ -551,7 +562,7 @@ class GalleryBackupEngine @Inject constructor(
                     it.updatedAt < refreshId && GalleryPolicy.cloudCopyMissing(it.remoteMessageIds, indexed)
                 }
                 if (missing.isNotEmpty()) {
-                    val n = requeueWithoutCloudCopy(dao, missing)
+                    val n = requeueWithoutCloudCopy(dao, missing, cloudState.marks(s))
                     Log.i(TAG, "refresh: ${missing.size} backed-up item(s) missing in chat $chatId, $n re-queued")
                 }
             }
@@ -665,6 +676,7 @@ class GalleryBackupEngine @Inject constructor(
      */
     suspend fun findDuplicates(slot: String): DuplicatePlan? = withContext(Dispatchers.IO) {
         val s = clean(slot)
+        if (!cloudState.isLoaded(s)) runCatching { cloudState.load(s) }.onFailure { if (it is CancellationException) throw it }
         val places = resolveLocations(s, createChannel = false, lookForChannel = true)
         var complete = true
         for (id in places.indexed) {
@@ -811,24 +823,45 @@ class GalleryBackupEngine @Inject constructor(
      * The phone files stay; their rows become [GalleryStatus.REMOVED] first (hidden, never backed
      * up again, listed under "Backup stopped"). An item whose delete failed stays in the trash and
      * is tried again next time. Returns how many items were deleted.
+     *
+     * Nothing is deleted before the account's Gallery state was read from the cloud in this app run
+     * (a fresh install must first learn what another phone restored), and trash entries whose
+     * backup is gone are only dropped when every Gallery place was read completely ([indexComplete]).
      */
-    suspend fun purgeTrash(slot: String, expiredOnly: Boolean, only: List<GalleryTrashEntity>? = null): Int = withContext(Dispatchers.IO) {
+    suspend fun purgeTrash(slot: String, expiredOnly: Boolean, only: List<GalleryTrashEntity>? = null, indexComplete: Boolean = false): Int = withContext(Dispatchers.IO) {
         val s = clean(slot)
+        if (!cloudState.isLoaded(s)) {
+            runCatching { cloudState.load(s) }.onFailure { if (it is CancellationException) throw it }
+            if (!cloudState.isLoaded(s)) return@withContext 0
+        }
         lock(trashLocks, s).withLock {
             val dao = dao(s)
             val now = System.currentTimeMillis()
-            // Items whose backup is already gone from the cloud (deleted in Telegram) leave the trash
-            // at once; their phone files go to the "Backup stopped" list.
-            for (t in dao.getTrash()) {
-                val sha = t.sha256
-                val anyCopy = (sha != null && dao.findRemoteBySha(sha).any { t.byteLength <= 0 || it.byteLength == t.byteLength }) ||
-                    dao.getRemote(t.chatId, t.messageId) != null
-                if (!anyCopy) {
-                    sha?.let { dao.markRemovedBySha(it, now) }
-                    dao.deleteTrash(t.chatId, t.messageId)
+            val marks = cloudState.marks(s)
+            if (indexComplete) {
+                // Items whose backup is already gone from the cloud (deleted in Telegram) leave the
+                // trash at once; their phone files go to the "Backup stopped" list.
+                for (t in dao.getTrash()) {
+                    val sha = t.sha256
+                    val anyCopy = (sha != null && dao.findRemoteBySha(sha).any { t.byteLength <= 0 || it.byteLength == t.byteLength }) ||
+                        dao.getRemote(t.chatId, t.messageId) != null
+                    if (!anyCopy) {
+                        sha?.let { dao.markRemovedBySha(it, now) }
+                        dao.deleteTrash(t.chatId, t.messageId)
+                    }
                 }
             }
-            val due = only ?: if (expiredOnly) dao.getTrashBefore(now - GalleryPolicy.TRASH_KEEP_MS) else dao.getTrash()
+            val cutoff = now - GalleryPolicy.TRASH_KEEP_MS
+            val due = only ?: dao.getTrash().filter { t ->
+                if (!expiredOnly) return@filter true
+                val m = t.sha256?.let { marks[ItemMarksLogic.galleryKey(it, t.byteLength)] }
+                when {
+                    m == null -> t.trashedAt <= cutoff
+                    // Deleted for good on another phone: this phone's copies go too.
+                    ItemMarksLogic.isPurged(m) -> true
+                    else -> ItemMarksLogic.autoDeleteDue(m, cutoff)
+                }
+            }
             if (due.isEmpty()) return@withLock 0
             if (!telegram.isAuthorized(s)) return@withLock 0
             var deleted = 0
@@ -837,11 +870,120 @@ class GalleryBackupEngine @Inject constructor(
                 t.sha256?.let { dao.markRemovedBySha(it, now) }
                 if (deleteCloudCopies(s, t.sha256, t.byteLength, t.chatId, t.messageId)) {
                     dao.deleteTrash(t.chatId, t.messageId)
+                    t.sha256?.let { sha ->
+                        val key = ItemMarksLogic.galleryKey(sha, t.byteLength)
+                        cloudState.change(s) { it[key] = ItemMarksLogic.purged(it[key], System.currentTimeMillis()) }
+                    }
                     deleted++
                 }
             }
             if (deleted > 0) Log.i(TAG, "trash: $deleted item(s) deleted from the cloud")
             deleted
+        }
+    }
+
+    /** True when the user deleted these bytes in the Gallery (on any phone): in the trash or deleted for good. */
+    private fun deletedInGallery(marks: Map<String, ItemMarks>, sha: String, length: Long): Boolean {
+        val m = marks[ItemMarksLogic.galleryKey(sha, length)] ?: return false
+        return ItemMarksLogic.isTrashed(m) || ItemMarksLogic.isPurged(m)
+    }
+
+    /**
+     * Brings this phone's Gallery database in line with the account's Gallery state in the cloud
+     * (written by every phone): items in the trash, items deleted for good, restores and
+     * "back up again". Also takes over, once, what older versions kept only on this phone.
+     */
+    suspend fun applyCloudMarks(slot: String): Unit = withContext(Dispatchers.IO) {
+        val s = clean(slot)
+        if (!cloudState.isLoaded(s)) return@withContext
+        lock(trashLocks, s).withLock {
+            val dao = dao(s)
+            migrateLocalTrashOnce(s, dao)
+            val now = System.currentTimeMillis()
+            val trashedShas = dao.getTrash().mapNotNull { it.sha256 }.toHashSet()
+            for ((key, m) in cloudState.marks(s)) {
+                val sep = key.lastIndexOf(':')
+                if (sep <= 0) continue
+                val sha = key.substring(0, sep)
+                val length = key.substring(sep + 1).toLongOrNull() ?: continue
+                when {
+                    ItemMarksLogic.isTrashed(m) -> {
+                        // In the trash on another phone (or before a reinstall): hidden here too.
+                        if (sha !in trashedShas) {
+                            val head = dao.findRemoteBySha(sha).firstOrNull { it.partIndex == 0 && it.byteLength == length }
+                            if (head != null) {
+                                dao.upsertTrash(listOf(GalleryTrashEntity(head.chatId, head.messageId, sha, length, head.displayName, head.isVideo, m.tr)))
+                                trashedShas += sha
+                            }
+                        }
+                    }
+                    ItemMarksLogic.isPurged(m) -> {
+                        // Deleted for good: phone copies are never backed up again ("Backup stopped").
+                        // A copy that is still (or again) in the cloud is left as it is.
+                        if (dao.findRemoteBySha(sha).none { it.byteLength == length }) dao.markRemovedByShaIfActive(sha, now)
+                    }
+                    m.un > 0L -> {
+                        // Restored or "back up again" on another phone after it was deleted.
+                        if (sha in trashedShas) {
+                            dao.deleteTrashBySha(sha)
+                            trashedShas -= sha
+                        }
+                        dao.unremoveByShaBefore(sha, m.un, now)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 3.11.0: the Gallery trash and "deleted for good" lived only in this phone's database. They are
+     * written to the cloud state once, so they survive a reinstall and reach the other phones.
+     */
+    private suspend fun migrateLocalTrashOnce(s: String, dao: GalleryDao) {
+        val doneKey = "cloud_state_migrated_v1"
+        if (settingsStore.getBoolean(s, doneKey)) return
+        val trash = dao.getTrash().filter { it.sha256 != null }
+        val removed = dao.getRemovedWithSha()
+        if (trash.isNotEmpty() || removed.isNotEmpty()) {
+            cloudState.change(s) { marks ->
+                for (t in trash) {
+                    val key = ItemMarksLogic.galleryKey(t.sha256!!, t.byteLength)
+                    val m = marks[key]
+                    // Never undo a newer restore from another phone.
+                    if (m == null || (m.tr == 0L && m.un < t.trashedAt)) marks[key] = (m ?: ItemMarks()).copy(tr = t.trashedAt)
+                }
+                for (r in removed) {
+                    val key = ItemMarksLogic.galleryKey(r.sha256!!, r.sizeBytes)
+                    val m = marks[key]
+                    if (m == null || (m.pg == 0L && m.un < r.updatedAt && m.tr == 0L)) marks[key] = (m ?: ItemMarks()).copy(pg = r.updatedAt)
+                }
+            }
+        }
+        settingsStore.putBoolean(s, doneKey, true)
+    }
+
+    /**
+     * Reads a phone photo/video (the original bytes, as they would be backed up) and returns its
+     * SHA-256 and length, or null when it cannot be read now.
+     */
+    suspend fun hashPhoneItem(volume: String, mediaId: Long, isVideo: Boolean): Pair<String, Long>? = withContext(Dispatchers.IO) {
+        val item = mediaStore.lookup(volume, mediaId, isVideo) ?: return@withContext null
+        val input = runCatching { mediaStore.openOriginal(item) }.getOrNull() ?: return@withContext null
+        try {
+            input.use { stream ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(256 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read < 0) break
+                    digest.update(buffer, 0, read)
+                    total += read
+                }
+                if (total == 0L) null else digest.digest().joinToString("") { "%02x".format(it) } to total
+            }
+        } catch (e: IOException) {
+            null
         }
     }
 
@@ -1001,7 +1143,10 @@ class GalleryBackupEngine @Inject constructor(
 
             // 2a. The user deleted these bytes in the Gallery (in the trash, or already deleted from
             // the cloud): never upload them again. Restoring from the trash queues them again.
-            if (dao.removedCount(staged.sha256) > 0 || dao.trashCount(staged.sha256) > 0) {
+            val mark = cloudState.marks(slot)[ItemMarksLogic.galleryKey(staged.sha256, staged.length)]
+            if (dao.removedCount(staged.sha256) > 0 || dao.trashCount(staged.sha256) > 0 || ItemMarksLogic.isTrashed(mark) ||
+                (ItemMarksLogic.isPurged(mark) && completeCopy(dao, staged.sha256, staged.length) == null)
+            ) {
                 dao.upsertQueue(row.copy(status = GalleryStatus.REMOVED, sha256 = staged.sha256, lastError = null, updatedAt = System.currentTimeMillis()))
                 return GalleryStopReason.NONE
             }
@@ -1120,7 +1265,7 @@ class GalleryBackupEngine @Inject constructor(
             }
         } catch (e: GalleryTelegram.TelegramError) {
             val current = dao.getQueueItem(row.sourceKey) ?: row
-            return fail(dao, current, "telegram:${e.code} ${e.message.orEmpty().take(80)}".trim(), e.retryAfterSec)
+            return fail(dao, current, "telegram:${e.code} ${e.message.orEmpty().take(80)}".trim(), e.retryAfterSec, slot)
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
                 dao.getQueueItem(row.sourceKey)?.let { if (it.status == GalleryStatus.UPLOADING) dao.upsertQueue(it.copy(status = GalleryStatus.PENDING, updatedAt = System.currentTimeMillis())) }
@@ -1151,7 +1296,32 @@ class GalleryBackupEngine @Inject constructor(
         }
     }
 
-    private suspend fun fail(dao: GalleryDao, row: GalleryQueueEntity, error: String, retryAfterSec: Int?): GalleryStopReason {
+    private suspend fun fail(dao: GalleryDao, row: GalleryQueueEntity, error: String, retryAfterSec: Int?, slot: String? = null): GalleryStopReason {
+        if (retryAfterSec != null && retryAfterSec > 0) {
+            // Telegram asked to slow down ("retry after N"): not this file's fault, so no failed
+            // attempt is counted. A short wait is waited out here and the backup goes on by itself;
+            // only a long one ends the pass (a job comes back later).
+            val waitMs = (retryAfterSec + 1) * 1000L
+            val now = System.currentTimeMillis()
+            dao.upsertQueue(row.copy(status = GalleryStatus.PENDING, nextAttemptAt = now + waitMs, lastError = error, updatedAt = now))
+            noteError(error)
+            if (slot == null || retryAfterSec > MAX_INLINE_FLOOD_WAIT_SEC) return GalleryStopReason.ERROR
+            val until = now + waitMs
+            while (System.currentTimeMillis() < until) {
+                delay(1_000L)
+                abortReason(slot)?.let { reason ->
+                    return when (reason) {
+                        ABORT_WIFI -> GalleryStopReason.WAITING_FOR_WIFI
+                        ABORT_MOBILE -> GalleryStopReason.WAITING_FOR_MOBILE
+                        ABORT_CHARGING -> GalleryStopReason.WAITING_FOR_CHARGING
+                        ABORT_OFFLINE -> GalleryStopReason.OFFLINE
+                        ABORT_ACCOUNT -> GalleryStopReason.ACCOUNT_NOT_ACTIVE
+                        else -> GalleryStopReason.PAUSED
+                    }
+                }
+            }
+            return GalleryStopReason.NONE
+        }
         Log.w(TAG, "Item failed: $error")
         _state.update { it.copy(failedThisRun = it.failedThisRun + 1, lastError = error) }
         val attempts = row.attempts + 1

@@ -26,7 +26,10 @@ import com.awd.teledrive.gallery.data.GalleryStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -95,19 +98,38 @@ class GalleryViewModel @Inject constructor(
 
     val settings = repository.settings
 
-    val sections: StateFlow<List<GallerySectionUi>> = combine(repository.gridRows, repository.localRows) { cloud, local ->
-        cloud to local
+    /** SHA-256 of every favourite (the same on every phone of the account). */
+    val favoriteShas: StateFlow<Set<String>> = repository.favoriteKeys
+        .map { keys -> keys.mapTo(HashSet()) { it.substringBeforeLast(':') } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    private val _favoritesOnly = MutableStateFlow(false)
+    /** The grid shows only favourites. */
+    val favoritesOnly: StateFlow<Boolean> = _favoritesOnly.asStateFlow()
+
+    fun setFavoritesOnly(only: Boolean) {
+        if (_favoritesOnly.value == only) return
+        clearSelection()
+        _favoritesOnly.value = only
+    }
+
+    val sections: StateFlow<List<GallerySectionUi>> = combine(repository.gridRows, repository.localRows, favoriteShas, _favoritesOnly) { cloud, local, favs, only ->
+        Triple(cloud, local, if (only) favs else null)
     }
         // The queue changes a few times per uploaded file: regroup at most a few times a second.
         .debounce(250L)
-        .map { (cloud, local) ->
+        .map { (cloud, local, onlyShas) ->
             val zone = TimeZone.getDefault()
             val items = ArrayList<GalleryItemUi>(cloud.size + local.size)
             cloud.forEach { row ->
+                if (onlyShas != null && row.sha256?.lowercase() !in onlyShas) return@forEach
                 val uri = row.localMediaId?.let { id -> row.localVolume?.let { v -> repository.phoneUri(v, id, row.localIsVideo) } }
                 items += GalleryItemUi.Cloud(row, uri)
             }
-            local.forEach { row -> items += GalleryItemUi.Local(row, repository.phoneUri(row.volumeName, row.mediaId, row.isVideo)) }
+            local.forEach { row ->
+                if (onlyShas != null && row.sha256?.lowercase() !in onlyShas) return@forEach
+                items += GalleryItemUi.Local(row, repository.phoneUri(row.volumeName, row.mediaId, row.isVideo))
+            }
             GalleryTimeline.group(items, zone, ::timelineInfoOf).map { GallerySectionUi(it.key, it.day, it.items) }
         }
         .flowOn(Dispatchers.Default)
@@ -357,6 +379,40 @@ class GalleryViewModel @Inject constructor(
         }
     }
 
+    // ---- favourites -----------------------------------------------------------------------------
+
+    fun isFavorite(item: GalleryItemUi): Boolean = shaOf(item)?.lowercase()?.let { it in favoriteShas.value } == true
+
+    private val _favoriteEvents = MutableSharedFlow<Pair<Boolean, Int>>(extraBufferCapacity = 4)
+    /** (made favourite?, how many) after a star action, for a short message. */
+    val favoriteEvents: SharedFlow<Pair<Boolean, Int>> = _favoriteEvents.asSharedFlow()
+
+    @Volatile private var favoriteBusy = false
+
+    /**
+     * Stars or unstars these items. Phone items that were never read get their bytes read first
+     * (the same photo on another phone, or after a reinstall, is then a favourite too).
+     */
+    fun setFavorite(items: List<GalleryItemUi>, favorite: Boolean) {
+        if (items.isEmpty() || favoriteBusy) return
+        favoriteBusy = true
+        clearSelection()
+        viewModelScope.launch {
+            try {
+                val n = runCatching {
+                    repository.setFavorite(
+                        items.filterIsInstance<GalleryItemUi.Cloud>().map { it.row },
+                        items.filterIsInstance<GalleryItemUi.Local>().map { it.row },
+                        favorite
+                    )
+                }.getOrDefault(0)
+                _favoriteEvents.tryEmit(favorite to n)
+            } finally {
+                favoriteBusy = false
+            }
+        }
+    }
+
     /** Saves cloud-only items to the phone (Download/TeleNest). Items already on this phone are left out. */
     fun saveSelectedToPhone(items: List<GalleryItemUi>) {
         if (_batch.value is BatchUi.Running) return
@@ -397,6 +453,11 @@ class GalleryViewModel @Inject constructor(
         fun timelineInfoOf(item: GalleryItemUi): GalleryTimeline.Info = when (item) {
             is GalleryItemUi.Cloud -> timelineInfo(item.row)
             is GalleryItemUi.Local -> GalleryTimeline.Info(captureOf(item.row), item.row.dateModifiedSec * 1000L, Long.MAX_VALUE, null)
+        }
+
+        fun shaOf(item: GalleryItemUi): String? = when (item) {
+            is GalleryItemUi.Cloud -> item.row.sha256
+            is GalleryItemUi.Local -> item.row.sha256
         }
 
         fun isLocalWaiting(row: GalleryLocalRow): Boolean = row.status == GalleryStatus.PENDING || row.status == GalleryStatus.UPLOADING

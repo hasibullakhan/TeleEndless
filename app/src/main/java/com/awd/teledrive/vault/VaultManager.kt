@@ -12,6 +12,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -147,7 +149,13 @@ class VaultManager @Inject constructor(
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
     private var lastCloudKeyCheck = 0L
 
-    private class UploadJob(val transferId: String, val uri: Uri, val folderId: String, val slot: String)
+    private class UploadJob(val transferId: String, val uri: Uri, val folderId: String, val slot: String) {
+        /**
+         * Own copy of the keys, taken when the file was queued: files waiting in the queue still go
+         * up when the vault locks meanwhile (leaving the Vault, auto-lock). Wiped once it was sent.
+         */
+        @Volatile var keys: VaultKeys? = null
+    }
 
     private val uploadQueue = Channel<UploadJob>(Channel.UNLIMITED)
     /** Jobs by transfer id, kept so a failed or cancelled upload can be tried again. */
@@ -749,6 +757,7 @@ class VaultManager @Inject constructor(
             val id = VaultMeta.newId()
             _transfers.update { it + VaultTransfer(id, info.name, info.size.coerceAtLeast(0), 0, TransferPhase.QUEUED, folderId = folderId, mime = info.mime) }
             val job = UploadJob(id, uri, folderId, slot)
+            job.keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) }
             jobs[id] = job
             uploadQueue.trySend(job)
         }
@@ -766,6 +775,7 @@ class VaultManager @Inject constructor(
         if (current.phase != TransferPhase.FAILED && current.phase != TransferPhase.CANCELLED) return
         if (session.currentKeys() == null) return
         cancelled.remove(id)
+        if (job.keys == null) job.keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) }
         setTransfer(id) { it.copy(phase = TransferPhase.QUEUED, doneBytes = 0, error = null) }
         uploadQueue.trySend(job)
     }
@@ -809,10 +819,12 @@ class VaultManager @Inject constructor(
     private suspend fun processUpload(job: UploadJob) {
         val id = job.transferId
         if (cancelled.remove(id)) {
+            job.keys?.wipe()
+            job.keys = null
             setTransfer(id) { it.copy(phase = TransferPhase.CANCELLED) }
             return
         }
-        val live = session.currentKeys()
+        val live = job.keys ?: session.currentKeys()
         if (live == null) {
             setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.ACTION_FAILED) }
             return
@@ -847,12 +859,19 @@ class VaultManager @Inject constructor(
 
             setTransfer(id) { it.copy(phase = TransferPhase.ENCRYPTING, doneBytes = 0) }
 
-            // 1. Preview picture (from the original), kept only encrypted on this phone.
-            val thumb: ByteArray? = when {
-                info.mime.startsWith("image/") -> VaultThumbnails.fromImage { try { context.contentResolver.openInputStream(job.uri) } catch (_: Exception) { null } }
-                info.mime.startsWith("video/") -> VaultThumbnails.fromVideo(context, job.uri)
-                else -> null
+            // 1. Preview picture (from the original), kept only encrypted on this phone. Some videos
+            // make the system's frame reader hang: after 20 s the file goes up without a preview
+            // instead of holding up this upload slot.
+            val thumbWork = scope.async {
+                runCatching {
+                    when {
+                        info.mime.startsWith("image/") -> VaultThumbnails.fromImage { try { context.contentResolver.openInputStream(job.uri) } catch (_: Exception) { null } }
+                        info.mime.startsWith("video/") -> VaultThumbnails.fromVideo(context, job.uri)
+                        else -> null
+                    }
+                }.getOrNull()
             }
+            val thumb: ByteArray? = withTimeoutOrNull(20_000L) { thumbWork.await() }
 
             // 2. Encrypt into a temporary file.
             var plainSize = 0L
@@ -884,6 +903,7 @@ class VaultManager @Inject constructor(
 
             suspend fun send(file: File, text: String, before: Long): TdApi.Message {
                 var attempt = 0
+                var floodWaits = 0
                 while (true) {
                     try {
                         return cloud.upload(
@@ -896,10 +916,16 @@ class VaultManager @Inject constructor(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        val retryAfter = (e as? GalleryTelegram.TelegramError)?.retryAfterSec
+                        if (retryAfter != null && retryAfter > 0 && floodWaits < 10) {
+                            // Telegram asked to slow down: wait as long as it said (not counted as a failure).
+                            floodWaits++
+                            delay(((retryAfter + 1) * 1000L).coerceAtMost(15 * 60_000L))
+                            continue
+                        }
                         attempt++
                         if (attempt >= 3) throw e
-                        val wait = (e as? GalleryTelegram.TelegramError)?.retryAfterSec?.let { it * 1000L } ?: (attempt * 4000L)
-                        delay(wait.coerceAtMost(60_000L))
+                        delay(attempt * 4000L)
                     }
                 }
             }
@@ -953,6 +979,8 @@ class VaultManager @Inject constructor(
             Log.w(TAG, "upload failed: ${e.message}")
             setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
         } finally {
+            job.keys?.wipe()
+            job.keys = null
             cancelled.remove(id)
             tmp.delete()
             fileKey.fill(0)

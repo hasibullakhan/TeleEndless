@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.awd.teledrive.ui.screens.home.FilterType
 import com.awd.teledrive.ui.screens.home.SortOrder
+import com.awd.teledrive.vault.RecoverySheet
 import com.awd.teledrive.vault.SetupDraft
 import com.awd.teledrive.vault.SetupResult
 import com.awd.teledrive.vault.UnlockResult
@@ -238,30 +239,44 @@ class VaultViewModel @Inject constructor(
     private val _setupError = MutableStateFlow<SetupResult?>(null)
     val setupError: StateFlow<SetupResult?> = _setupError.asStateFlow()
 
+    /**
+     * True once finishing was tried with the current draft. From then on its recovery sheet is kept
+     * even if the setup is abandoned: a "failed" upload may still have reached Telegram, and then
+     * that code is the one that works.
+     */
+    private var finishTried = false
+
     fun startSetup(password: String) {
         if (_busy.value) return
         viewModelScope.launch {
             _busy.value = true
             _setupError.value = null
+            finishTried = false
             _draft.value = manager.prepareSetup(password)
             _busy.value = false
         }
     }
 
     fun backToPassword() {
-        _draft.value?.vaultKey?.fill(0)
+        _draft.value?.let { d ->
+            if (!finishTried) RecoverySheet.discard(d.recoveryCode)
+            d.vaultKey.fill(0)
+        }
         _draft.value = null
         _setupError.value = null
+        finishTried = false
     }
 
     fun finishSetup() {
         val d = _draft.value ?: return
         if (_busy.value) return
+        finishTried = true
         viewModelScope.launch {
             _busy.value = true
             val result = manager.finishSetup(d)
             _busy.value = false
             if (result == SetupResult.OK) {
+                RecoverySheet.confirm(d.recoveryCode)
                 d.vaultKey.fill(0)
                 _draft.value = null
                 _setupError.value = null
@@ -269,6 +284,12 @@ class VaultViewModel @Inject constructor(
                 _setupError.value = result
             }
         }
+    }
+
+    override fun onCleared() {
+        // Setup left before finishing was tried: that code never works, so its sheet goes too.
+        _draft.value?.let { if (!finishTried) RecoverySheet.discard(it.recoveryCode) }
+        super.onCleared()
     }
 
     fun importKeyBackup(bytes: ByteArray) {

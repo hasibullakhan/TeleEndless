@@ -206,7 +206,9 @@ data class GalleryLocalRow(
     val dateTakenMs: Long,
     val dateModifiedSec: Long,
     val status: String,
-    val lastError: String?
+    val lastError: String?,
+    /** Known once the file was read for its backup (or for a favourite). */
+    val sha256: String? = null
 )
 
 data class GalleryStatusCount(val status: String, val count: Int)

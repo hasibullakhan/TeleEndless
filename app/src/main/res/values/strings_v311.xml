@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.11.0: stars in the cloud, multi-select star -->
+    <string name="drive_star">Add star</string>
+    <string name="drive_unstar">Remove star</string>
+    <string name="drive_more_actions">More actions</string>
+    <plurals name="drive_starred_n">
+        <item quantity="one">%d item starred</item>
+        <item quantity="other">%d items starred</item>
+    </plurals>
+    <plurals name="drive_unstarred_n">
+        <item quantity="one">Star removed from %d item</item>
+        <item quantity="other">Star removed from %d items</item>
+    </plurals>
+    <string name="gallery_favorites">Favourites</string>
+    <string name="gallery_show_favorites">Show favourites</string>
+    <string name="gallery_show_all">Show all</string>
+    <string name="gallery_favorite_add">Add to favourites</string>
+    <string name="gallery_favorite_remove">Remove from favourites</string>
+    <string name="gallery_favorites_empty">No favourites yet. Tap and hold a photo or video, then tap the star.</string>
+    <string name="gallery_favorite_failed">These files could not be read on this phone.</string>
+    <plurals name="gallery_favorited_n">
+        <item quantity="one">%d item added to favourites</item>
+        <item quantity="other">%d items added to favourites</item>
+    </plurals>
+    <plurals name="gallery_unfavorited_n">
+        <item quantity="one">%d item removed from favourites</item>
+        <item quantity="other">%d items removed from favourites</item>
+    </plurals>
+</resources>

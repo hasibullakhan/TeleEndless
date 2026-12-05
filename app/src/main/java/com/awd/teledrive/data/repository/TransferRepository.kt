@@ -19,7 +19,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -151,15 +153,13 @@ class TransferRepository @Inject constructor(
 
                 // 2. Update active user-initiated uploads/downloads in Room DB atomically
                 dbMutex.withLock {
+                    // Only the transfer this file really belongs to (by path, unique id or file id).
+                    // 3.11.0: the old "else the active transfer" guess attached thumbnail downloads,
+                    // Vault/manifest uploads and other files to the running upload: it was marked
+                    // done too early, renamed, or even deleted, and the queue looked stuck.
                     val entity = (if (localPath.isNotEmpty()) transferDao.getTransferByLocalPath(localPath) else null)
                         ?: (if (uniqueId.isNotEmpty()) transferDao.getTransferByUniqueId(uniqueId) else null)
-                        ?: transferDao.getTransferByFileId(fileId)
-                        ?: run {
-                            val activeId = synchronized(queue) { activeTransferId }
-                            if (activeId != null && !file.local.isDownloadingActive && (file.remote.isUploadingActive || file.remote.isUploadingCompleted)) {
-                                transferDao.getTransferByUniqueId(activeId)
-                            } else null
-                        }
+                        ?: (if (fileId != 0) transferDao.getTransferByFileId(fileId) else null)
                         ?: return@withLock
 
                     val isDownload = entity.isDownload
@@ -408,7 +408,7 @@ class TransferRepository @Inject constructor(
     fun updateRemoteUniqueId(oldId: String, newUniqueId: String, newFileId: Int, localPath: String? = null) {
         scope.launch {
             dbMutex.withLock {
-                val resolvedOldId = synchronized(queue) { idMigrationMap[oldId] ?: oldId }
+                val resolvedOldId = synchronized(queue) { resolveIdLocked(oldId) }
                 val targetId = newUniqueId.ifEmpty { resolvedOldId }
                 migrateUniqueIdLocked(resolvedOldId, targetId, newFileId, localPath)
             }
@@ -417,7 +417,7 @@ class TransferRepository @Inject constructor(
 
     suspend fun updateTransferBindingSync(oldId: String, newUniqueId: String, newFileId: Int, localPath: String? = null) {
         dbMutex.withLock {
-            val resolvedOldId = synchronized(queue) { idMigrationMap[oldId] ?: oldId }
+            val resolvedOldId = synchronized(queue) { resolveIdLocked(oldId) }
             val targetId = newUniqueId.ifEmpty { resolvedOldId }
             migrateUniqueIdLocked(resolvedOldId, targetId, newFileId, localPath)
         }
@@ -475,9 +475,10 @@ class TransferRepository @Inject constructor(
             activeTransferId = next.remoteUniqueId
 
             scope.launch {
+                var failed = false
                 try {
                     dbMutex.withLock {
-                        val targetId = synchronized(queue) { idMigrationMap[next.remoteUniqueId] ?: next.remoteUniqueId }
+                        val targetId = synchronized(queue) { resolveIdLocked(next.remoteUniqueId) }
                         val entity = transferDao.getTransferByUniqueId(targetId)
                         if (entity != null) {
                             val startStatus = if (entity.isDownload) Status.DOWNLOADING else Status.UPLOADING
@@ -487,22 +488,49 @@ class TransferRepository @Inject constructor(
 
                     next.block()
                 } catch (e: Exception) {
+                    failed = true
                     Log.e("TransferRepo", "Error in queued task ${next.remoteUniqueId}: ${e.message}")
-                    dbMutex.withLock {
-                        val targetId = synchronized(queue) { idMigrationMap[next.remoteUniqueId] ?: next.remoteUniqueId }
-                        transferDao.updateProgress(targetId, 0f, Status.FAILED, 0L)
-                    }
-                    synchronized(queue) {
-                        val targetId = idMigrationMap[next.remoteUniqueId] ?: next.remoteUniqueId
-                        if (activeTransferId == next.remoteUniqueId || activeTransferId == targetId) {
-                            activeTransferId = null
+                } finally {
+                    withContext(NonCancellable) {
+                        // A transfer whose work broke off is never left "running" (the notification
+                        // and the list would wait for it forever).
+                        if (failed) runCatching {
+                            dbMutex.withLock {
+                                val targetId = synchronized(queue) { resolveIdLocked(next.remoteUniqueId) }
+                                val entity = transferDao.getTransferByUniqueId(targetId)
+                                if (entity != null && !isTerminalStatus(entity.status)) {
+                                    transferDao.updateProgress(targetId, entity.progress, Status.FAILED, entity.downloadedSize)
+                                }
+                            }
                         }
+                        // The next file starts as soon as this one's work is over, whatever its status said.
+                        synchronized(queue) {
+                            val targetId = resolveIdLocked(next.remoteUniqueId)
+                            if (activeTransferId == next.remoteUniqueId || activeTransferId == targetId) {
+                                activeTransferId = null
+                            }
+                        }
+                        processQueue()
                     }
-                    processQueue()
                 }
             }
         }
     }
+
+    /** The current id of a transfer whose id may have changed (several times) since it was queued. */
+    private fun resolveIdLocked(id: String): String {
+        var current = id
+        repeat(8) {
+            val next = idMigrationMap[current] ?: return current
+            if (next == current) return current
+            current = next
+        }
+        return current
+    }
+
+    private fun isTerminalStatus(status: String): Boolean =
+        status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED ||
+            status.startsWith("Failed") || status.startsWith("Gagal")
 
     fun addTransfer(
         fileId: Int,
@@ -544,7 +572,7 @@ class TransferRepository @Inject constructor(
     }
 
     fun updateTransferManual(remoteUniqueId: String, progress: Float, status: String, throttled: Boolean = false) {
-        val targetId = synchronized(queue) { idMigrationMap[remoteUniqueId] ?: remoteUniqueId }
+        val targetId = synchronized(queue) { resolveIdLocked(remoteUniqueId) }
 
         if (throttled) {
             val now = System.currentTimeMillis()
@@ -561,7 +589,7 @@ class TransferRepository @Inject constructor(
         scope.launch {
             dbMutex.withLock {
                 try {
-                    val resolvedId = synchronized(queue) { idMigrationMap[remoteUniqueId] ?: targetId }
+                    val resolvedId = synchronized(queue) { resolveIdLocked(remoteUniqueId) }
                     val isTerminal = status == Status.COMPLETED ||
                         status == Status.FAILED ||
                         status == Status.CANCELLED ||
@@ -686,29 +714,26 @@ class TransferRepository @Inject constructor(
         }
     }
 
+    /**
+     * Waits until a transfer is over (completed, failed or cancelled). The waiter is registered
+     * before the status is read, and the status is read again every 15 s, so a completion that
+     * happened in between (or was signalled under another id) can never leave it waiting forever.
+     */
     suspend fun waitForCompletion(remoteUniqueId: String) {
-        val finalId = synchronized(queue) { idMigrationMap[remoteUniqueId] ?: remoteUniqueId }
-
-        val currentTransfer = transfers.value[finalId]
-        val dbTransfer = dbMutex.withLock { transferDao.getTransferByUniqueId(finalId) }
-        val status = dbTransfer?.status ?: currentTransfer?.status
-        if (status != null) {
-            if (status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED || status.startsWith("Failed") || status.startsWith("Gagal")) {
-                return
-            }
-        }
-
         val deferred = synchronized(queue) {
-            val targetId = idMigrationMap[remoteUniqueId] ?: remoteUniqueId
-            completionDeferreds.getOrPut(targetId) {
-                CompletableDeferred()
-            }
+            completionDeferreds.getOrPut(resolveIdLocked(remoteUniqueId)) { CompletableDeferred() }
         }
-        deferred.await()
-        synchronized(queue) {
-            completionDeferreds.remove(finalId)
-            val originalId = idMigrationMap.filterValues { it == finalId }.keys.firstOrNull()
-            if (originalId != null) idMigrationMap.remove(originalId)
+        try {
+            while (!deferred.isCompleted) {
+                val currentId = synchronized(queue) { resolveIdLocked(remoteUniqueId) }
+                val status = dbMutex.withLock { transferDao.getTransferByUniqueId(currentId)?.status }
+                    ?: transfers.value[currentId]?.status
+                // Gone from the list (cleared or cancelled) or finished: nothing to wait for.
+                if (status == null || isTerminalStatus(status)) return
+                kotlinx.coroutines.withTimeoutOrNull(15_000L) { deferred.await() }
+            }
+        } finally {
+            synchronized(queue) { completionDeferreds.entries.removeAll { it.value === deferred } }
         }
     }
 }

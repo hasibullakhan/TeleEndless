@@ -41,7 +41,15 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 
 ---
 
-## 🆕 What's new in 3.10.0
+## 🆕 What's new in 3.11.0
+
+- **Everything comes back after a reinstall or on a new phone:** Drive folders, which file is in which folder, the Drive trash, stars, secure folders, the Gallery trash, photos deleted for good and Gallery favourites are all kept in your Telegram cloud (Saved Messages) with the time of each change. Every phone signed in to the account shows the same state.
+- **Gallery favourites:** a star button in the Gallery opens your Favourites. Star photos and videos in the viewer or select several and star them at once. Drive also stars several selected items at once.
+- **Gallery never uploads the same bytes twice:** uploads wait until the cloud state and all existing backups were read; a photo that is already backed up, in the trash or deleted for good is never sent again.
+- **Reliable uploads:** selecting many files in Home, Gallery backup or the Vault no longer stops after 2-3 files or skips a file. Telegram's "wait" answers are waited out instead of failing.
+- **Vault recovery sheet:** when you finish the recovery-code page, TeleNest saves a one-page PDF (`Download/TeleNest Recovery`) and a picture (`Pictures/TeleNest Recovery`) with your code and what it is for.
+
+## What's new in 3.10.0
 
 - **Reinstalling never uploads your Gallery twice:** after a new install TeleNest first reads all your existing backups and also asks Telegram for each file's fingerprint (SHA-256) before uploading, so a photo that is already backed up is only recorded, never sent again.
 - **Remove duplicate backups:** *Gallery backup settings › Remove duplicate backups* finds photos and videos that are in the cloud more than once and deletes the extra copies (the oldest copy stays; phone files are never touched).
@@ -77,8 +85,9 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 - **Large files:** files over Telegram's 2 GB per-file limit are split into parts on upload and joined again on download.
 - **Grid and list views**, folder colours, file-type icons and thumbnails, scroll position kept when you go back.
 - **Search, filter and sort:** instant search, filter chips (photos, videos, audio, documents, APKs) and a sort menu (name, date, size, both directions).
-- **Move, copy, rename, share, star** files and folders; a folder picker lets you create the destination on the way.
+- **Move, copy, rename, share, star** files and folders (also several selected at once); a folder picker lets you create the destination on the way.
 - **Trash:** deleted Drive items go to a trash first and can be restored.
+- **Survives a reinstall:** folders, file places, trash and stars are kept in a small cloud manifest with the time of every change, so a reinstall or a second phone shows exactly the same Drive.
 - **Available offline:** keep chosen files in the app's private storage, safe from cache cleaning.
 - **Home-screen shortcuts** for folders you open often.
 - **Only TeleNest files are shown:** your normal Telegram chats, media and channels stay out of the Drive and are never deleted by TeleNest.
@@ -93,8 +102,9 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 - **Where backups go:** Saved Messages (default) or a private "TeleNest Gallery" channel. Changing it later only affects new uploads; both places are always read.
 - **Timeline grid:** cloud backups and phone photos that are not backed up yet, in one grid sorted by the real capture date (EXIF / video date, else the file date), with "not backed up yet" badges.
 - **Full-screen viewer:** swipe, pinch/double-tap zoom, inline video player, file details (date taken, camera, phone and folder it came from).
-- **Select several items** to delete, copy to a Drive folder, or save back to the phone (`Download/TeleNest`, with the original date).
-- **Gallery trash (30 days):** deleting in TeleNest hides the item at once and keeps it in the Gallery trash; its cloud backup is deleted after 30 days, or right away with **Delete now** / **Empty trash**. **Restore** brings it back. The trash is kept on this phone only.
+- **Select several items** to delete, star, copy to a Drive folder, or save back to the phone (`Download/TeleNest`, with the original date).
+- **Favourites:** star photos and videos (viewer or selection); the star button in the top bar shows only your favourites.
+- **Gallery trash (30 days):** deleting in TeleNest hides the item at once and keeps it in the Gallery trash; its cloud backup is deleted after 30 days, or right away with **Delete now** / **Empty trash**. **Restore** brings it back. Trash, favourites and "deleted for good" are kept in your cloud, so they survive a reinstall and are the same on every phone.
 - **Phone files are never deleted.** Items you delete in TeleNest are not backed up again; they are listed under *Gallery backup settings › Backup stopped*, where **Back up again** turns them back on.
 - **Deleting on the phone keeps the backup:** when a photo is deleted on the phone (or moved to the phone's own trash), TeleNest notices within seconds and keeps showing the cloud copy.
 - **Status you can read:** current phase, speed, time left, and a "Status details" section that explains why a backup is waiting or stopped.
@@ -103,6 +113,7 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 
 - **Real end-to-end encryption:** a random 256-bit vault key encrypts every file on the phone (AES-256-GCM in 1 MiB chunks, tampering and truncation are detected) before upload. File and folder names are encrypted too.
 - **Password + recovery code:** the vault key is locked by your password (Argon2id, PBKDF2 as fallback) and by a 25-character recovery code shown once at setup. Neither is stored anywhere. Save the code: without the password *and* the code, nobody (including the developer) can open the vault.
+- **Recovery sheet:** finishing the recovery-code page saves a one-page PDF and a picture of the code (with what it is for) in `Download/TeleNest Recovery` and `Pictures/TeleNest Recovery`. Print it or write the code on paper, then keep it away from your phone's cloud backups if you can.
 - **Fingerprint shortcut** (hardware-backed Android Keystore key), **brute-force delays** after wrong passwords, **intruder photo** (front camera) after repeated wrong tries.
 - **Auto-lock** after 1 minute in the background and when you leave; screenshots are blocked while the vault is open.
 - File-manager interface with folders, sorting, an encrypted thumbnail cache, a full-screen viewer, 3 parallel uploads with progress, and a 30-day vault trash.
@@ -142,7 +153,9 @@ We prefer you know these before you rely on TeleNest:
 - **Your data is as safe as your Telegram account.** Anyone who gets into your Telegram account can see Drive and Gallery files (only the Vault is end-to-end encrypted). Turn on Telegram's 2-step verification.
 - **Drive's optional encryption and the old hidden "Secure Storage" use a key that is the same in every TeleNest install** (unless you set your own password in an older version). Treat them as "hidden from the Telegram app", not as strong protection. Use the **Vault** for anything truly private.
 - The local cache databases on the phone are not encrypted.
-- The Gallery trash is per phone: another phone signed in to the same account still shows the item until it is deleted from the cloud.
+- TeleNest keeps small state files in your Saved Messages (Drive manifest, Gallery state). They are visible in the Telegram app; deleting them there loses the trash, stars, favourites and folder places they hold.
+- The Vault recovery sheet (PDF and picture) is a normal file on the phone: Google Photos, Google Drive or other backup apps may copy it. Anyone with that code and your Telegram account can open the Vault.
+- Phones still on an older TeleNest version do not know about favourites and items deleted for good; update every phone signed in to the account.
 - A first Gallery backup of a large library can take a long time (Android limits background work), and restoring many files runs while the screen is open.
 - Vault uploads are in-memory: if Android closes the app during an upload, start it again. Vault downloads cannot resume.
 - 32-bit-only phones are not supported yet.
