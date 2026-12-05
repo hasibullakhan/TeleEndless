@@ -6,16 +6,18 @@ How TeleNest is built and how its parts work together. For what the app does, re
 1. [Design principles](#1-design-principles)
 2. [System context](#2-system-context)
 3. [Layers and packages](#3-layers-and-packages)
-4. [Where data lives](#4-where-data-lives)
-5. [Drive](#5-drive)
-6. [Gallery backup](#6-gallery-backup)
-7. [Vault](#7-vault)
-8. [One state on every phone: item marks](#8-one-state-on-every-phone-item-marks)
-9. [Transfers](#9-transfers)
-10. [Accounts and sessions](#10-accounts-and-sessions)
-11. [Security model](#11-security-model)
-12. [Reliability rules](#12-reliability-rules)
-13. [Build, test and release](#13-build-test-and-release)
+4. [App start and navigation](#4-app-start-and-navigation)
+5. [Where data lives](#5-where-data-lives)
+6. [Drive](#6-drive)
+7. [Gallery backup](#7-gallery-backup)
+8. [Vault](#8-vault)
+9. [One state on every phone: item marks](#9-one-state-on-every-phone-item-marks)
+10. [Transfers](#10-transfers)
+11. [Accounts and sessions](#11-accounts-and-sessions)
+12. [Background work, permissions and network](#12-background-work-permissions-and-network)
+13. [Security model](#13-security-model)
+14. [Reliability rules](#14-reliability-rules)
+15. [Build, test and release](#15-build-test-and-release)
 
 ---
 
@@ -34,7 +36,7 @@ How TeleNest is built and how its parts work together. For what the app does, re
 ## 2. System context
 
 ```mermaid
-flowchart LR
+flowchart TB
     user(["User"]) --> app
 
     subgraph phone["Android phone"]
@@ -106,12 +108,71 @@ flowchart TB
 | `domain/model` | `DriveItem`, `ManifestModels`, `ItemMarksLogic` |
 | `core` | `DeviceLock` (app lock), connectivity, file helpers, config |
 
-## 4. Where data lives
+## 4. App start and navigation
 
-### 4.1 In the Telegram cloud
+### 4.1 Start
 
 ```mermaid
-flowchart LR
+sequenceDiagram
+    participant OS as Android
+    participant App as TeleDriveApplication
+    participant Main as MainActivity
+    participant Auth as AuthRepository
+    participant TD as TDLib
+
+    OS->>App: process start
+    Note over App: Hilt graph, Coil image loader
+    OS->>Main: onCreate
+    Main->>Main: cancel work queued by old versions, plan the 6-hour refresh
+    Main->>Auth: start the active account slot
+    Auth->>TD: send TDLib parameters
+    TD-->>Auth: authorization state
+    alt signed in
+        Main->>Main: open Home, check for updates in the background
+    else not signed in
+        Main->>Main: open the login screen
+    end
+    Note over Main: app lock cover shows first when it is on
+```
+
+### 4.2 Screens
+
+```mermaid
+flowchart TB
+    login["Login<br/>phone, code, 2-step password"]
+    subgraph tabs["Bottom bar"]
+        home["Home<br/>Drive file manager"]
+        gal["Gallery"]
+        star["Starred"]
+    end
+    login --> home
+
+    home --> prev["Preview<br/>photo, video, PDF, text, audio"]
+    home --> xf["Transfers"]
+    home --> vault["Vault"]
+    home --> sec["Secure Storage<br/>long press on Home tab"]
+    home --> set["Settings"]
+    set --> prof["Profile"]
+    set --> about["About, updates"]
+    set --> cache["Cache details"]
+    set --> cloud["Cloud analysis"]
+    set --> fb["Feedback"]
+    set --> gset["Gallery backup settings"]
+
+    gal --> gview["Gallery viewer"]
+    gal --> gtrash["Gallery trash"]
+    gset --> gstop["Backup stopped"]
+    vault --> vsub["Setup, unlock, browser,<br/>viewer, settings, trash"]
+```
+
+Every route is defined in `ui/navigation/NavGraph.kt`. The slim bottom bar (`SlimBottomBar`) hides while the keyboard is open. The Vault locks and clears `FLAG_SECURE` whenever its route is not in the back stack.
+
+## 5. Where data lives
+
+### 5.1 In the Telegram cloud
+
+```mermaid
+flowchart TB
     subgraph sm["Saved Messages"]
         f1["Drive files<br/>document, caption = file name"]
         m1["Drive manifest<br/>text, or file over 4000 chars<br/>caption #TELEDRIVE_MANIFEST"]
@@ -137,7 +198,7 @@ flowchart LR
 
 Each feature ignores the others' messages (`isManifestFileMessage`, `isGalleryBackupMessage`, `isStateMessage`, `VaultTag.isVaultText`), so Drive never shows Gallery or Vault files. Other Telegram chats and files are never listed and never deleted.
 
-### 4.2 On the phone (per account slot)
+### 5.2 On the phone (per account slot)
 
 | Store | Content | Rebuildable from the cloud? |
 |:--|:--|:--|
@@ -151,7 +212,79 @@ Each feature ignores the others' messages (`isManifestFileMessage`, `isGalleryBa
 
 `allowBackup=false` and empty backup rules: the Telegram session never moves to another phone by Android backup. A new phone signs in again and rebuilds everything from the cloud.
 
-## 5. Drive
+### 5.3 Data model
+
+```mermaid
+erDiagram
+    DRIVE_ITEMS {
+        long id PK
+        long parentChatId PK
+        string name
+        long size
+        string mimeType
+        bool isFolder
+        bool isVirtual
+        string virtualId
+        string virtualParentId
+        bool isStarred
+        bool isTrashed
+        long trashedAt
+        bool isOffline
+        bool isSecure
+        bool isEncrypted
+        string remoteUniqueId
+        string splitGroupId
+        int partIndex
+        int totalParts
+    }
+    TRANSFERS {
+        string remoteUniqueId PK
+        string fileName
+        float progress
+        bool isDownload
+        string status
+        long totalSize
+    }
+    GALLERY_QUEUE {
+        string sourceKey PK
+        string volumeName
+        long mediaId
+        string bucketName
+        string displayName
+        long sizeBytes
+        long dateTakenMs
+        string status
+        int attempts
+        long nextAttemptAt
+        string sha256
+        long remoteChatId
+        string remoteMessageIds
+        bool onPhone
+    }
+    GALLERY_REMOTE {
+        long chatId PK
+        long messageId PK
+        string remoteUniqueId
+        string displayName
+        long partSize
+        long byteLength
+    }
+    GALLERY_TRASH {
+        long chatId PK
+        long messageId PK
+        string sha256
+        long byteLength
+        long trashedAt
+    }
+    GALLERY_QUEUE }o--o{ GALLERY_REMOTE : "same sha256"
+    GALLERY_TRASH }o--|| GALLERY_REMOTE : "hides"
+```
+
+- The Drive database holds `drive_items` and `transfers`. A folder is a row too (`isFolder`, `isVirtual`, `virtualId`). Split files are several rows with the same `splitGroupId`.
+- The Gallery database is separate (own migrations, kept in `noBackupFilesDir`). `gallery_remote` is the index of what is in the cloud, rebuilt from caption tags; `gallery_queue` is this phone's work list; rows are linked by `sha256` plus length, never by TDLib file id.
+- Gallery queue status: `PENDING`, `UPLOADING`, `DONE`, `FAILED`, `BLOCKED_ORIGINAL`, `GONE`, `SKIPPED`, `REMOVED`, `REMOVED_GONE`.
+
+## 6. Drive
 
 The Drive combines Telegram messages into a folder tree.
 
@@ -160,7 +293,7 @@ The Drive combines Telegram messages into a folder tree.
 - **Secure folders** are listed in `secureFolderChatIds` in the manifest.
 - Files over 2 GB are split into parts and joined on download (`SplitFileMaster`).
 
-### 5.1 Upload
+### 6.1 Upload
 
 ```mermaid
 sequenceDiagram
@@ -184,7 +317,7 @@ sequenceDiagram
     T-->>U: progress and notification
 ```
 
-### 5.2 Reading the cloud (start, refresh, reinstall)
+### 6.2 Reading the cloud (start, refresh, reinstall)
 
 ```mermaid
 flowchart TD
@@ -200,7 +333,7 @@ flowchart TD
 
 A file whose folder is not read yet is hidden for the moment, never trashed.
 
-## 6. Gallery backup
+## 7. Gallery backup
 
 One-way backup of the phone's photos and videos, byte for byte.
 
@@ -235,11 +368,37 @@ Key rules:
 - **Deleted in the Telegram app:** after the next complete read the item is uploaded again if the phone still has it.
 - **Status** (`GalleryEngineState`, saved last result) is shown in the Gallery card and in *Status details*.
 
-## 7. Vault
+### 7.1 Queue item states
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: found by the phone scan
+    PENDING --> UPLOADING: send starts
+    UPLOADING --> DONE: all parts verified
+    UPLOADING --> PENDING: network rule broke, flood wait
+    UPLOADING --> FAILED: error, retried later with growing delay
+    FAILED --> PENDING: retry time reached
+    PENDING --> DONE: same bytes already in the cloud
+    PENDING --> SKIPPED: filtered out by settings
+    PENDING --> BLOCKED_ORIGINAL: original bytes not readable
+    PENDING --> REMOVED: trashed, deleted for good or stopped by the user
+    DONE --> REMOVED: deleted for good
+    DONE --> PENDING: cloud copy gone, phone file still there
+    REMOVED --> PENDING: restored or Back up again
+    PENDING --> GONE: phone file deleted before backup
+    REMOVED --> REMOVED_GONE: phone file deleted
+    REMOVED_GONE --> REMOVED: phone file is back
+```
+
+### 7.2 Stop reasons
+
+The engine reports why a pass ended: `NONE`, `WAITING_FOR_WIFI`, `WAITING_FOR_MOBILE`, `WAITING_FOR_CHARGING`, `OFFLINE`, `SIGNED_OUT`, `NO_PERMISSION`, `PAUSED`, `ACCOUNT_NOT_ACTIVE`, `CHANNEL_UNAVAILABLE`, `INDEX_NOT_READY`, `ERROR`. The phase is one of `IDLE`, `CONNECTING`, `PREPARING`, `SCANNING`, `UPLOADING`. Both are shown in the Gallery card and in *Status details*.
+
+## 8. Vault
 
 End-to-end encrypted storage in Saved Messages.
 
-### 7.1 Key hierarchy
+### 8.1 Key hierarchy
 
 ```mermaid
 flowchart TD
@@ -260,10 +419,10 @@ flowchart TD
 
 The password and the recovery code are never stored. Without both, nobody can open the Vault, including the developer. Finishing the recovery-code page saves a one-page PDF and a picture of the code on the phone.
 
-### 7.2 Unlock
+### 8.2 Unlock
 
 ```mermaid
-flowchart LR
+flowchart TB
     U["Unlock screen"] --> P{"Method"}
     P -->|"password"| A["Derive key, open blob"]
     P -->|"fingerprint"| B["Keystore key with CryptoObject"]
@@ -274,11 +433,11 @@ flowchart LR
     S --> L["Auto-lock: 1 min in background, or when leaving<br/>FLAG_SECURE while unlocked"]
 ```
 
-### 7.3 Files
+### 8.3 Files
 
 Cloud is the source of truth (`VaultCloud.scan`). The Vault keeps an encrypted index snapshot and encrypted thumbnails locally. Uploads run 3 in parallel; each queued upload keeps its own key copy so it finishes even if the Vault locks. Files up to 8 GB are split into encrypted parts (`TNVP1:`). The trash keeps items 30 days.
 
-## 8. One state on every phone: item marks
+## 9. One state on every phone: item marks
 
 Per item, TeleNest stores *what the user did and when* instead of only the current state.
 
@@ -311,7 +470,7 @@ sequenceDiagram
 
 Writes are debounced, re-read the cloud first, write a new state file and then delete the files they replaced. A failed write retries with growing delays.
 
-## 9. Transfers
+## 10. Transfers
 
 ```mermaid
 stateDiagram-v2
@@ -331,14 +490,69 @@ stateDiagram-v2
 - `TransferService` is a foreground service with a notification; Gallery has its own foreground job.
 - The Vault has its own upload queue (3 workers, in memory).
 
-## 10. Accounts and sessions
+## 11. Accounts and sessions
 
 - Several Telegram accounts, one active at a time. Each account **slot** has its own TDLib session directory, Drive database, Gallery database, settings and Vault data. Nothing mixes between accounts.
 - Removing an account deletes its local data and the shared preview caches.
 - Login: phone number, code, optional 2-step password (TDLib authorization states).
+
+```mermaid
+stateDiagram-v2
+    [*] --> WaitParameters
+    WaitParameters --> WaitPhone: parameters sent
+    WaitPhone --> WaitCode: number accepted
+    WaitCode --> WaitPassword: account has 2-step verification
+    WaitCode --> Ready: code accepted
+    WaitPassword --> Ready: password accepted
+    Ready --> LoggingOut: user logs out or removes the account
+    LoggingOut --> [*]
+```
 - App lock: the phone's own screen lock (`DeviceLock`, BiometricPrompt with device credential). It is a UI gate, off by default.
 
-## 11. Security model
+## 12. Background work, permissions and network
+
+### 12.1 Background work
+
+| Work | Mechanism | When | What it does |
+|:--|:--|:--|:--|
+| Drive transfers | `TransferService` (foreground, `dataSync`) | While files are queued | Uploads and downloads with a progress notification |
+| Gallery backup | WorkManager expedited job + in-process run | Back up now, settings change, scheduled retry | One backup pass with a foreground notification |
+| Drive refresh | `BackupWorker`, periodic 6 hours | In the background | Refreshes the Drive list so the cache is current |
+| Gallery media observer | `ContentObserver` on `content://media` | While the app process lives | Notices files deleted on the phone within seconds |
+| Legacy workers | `MediaBackupWorker` no-op stub | Jobs queued by old versions | Does nothing; cancelled at start |
+
+### 12.2 Permissions
+
+| Permission | Why |
+|:--|:--|
+| `INTERNET`, `ACCESS_NETWORK_STATE` | Telegram, update check, feedback; network rules for backups |
+| `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO`, `READ_MEDIA_VISUAL_USER_SELECTED` | Gallery backup and picking files (Android 13+; a partial "selected photos" grant is respected) |
+| `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE` (up to Android 12) | Same on older Android, and saving downloads |
+| `ACCESS_MEDIA_LOCATION` | Read original files including their embedded location, so the backup is byte-exact. TeleNest never reads GPS itself |
+| `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC` | Transfer and backup notifications |
+| `CAMERA` | Drive camera button, Vault intruder photo |
+| `REQUEST_INSTALL_PACKAGES` | Install an update downloaded from GitHub |
+| `INSTALL_SHORTCUT` | Pin a folder to the home screen |
+| `MANAGE_EXTERNAL_STORAGE`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Declared in the manifest but not requested by the code today |
+
+### 12.3 Network endpoints
+
+| Host | Purpose | Data sent |
+|:--|:--|:--|
+| Telegram (through TDLib) | Everything: sign-in, files, state | Encrypted MTProto |
+| `api.github.com`, `github.com` | Latest release and APK download | A plain request, no user data |
+| Supabase `telenest-feedback` | Feedback | Only what the user types and attaches, and only after pressing Send |
+
+There are no ads, no analytics and no tracking SDKs.
+
+### 12.4 Threading and dependency injection
+
+- Hilt provides singletons (repositories, `GalleryCloudState`, `VaultManager`, database manager). Cycles are broken with `dagger.Lazy`.
+- Work runs on coroutines: `Dispatchers.IO` for disk and network, `Dispatchers.Default` for crypto. Each long-lived engine has its own `SupervisorJob` scope, so one failure does not stop the others.
+- UI state is exposed as `StateFlow`; Room queries are `Flow`s that update the screens by themselves.
+- Per account slot there is one Gallery run lock, one trash lock and one index lock, so passes and cleanups never overlap.
+
+## 13. Security model
 
 | Asset | Protection | Limit |
 |:--|:--|:--|
@@ -352,7 +566,7 @@ stateDiagram-v2
 
 Report problems privately, see [SECURITY.md](../SECURITY.md).
 
-## 12. Reliability rules
+## 14. Reliability rules
 
 These rules exist because each one prevented a real bug. Keep them when changing the code.
 
@@ -367,10 +581,10 @@ These rules exist because each one prevented a real bug. Keep them when changing
 9. **Flood waits are not failures.** Wait them out (bounded) and do not count an attempt.
 10. **Phone files are never deleted** by Gallery backup.
 
-## 13. Build, test and release
+## 15. Build, test and release
 
 ```mermaid
-flowchart LR
+flowchart TB
     dev["Branch and pull request"] --> ci["Build & Test Check<br/>compile and unit tests"]
     ci -->|"green"| merge["Merge to main"]
     merge --> chg{"app/build.gradle.kts changed?"}
@@ -383,3 +597,20 @@ flowchart LR
 - Android only accepts an update with a higher `versionCode` signed by the same key. A `versionName` with a `-` is published as a pre-release that installed apps do not see.
 - Unit tests (`app/src/test`) cover the pure logic: item marks, Gallery tag, capture time, policy and timeline, the Gallery database migration, Vault crypto, key blob, recovery code, password policy and tree, and Drive encryption.
 - The app itself is compiled only in CI. Features that touch the UI or the phone are checked by hand on a device.
+
+### Technology stack
+
+| Technology | Used for |
+|:--|:--|
+| Kotlin 2.1, Coroutines, Flow, kotlinx.serialization | App code, JSON state files |
+| Jetpack Compose, Material 3, Navigation Compose | User interface |
+| Hilt | Dependency injection |
+| TDLib (`tdlibx` 1.8.56) | Direct Telegram connection |
+| Room (SQLite, WAL) | Per-account local databases |
+| WorkManager, foreground services | Background Gallery backup and transfers |
+| `javax.crypto`, Android Keystore, Argon2 (`argon2kt`), BiometricPrompt | Vault and file encryption, key wrapping, biometrics |
+| AndroidX Media3 (ExoPlayer) | Video and audio playback |
+| CameraX | Vault intruder photo |
+| Coil | Images and thumbnails |
+| ExifInterface | Capture date of photos |
+| `PdfRenderer`, `PdfDocument` | PDF viewer, recovery sheet |

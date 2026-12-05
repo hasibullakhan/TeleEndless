@@ -170,7 +170,7 @@ We prefer you know these before you rely on TeleNest:
 TeleNest is a native client with **no server of its own**: the app embeds TDLib and everything is stored in your Telegram account.
 
 ```mermaid
-flowchart LR
+flowchart TB
     user(["You"]) --> app
 
     subgraph phone["Android phone"]
@@ -189,7 +189,7 @@ flowchart LR
 Where things live in your Telegram account:
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph sm["Saved Messages"]
         a["Drive files and the folder manifest"]
         b["Gallery backups and the Gallery state file"]
