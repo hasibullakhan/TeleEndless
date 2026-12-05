@@ -955,6 +955,7 @@ internal fun phaseText(phase: GalleryPhase): Int = when (phase) {
 internal fun problemText(stop: GalleryStopReason): Int = when (stop) {
     GalleryStopReason.SIGNED_OUT -> R.string.gallery_problem_signed_out
     GalleryStopReason.CHANNEL_UNAVAILABLE -> R.string.gallery_problem_channel
+    GalleryStopReason.INDEX_NOT_READY -> R.string.gallery_problem_index
     GalleryStopReason.ACCOUNT_NOT_ACTIVE -> R.string.gallery_problem_account
     GalleryStopReason.NO_PERMISSION -> R.string.gallery_problem_permission
     GalleryStopReason.WAITING_FOR_WIFI -> R.string.gallery_status_waiting_wifi

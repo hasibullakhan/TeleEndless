@@ -1,6 +1,6 @@
 # TeleNest: Feature Handbook
 
-This handbook describes what TeleNest does today (version 3.9.9) and how it works under the hood. It is written to be accurate: where something has a limit, the limit is stated. For a short overview see the [README](../README.md).
+This handbook describes what TeleNest does today (version 3.10.0) and how it works under the hood. It is written to be accurate: where something has a limit, the limit is stated. For a short overview see the [README](../README.md).
 
 ## Table of contents
 
@@ -38,7 +38,7 @@ This handbook describes what TeleNest does today (version 3.9.9) and how it work
 | Search, filter, sort | Live search; filters All, Photos, Videos, Audio, Documents, APKs; sort by name, date or size in both directions. |
 | Actions | Move, copy (also between folders and channels), rename, share, star, download to `Download/`, delete. |
 | Sections | Home, Recent, Starred, Offline, Trash. |
-| Trash | Deleted Drive items go to the trash first and can be restored to where they were. |
+| Trash | Deleted Drive items go to the trash first (30 days) and can be restored to where they were. The trash and the folder list are stored in the cloud manifest (a small file when large), so they survive a reinstall. |
 | Shortcuts | Pin a folder to the phone's home screen. |
 | Only TeleNest files | Drive shows only files uploaded by TeleNest (caption is the file name or a TeleNest tag, or recorded in the manifest) and only TeleNest channels. Other Telegram chats and files are hidden from the app and never deleted. Gallery and Vault messages never appear in Drive. |
 | Optional encryption | A file can be encrypted (AES-256-GCM) before upload; such files show a lock badge and open, with a preview, only inside TeleNest. See the security note in §4. |
@@ -72,6 +72,8 @@ This handbook describes what TeleNest does today (version 3.9.9) and how it work
 - Phone files are **never** deleted by TeleNest.
 - Items deleted in TeleNest are not uploaded again. They are listed under *Gallery backup settings › Backup stopped*, where *Back up again* turns them back on.
 - **Deleted on the phone:** the cloud backup stays and keeps showing. TeleNest notices within seconds while the app is running (media observer), otherwise at the next Gallery open or backup pass.
+- **Reinstall / new phone:** uploads wait until all existing backups were read; before each upload Telegram is also searched for the file's SHA-256, so nothing already backed up is uploaded again.
+- **Remove duplicate backups** (Gallery backup settings) deletes extra cloud copies of the same file and keeps the oldest one.
 - **Deleted in the Telegram app:** after the next complete read TeleNest uploads that item again if the phone still has it.
 
 ## 4. Vault

@@ -214,8 +214,14 @@ class GalleryTelegram @Inject constructor(
         var fromId = 0L
         var guard = 0
         while (guard++ < 100_000) {
-            val res = send(slot, TdApi.GetChatHistory(chatId, fromId, 0, 100, false))
-            val msgs = (res as? TdApi.Messages)?.messages ?: return false
+            // A slow or failed page is asked again a few times before the read counts as incomplete.
+            var msgs: Array<TdApi.Message>? = null
+            for (attempt in 0 until 4) {
+                msgs = (send(slot, TdApi.GetChatHistory(chatId, fromId, 0, 100, false)) as? TdApi.Messages)?.messages
+                if (msgs != null) break
+                kotlinx.coroutines.delay(1_500L * (attempt + 1))
+            }
+            if (msgs == null) return false
             if (msgs.isEmpty()) return true
             if (!onPage(msgs.toList())) return false
             val last = msgs.last().id
@@ -223,6 +229,27 @@ class GalleryTelegram @Inject constructor(
             fromId = last
         }
         return false
+    }
+
+    /** Document messages of [chatId] whose text matches [query] (Telegram's own search, up to 300). */
+    suspend fun searchByText(slot: String, chatId: Long, query: String): List<TdApi.Message> {
+        val out = ArrayList<TdApi.Message>()
+        var fromId = 0L
+        repeat(3) {
+            val req = TdApi.SearchChatMessages()
+            req.chatId = chatId
+            req.query = query
+            req.fromMessageId = fromId
+            req.offset = 0
+            req.limit = 100
+            req.filter = TdApi.SearchMessagesFilterDocument()
+            val res = send(slot, req) as? TdApi.FoundChatMessages ?: return out
+            if (res.messages.isEmpty()) return out
+            out += res.messages
+            if (res.nextFromMessageId == 0L) return out
+            fromId = res.nextFromMessageId
+        }
+        return out
     }
 
     suspend fun deleteMessages(slot: String, chatId: Long, ids: List<Long>) {

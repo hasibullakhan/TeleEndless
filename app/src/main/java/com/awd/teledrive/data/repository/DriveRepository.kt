@@ -65,11 +65,17 @@ class DriveRepository @Inject constructor(
 
     private val MANIFEST_PREFIX = "#TELEDRIVE_MANIFEST"
     private val MANIFEST_BACKUP_PREFIX = "#TELEDRIVE_MANIFEST_BACKUP_"
+    private val MANIFEST_FILE_PREFIX = "teledrive_manifest_"
+    private val MAX_MANIFEST_TEXT = 4000
     private val VFOLDER_META_PREFIX = "#TELEDRIVE_VFOLDER_DATA"
     private val FILE_META_PREFIX = "#TELEDRIVE_FILE_DATA"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private var currentManifest = TeleDriveManifest()
+    private var currentManifest = TeleDriveManifest(updatedAt = 0L)
     private var manifestMessageId: Long = 0
+    /** True once this account's cloud manifest was read in this process. Nothing is written to the cloud before that. */
+    @Volatile private var cloudManifestLoaded = false
+    @Volatile private var saveAfterLoadPending = false
+    private var cloudSaveJob: kotlinx.coroutines.Job? = null
     private val manifestPrefs: android.content.SharedPreferences
         get() {
             val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
@@ -324,6 +330,8 @@ class DriveRepository @Inject constructor(
     }
 
     private fun loadLocalManifest() {
+        cloudManifestLoaded = false
+        saveAfterLoadPending = false
         try {
             val cachedSavedChatId = manifestPrefs.getLong("saved_messages_chat_id", 0L)
             if (cachedSavedChatId != 0L) {
@@ -339,7 +347,9 @@ class DriveRepository @Inject constructor(
                 val decoded = json.decodeFromString<TeleDriveManifest>(rawJson)
                 currentManifest = sanitizeManifest(applyLocalRenames(decoded))
             } else {
-                currentManifest = TeleDriveManifest()
+                // Nothing stored on this phone (new install, cleared data): an empty manifest must
+                // never count as newer than the one in the cloud.
+                currentManifest = TeleDriveManifest(updatedAt = 0L)
             }
         } catch (e: Exception) {
             Log.e("DriveRepo", "Failed to load local manifest: ${e.message}")
@@ -569,43 +579,65 @@ class DriveRepository @Inject constructor(
             onComplete()
             return
         }
-        
-        val allMessages = mutableListOf<TdApi.Message>()
-        var searchDone = false
-        var historyDone = false
-
-        fun tryFinish() {
-            if (searchDone && historyDone) {
-                processManifestMessages(allMessages.distinctBy { it.id })
-                onComplete()
+        val chatId = savedMessagesChatId
+        scope.launch {
+            val found = LinkedHashMap<Long, TdApi.Message>()
+            var anyAnswer = false
+            // 1. Telegram's search for the manifest tag (text manifests and manifest files).
+            var fromId = 0L
+            for (page in 0 until 5) {
+                val req = TdApi.SearchChatMessages()
+                req.chatId = chatId
+                req.query = MANIFEST_PREFIX
+                req.fromMessageId = fromId
+                req.limit = 100
+                val res = withTimeoutOrNull(20_000L) { sendTdSuspend(req) }
+                val (msgs, next) = searchResultMessages(res) ?: break
+                anyAnswer = true
+                msgs.forEach { found[it.id] = it }
+                if (msgs.isEmpty() || next == 0L || next == fromId) break
+                fromId = next
             }
-        }
-
-        // 1. Search for manifests (indexed search)
-        val searchRequest = TdApi.SearchChatMessages()
-        searchRequest.chatId = savedMessagesChatId
-        searchRequest.query = MANIFEST_PREFIX
-        searchRequest.limit = 100
-        
-        telegramClient.send(searchRequest) { result ->
-            if (result is TdApi.Messages) {
-                synchronized(allMessages) { allMessages.addAll(result.messages.toList()) }
+            // 2. The newest messages (the search index can lag behind a fresh edit).
+            val history = withTimeoutOrNull(20_000L) { sendTdSuspend(TdApi.GetChatHistory(chatId, 0, 0, 100, false)) } as? TdApi.Messages
+            if (history != null) {
+                anyAnswer = true
+                history.messages.forEach { found[it.id] = it }
             }
-            searchDone = true
-            tryFinish()
-        }
-
-        // 2. Direct history scan (mirrors Desktop version)
-        telegramClient.send(TdApi.GetChatHistory(savedMessagesChatId, 0, 0, 100, false)) { result ->
-            if (result is TdApi.Messages) {
-                synchronized(allMessages) { allMessages.addAll(result.messages.toList()) }
+            if (anyAnswer && chatId == savedMessagesChatId) cloudManifestLoaded = true
+            try {
+                processManifestMessages(found.values.toList())
+            } catch (e: Exception) {
+                Log.e("DriveRepo", "Manifest processing failed: ${e.message}")
             }
-            historyDone = true
-            tryFinish()
+            onComplete()
         }
     }
 
-    private fun processManifestMessages(messages: List<TdApi.Message>) {
+    /** Messages of a SearchChatMessages answer (newer TDLib answers FoundChatMessages) and the next page id. */
+    private fun searchResultMessages(res: TdApi.Object?): Pair<Array<TdApi.Message>, Long>? = when (res) {
+        is TdApi.FoundChatMessages -> res.messages to res.nextFromMessageId
+        is TdApi.Messages -> res.messages to (res.messages.lastOrNull()?.id ?: 0L)
+        else -> null
+    }
+
+    private fun isManifestFileMessage(msg: TdApi.Message): Boolean {
+        val doc = msg.content as? TdApi.MessageDocument ?: return false
+        val caption = doc.caption?.text ?: return false
+        return caption.startsWith(MANIFEST_PREFIX) && !caption.startsWith(MANIFEST_BACKUP_PREFIX) &&
+            doc.document.fileName.startsWith(MANIFEST_FILE_PREFIX)
+    }
+
+    /** Downloads a manifest file and returns its JSON text (null when it cannot be read now). */
+    private suspend fun readManifestFile(msg: TdApi.Message): String? {
+        val doc = msg.content as? TdApi.MessageDocument ?: return null
+        val file = withTimeoutOrNull(60_000L) { sendTdSuspend(TdApi.DownloadFile(doc.document.document.id, 32, 0, 0, true)) } as? TdApi.File
+        val path = file?.local?.path?.takeIf { file.local.isDownloadingCompleted && it.isNotEmpty() } ?: return null
+        return runCatching { File(path).readText() }.getOrNull()
+    }
+
+    private suspend fun processManifestMessages(messages: List<TdApi.Message>) {
+        val manifestFiles = messages.filter { isManifestFileMessage(it) }.sortedBy { it.id }
         val possibleManifests = messages.filter { msg ->
             val content = msg.content
             if (content is TdApi.MessageText) {
@@ -618,7 +650,7 @@ class DriveRepository @Inject constructor(
             } else false
         }
         
-        if (possibleManifests.isEmpty()) {
+        if (possibleManifests.isEmpty() && manifestFiles.isEmpty()) {
             // Always sanitize and sync local manifest + clean up Recovered_ folders even if no manifest message in first batch
             currentManifest = sanitizeManifest(applyLocalRenames(currentManifest))
             saveLocalManifest()
@@ -638,6 +670,23 @@ class DriveRepository @Inject constructor(
         }
         
         var mergedManifest = currentManifest
+        // Large manifests are stored as a file (a text message holds at most 4096 characters).
+        // Only the newest file is read; older ones are removed once it has been read.
+        manifestFiles.lastOrNull()?.let { newest ->
+            val text = readManifestFile(newest)
+            if (text != null) {
+                try {
+                    val m = json.decodeFromString<TeleDriveManifest>(text.substring(text.indexOf('{').coerceAtLeast(0)).trim())
+                    mergedManifest = mergeManifests(mergedManifest, m)
+                    val older = manifestFiles.dropLast(1).map { it.id }
+                    if (older.isNotEmpty()) {
+                        telegramClient.send(TdApi.DeleteMessages(savedMessagesChatId, older.toLongArray(), true)) {}
+                    }
+                } catch (e: Exception) {
+                    Log.e("DriveRepo", "Error decoding manifest file: ${e.message}")
+                }
+            }
+        }
         // Sort by date ASC to ensure newer data overwrites older data correctly
         possibleManifests.sortedBy { it.date }.forEach { msg ->
             val content = msg.content
@@ -769,15 +818,15 @@ class DriveRepository @Inject constructor(
         }
 
         val mergedTrashedFiles = if (otherIsNewer) {
-            other.trashedFileIds.toMutableMap()
+            mergeTrashMaps(base.trashedFileIds, other.trashedFileIds, other.updatedAt)
         } else {
-            base.trashedFileIds.toMutableMap()
+            mergeTrashMaps(other.trashedFileIds, base.trashedFileIds, base.updatedAt)
         }
 
         val mergedTrashedFolders = if (otherIsNewer) {
-            other.trashedFolderIds.toMutableMap()
+            mergeTrashMaps(base.trashedFolderIds, other.trashedFolderIds, other.updatedAt)
         } else {
-            base.trashedFolderIds.toMutableMap()
+            mergeTrashMaps(other.trashedFolderIds, base.trashedFolderIds, base.updatedAt)
         }
         
         return sanitizeManifest(
@@ -796,6 +845,21 @@ class DriveRepository @Inject constructor(
                 )
             )
         )
+    }
+
+    /**
+     * Trash entries of two manifests. The newer manifest wins, but an entry only the older one has
+     * is kept when it was put in the trash after the newer manifest was written (the newer one
+     * simply had not seen it yet). An entry older than the newer manifest that it does not list
+     * was restored or deleted there.
+     */
+    private fun mergeTrashMaps(older: Map<String, Long>, newer: Map<String, Long>, newerUpdatedAtSec: Long): MutableMap<String, Long> {
+        val out = newer.toMutableMap()
+        val newerMs = newerUpdatedAtSec * 1000L
+        older.forEach { (key, trashedAtMs) ->
+            if (key !in out && trashedAtMs > newerMs) out[key] = trashedAtMs
+        }
+        return out
     }
 
     fun exportManifestToJson(): String = json.encodeToString(currentManifest)
@@ -826,8 +890,9 @@ class DriveRepository @Inject constructor(
         searchRequest.limit = 50
         
         telegramClient.send(searchRequest) { result ->
-            if (result is TdApi.Messages) {
-                val backups = result.messages.mapNotNull { msg ->
+            val foundMessages = searchResultMessages(result)?.first
+            if (foundMessages != null) {
+                val backups = foundMessages.mapNotNull { msg ->
                     val content = msg.content
                     if (content is TdApi.MessageText && content.text.text.startsWith(MANIFEST_BACKUP_PREFIX)) {
                         val text = content.text.text
@@ -1175,29 +1240,58 @@ class DriveRepository @Inject constructor(
     private fun saveCloudManifest() {
         saveLocalManifest()
         if (savedMessagesChatId == 0L) return
-        val manifestJson = json.encodeToString(currentManifest)
-        val text = "$MANIFEST_PREFIX\n\n$manifestJson"
-        val formatted = TdApi.FormattedText(text, emptyArray())
-        
-        if (manifestMessageId != 0L) {
-            telegramClient.send(TdApi.EditMessageText(savedMessagesChatId, manifestMessageId, null, TdApi.InputMessageText(formatted, null, true))) { result ->
-                if (result is TdApi.Error && !result.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true)) {
-                    telegramClient.send(TdApi.SendMessage(savedMessagesChatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true))) { sendRes ->
-                        if (sendRes is TdApi.Message) {
-                            manifestMessageId = sendRes.id
-                            saveLocalManifest()
-                        }
-                    }
+        if (!cloudManifestLoaded) {
+            // Never write before the cloud manifest was read: an empty or partial manifest from a
+            // fresh install would replace folders and the trash kept in the cloud.
+            if (!saveAfterLoadPending) {
+                saveAfterLoadPending = true
+                fetchCloudManifest {
+                    saveAfterLoadPending = false
+                    if (cloudManifestLoaded) saveCloudManifest()
                 }
             }
-        } else {
-            telegramClient.send(TdApi.SendMessage(savedMessagesChatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true))) { result ->
-                if (result is TdApi.Message) {
-                    manifestMessageId = result.id
-                    saveLocalManifest()
-                }
-            }
+            return
         }
+        // Several changes in a row are written once.
+        cloudSaveJob?.cancel()
+        cloudSaveJob = scope.launch {
+            kotlinx.coroutines.delay(800L)
+            writeCloudManifestNow()
+        }
+    }
+
+    private suspend fun writeCloudManifestNow() {
+        val chatId = savedMessagesChatId
+        if (chatId == 0L) return
+        val manifestJson = synchronized(currentManifest) { json.encodeToString(currentManifest) }
+        val text = "$MANIFEST_PREFIX\n\n$manifestJson"
+        if (text.length <= MAX_MANIFEST_TEXT) {
+            val formatted = TdApi.FormattedText(text, emptyArray())
+            if (manifestMessageId != 0L) {
+                val edited = sendTdSuspend(TdApi.EditMessageText(chatId, manifestMessageId, null, TdApi.InputMessageText(formatted, null, true)))
+                if (edited !is TdApi.Error || edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true)) return
+            }
+            val sent = sendTdSuspend(TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
+            if (sent is TdApi.Message) {
+                manifestMessageId = sent.id
+                saveLocalManifest()
+            }
+            return
+        }
+        // Too long for a text message (4096 characters): store it as a small file instead. Older
+        // manifest files are deleted the next time the manifest is read.
+        val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
+        dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 10 * 60_000L }?.forEach { it.delete() }
+        val file = File(dir, "$MANIFEST_FILE_PREFIX${System.currentTimeMillis()}.json")
+        runCatching { file.writeText(manifestJson) }.onFailure { return }
+        val content = TdApi.InputMessageDocument(
+            TdApi.InputFileLocal(file.absolutePath),
+            null,
+            true,
+            TdApi.FormattedText("$MANIFEST_PREFIX file", emptyArray())
+        )
+        val sent = sendTdSuspend(TdApi.SendMessage(chatId, null, null, null, null, content))
+        if (sent is TdApi.Error) Log.e("DriveRepo", "Manifest file upload failed: ${sent.message}")
     }
 
     private fun computeLogicalSize(files: List<DriveItemEntity>): Long {
@@ -1801,6 +1895,7 @@ class DriveRepository @Inject constructor(
     private fun mapMessageToEntity(chatId: Long, message: TdApi.Message): DriveItemEntity? {
         if (isGalleryBackupMessage(chatId, message)) return null
         if (isVaultMessage(message)) return null
+        if (isManifestFileMessage(message)) return null
         val isSecureFolder = currentManifest.secureFolderChatIds.contains(chatId)
         val content = message.content
         
