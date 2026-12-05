@@ -143,6 +143,7 @@ class GalleryTrashViewModel @Inject constructor(
     }
 
     suspend fun thumbnailPath(row: GalleryGridRow): String? = repository.thumbnailPath(row)
+    suspend fun currentFileId(row: GalleryGridRow): Int? = repository.currentFileId(row)
 
     /** How many of [items] have no copy on this phone right now (deleting them loses them for good). */
     suspend fun countWithoutPhoneCopy(items: List<GalleryTrashUi>): Int =
@@ -369,6 +370,7 @@ fun GalleryTrashScreen(onBack: () -> Unit, viewModel: GalleryTrashViewModel = hi
                 GalleryTile(
                     item = t.tile,
                     loadThumbnail = viewModel::thumbnailPath,
+                    resolveFileId = viewModel::currentFileId,
                     selectionMode = true,
                     isSelected = t.key in selected,
                     onClick = { viewModel.toggle(t.key) },
@@ -462,6 +464,7 @@ fun GalleryStoppedScreen(onBack: () -> Unit, viewModel: GalleryStoppedViewModel 
                 GalleryTile(
                     item = item,
                     loadThumbnail = { null },
+                    resolveFileId = { null },
                     selectionMode = true,
                     isSelected = item.key in selected,
                     onClick = { viewModel.toggle(item.key) },

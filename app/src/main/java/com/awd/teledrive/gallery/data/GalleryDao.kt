@@ -246,11 +246,28 @@ interface GalleryDao {
     @Query("UPDATE gallery_queue SET status = 'REMOVED', remoteChatId = 0, remoteMessageIds = NULL, updatedAt = :now WHERE sha256 = :sha")
     suspend fun markRemovedBySha(sha: String, now: Long)
 
-    @Query("UPDATE gallery_remote SET thumbnailPath = :path WHERE thumbnailFileId = :fileId")
-    suspend fun updateThumbnailPath(fileId: Int, path: String)
+    /*
+     * Telegram (TDLib) file ids are only valid while the app runs: after a restart the same number
+     * can mean another file. So ids and paths are always written for one message, never "by id".
+     */
 
-    @Query("UPDATE gallery_remote SET localPath = :path WHERE telegramFileId = :fileId")
-    suspend fun updateLocalPath(fileId: Int, path: String)
+    /** Fresh ids of one message's file and preview, read from the message in this app run. */
+    @Query(
+        """UPDATE gallery_remote SET telegramFileId = :fileId, thumbnailFileId = :thumbId,
+               thumbnailPath = :thumbPath, localPath = :localPath
+           WHERE chatId = :chatId AND messageId = :messageId"""
+    )
+    suspend fun updateFileIds(chatId: Long, messageId: Long, fileId: Int, thumbId: Int?, thumbPath: String?, localPath: String?)
+
+    @Query("UPDATE gallery_remote SET thumbnailPath = :path WHERE chatId = :chatId AND messageId = :messageId")
+    suspend fun updateThumbnailPath(chatId: Long, messageId: Long, path: String)
+
+    @Query("UPDATE gallery_remote SET localPath = :path WHERE chatId = :chatId AND messageId = :messageId")
+    suspend fun updateLocalPath(chatId: Long, messageId: Long, path: String)
+
+    /** 3.9.9: forgets paths that older versions may have stored for the wrong file. */
+    @Query("UPDATE gallery_remote SET thumbnailPath = NULL, localPath = NULL")
+    suspend fun forgetAllPaths()
 
     /**
      * Completed Gallery items: single files, and split files only when every part arrived

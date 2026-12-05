@@ -4,17 +4,21 @@
 
 # TeleNest
 
-**A Native, Privacy-First Unlimited Cloud Drive for Android Powered by Telegram MTProto & TDLib**
+**Your Telegram account as a private, unlimited cloud drive, photo backup and encrypted vault for Android.**
 
 [![Latest Release](https://img.shields.io/github/v/release/hasibullakhan/TeleNest?style=for-the-badge&logo=github&color=0088CC)](https://github.com/hasibullakhan/TeleNest/releases/latest)
 [![Download APK](https://img.shields.io/badge/Download-APK-24A1DE?style=for-the-badge&logo=android&logoColor=white)](https://github.com/hasibullakhan/TeleNest/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Android%207.0%2B%20(API%2024%2B)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
+[![Platform](https://img.shields.io/badge/Android-7.0%2B%20(API%2024)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose%20M3-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
-[![Encryption](https://img.shields.io/badge/Security-AES--256--GCM%20%7C%20PBKDF2%20%7C%20Android%20Keystore-E11D48?style=for-the-badge&logo=shield&logoColor=white)](https://github.com/hasibullakhan/TeleNest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
-[**Download Latest APK**](https://github.com/hasibullakhan/TeleNest/releases/latest) • [**Full Feature Guide**](#-detailed-features--capabilities) • [**Report a Bug**](https://github.com/hasibullakhan/TeleNest/issues) • [**Request a Feature**](https://github.com/hasibullakhan/TeleNest/issues) • [**Author Profile**](https://www.facebook.com/HasibullaKhanHK)
+[**Download**](https://github.com/hasibullakhan/TeleNest/releases/latest) •
+[**Features**](#-features) •
+[**Privacy & security**](#-privacy--security) •
+[**Limitations**](#-honest-limitations) •
+[**Build from source**](#-build-from-source) •
+[**Report a bug**](https://github.com/hasibullakhan/TeleNest/issues)
 
 </div>
 
@@ -22,325 +26,182 @@
 
 ## 📖 Overview
 
-**TeleNest** is an open-source, modern Android cloud drive application that turns your Telegram account into an organized, high-speed, and truly unlimited personal cloud workspace. It merges the familiar interface and file organization of **Google Drive** and **MEGA** with the speed, stability, and zero-cost cloud infrastructure of Telegram.
+**TeleNest** is an open-source Android app that turns your own Telegram account into an organised cloud workspace. It gives you three things in one app:
 
-Unlike third-party bots, web wrappers, or cloud middleman services that risk your privacy, TeleNest is a **100% native Android client**. It embeds the official **TDLib (Telegram Database Library)** native engine (`libtdjni.so`), establishing direct, encrypted **MTProto 2.0** connections from your device straight to Telegram's cloud servers. Your phone number, two-factor authentication credentials, encryption keys, and files **never** pass through any third-party intermediary server.
+| | What it is | Where the files live |
+|:--|:--|:--|
+| 📁 **Drive** | A Google Drive-style file manager with folders, search, starred items and a trash | Your Saved Messages and private TeleNest channels |
+| 🖼️ **Gallery** | Automatic backup of your phone's photos and videos, in their original quality | Your Saved Messages (or a private "TeleNest Gallery" channel) |
+| 🔐 **Vault** | A password-protected, end-to-end encrypted space for private files | Your Saved Messages, encrypted before upload |
 
----
+TeleNest is a **native client**: it uses the official **TDLib** library to talk to Telegram directly over MTProto. There is no TeleNest server between your phone and Telegram. Your login, your files and your keys never pass through a third party.
 
-## What's new in TeleNest (v3.5.0)
-
-- Refreshed light and dark themes, a cleaner drive header, and a Transfers screen with separate Uploads and Downloads views.
-- File preparation and batch submission run off the Android UI thread. Preparation shows progress, reports unreadable files, and can be cancelled.
-- Vault exports verify decryption before replacing the destination. Biometric lockout opens the password prompt.
-
-## ✨ Feature Highlights at a Glance
-
-| Feature Category | Highlights |
-| :--- | :--- |
-| ☁️ **Cloud Storage** | 100% Free, Unlimited Storage, No Subscription, Original File Quality, Auto-Split for >2GB Files |
-| 📁 **Drive Experience** | Unlimited Nested Folders, 24 Custom Colors, Grid & List Layouts, Scroll State Memory, Home Screen Pinning |
-| 🔒 **Privacy & Vault** | Client-Side Vault Encryption (AES-256-GCM + PBKDF2), Android Keystore-bound Biometric Unlock, Argon2id Master Password, Encrypted Settings |
-| ⚡ **Transfer Engine** | Native Foreground Service, Pause/Resume/Cancel, Byte-accurate Progress Gauges |
-| 🖼️ **Gallery Backup** | Original photos & videos to your Telegram, SHA-256 checked restore, capture dates kept, never deletes phone files |
-| 🎬 **Built-in Media** | Media3 (ExoPlayer) Video & Audio Playback, Photo Viewer with Pinch-to-Zoom, PDF Reader, Text Viewer, APK Installer |
-| 🔍 **Search & Sorting** | Real-time Search, Smart Filter Chips (Photos, Videos, Audio, Docs, APKs), Multi-attribute Sorting |
-| 🗑️ **Recycle Bin** | 30-Day Trash Grace Period, One-Tap Exact Path Restoration, Permanent Deletion |
-| 💾 **Offline Vault** | Permanent Cache-Immune Offline Storage, Granular Cache Cleaner & Storage Analyzer |
-| 🎨 **Design & Themes** | Material Design 3, Pure Black AMOLED (#000000), 14+ Accent Color Palettes, Adaptive Sizing |
-| 👥 **Multi-Account** | Google Drive-Style Multi-Account Login, 1-Tap Instant Account Switching, 100% Isolated Databases & Sessions |
-| 🔄 **In-App Updater** | Direct GitHub Releases Integration, In-App Progress Bar & One-Tap APK Installation |
-| 🌐 **Localization** | 11 Fully Supported Languages with Dynamic In-App Language Switching |
+Storage is whatever your Telegram account gives you: Telegram does not charge for cloud storage, and files are kept as long as your account exists.
 
 ---
 
-## 🚀 Detailed Features & Capabilities
+## ⬇️ Install
 
-### 📁 1. Google Drive-Inspired File & Folder Hierarchy
-- **Unlimited Nested Subdirectories:** Create nested folders inside folders to any depth. Supports both **Virtual Folders** (tracked through a synchronized cloud manifest JSON in your Telegram Saved Messages) and **Channel Folders** (dedicated private Telegram channels per root workspace).
-- **24-Color Custom Folder Palette:** Color-code any directory with 24 Google Drive-inspired colors (Sapphire, Emerald, Crimson, Amber, Amethyst, etc.) for instant visual navigation. Folder colors are synchronized with the cloud manifest.
-- **Dual Responsive Layout Modes:**
-  - **Grid View:** Adaptive Material 3 cards showcasing folder accent colors, live recursive metrics (`X files • Y MB`), and high-resolution thumbnail previews for images and videos.
-  - **List View:** High-density, space-efficient rows displaying file format badges, exact byte sizes, upload timestamps, and quick action menus.
-- **Folder Navigation State & Scroll Memory:** Preserves the exact scroll position when opening any folder and navigating back. No erratic auto-scrolling or lost list states.
-- **Pin Folders to Android Home Screen:** Uses Android `ShortcutManager` to create direct launcher shortcuts for frequently accessed folders. Tapping a pinned shortcut launches TeleNest directly inside that directory.
-- **Interactive Move & Copy Engine:** A bottom sheet browser lets you navigate up and down your full folder tree, create new destination subdirectories on the fly, and recursively relocate files and folders across virtual and channel workspaces.
-- **Accurate Filename & Extension Preservation:** Leverages Android SAF and MediaStore resolution to ensure original file names, special characters, and extensions are preserved during uploads.
+1. Open the [latest release](https://github.com/hasibullakhan/TeleNest/releases/latest) and download `TeleNest-vX.Y.Z.apk`.
+2. Open the file on your phone and allow "Install unknown apps" for your browser or file manager when Android asks.
+3. Sign in with your phone number and the code Telegram sends you (2-step verification passwords are supported).
+
+**Updates:** TeleNest checks GitHub for a newer release when it starts and offers **Update Now**. Updates install over the existing app; your sign-in and files stay.
+
+> Requirements: Android 7.0 (API 24) or newer, 64-bit (`arm64-v8a`) phone.
 
 ---
 
-### ☁️ 2. Unlimited Telegram Cloud Infrastructure
-- **Truly Unlimited & Free Cloud Storage:** Store terabytes of photos, documents, videos, backups, and archives using Telegram's enterprise-grade MTProto server network without recurring fees.
-- **Zero Compression / Original Quality:** Every file is transmitted as a raw binary document (`TdApi.InputMessageDocument`), preserving 100% lossless fidelity, EXIF metadata, RAW photo details, and uncompressed 4K bitrates.
-- **Large File Splitting & Seamless Merging (>2GB):** Automatically splits files larger than Telegram's per-message upload cap (2 GB for standard accounts, 4 GB for Telegram Premium) into numbered binary parts with verification checksums, reassembling them into the exact original file upon download.
-- **Direct MTProto 2.0 Client:** Zero proxy servers, zero third-party bots. All network packets travel directly between your phone and Telegram's official data centers via native C++ TDLib bindings.
+## ✨ Features
+
+### 📁 Drive: a full file manager on Telegram
+
+- **Folders without limits:** nested folders to any depth. *Virtual folders* are tracked in a small cloud manifest in your Saved Messages; *channel folders* are private Telegram channels. Both look the same in the app.
+- **Upload anything:** every file is sent as a document, so photos and videos keep their original quality and metadata (no Telegram compression).
+- **Large files:** files over Telegram's 2 GB per-file limit are split into parts on upload and joined again on download.
+- **Grid and list views**, folder colours, file-type icons and thumbnails, scroll position kept when you go back.
+- **Search, filter and sort:** instant search, filter chips (photos, videos, audio, documents, APKs) and a sort menu (name, date, size, both directions).
+- **Move, copy, rename, share, star** files and folders; a folder picker lets you create the destination on the way.
+- **Trash:** deleted Drive items go to a trash first and can be restored.
+- **Available offline:** keep chosen files in the app's private storage, safe from cache cleaning.
+- **Home-screen shortcuts** for folders you open often.
+- **Only TeleNest files are shown:** your normal Telegram chats, media and channels stay out of the Drive and are never deleted by TeleNest.
+- **Encrypted uploads (optional):** a file can be encrypted before upload; such files show a lock badge and open only inside TeleNest.
+
+### 🖼️ Gallery: automatic photo & video backup
+
+- **Byte-for-byte originals:** photos and videos are uploaded as untouched documents, including their location data (TeleNest asks for Android's media-location permission for this; it never reads the location itself).
+- **Verified:** each file's SHA-256 is computed on the phone and stored with the backup. A file counts as backed up only when Telegram has every part; a restore is kept only when its SHA-256 and size match.
+- **Your choice of folders:** Camera only, chosen folders, or every folder on the phone; photos and/or videos; optionally only new photos from now on.
+- **Network and battery rules:** Wi-Fi only, Wi-Fi + mobile data, or mobile data only; optionally only while charging. Runs in the background with a progress notification.
+- **Where backups go:** Saved Messages (default) or a private "TeleNest Gallery" channel. Changing it later only affects new uploads; both places are always read.
+- **Timeline grid:** cloud backups and phone photos that are not backed up yet, in one grid sorted by the real capture date (EXIF / video date, else the file date), with "not backed up yet" badges.
+- **Full-screen viewer:** swipe, pinch/double-tap zoom, inline video player, file details (date taken, camera, phone and folder it came from).
+- **Select several items** to delete, copy to a Drive folder, or save back to the phone (`Download/TeleNest`, with the original date).
+- **Gallery trash (30 days):** deleting in TeleNest hides the item at once and keeps it in the Gallery trash; its cloud backup is deleted after 30 days, or right away with **Delete now** / **Empty trash**. **Restore** brings it back. The trash is kept on this phone only.
+- **Phone files are never deleted.** Items you delete in TeleNest are not backed up again; they are listed under *Gallery backup settings › Backup stopped*, where **Back up again** turns them back on.
+- **Deleting on the phone keeps the backup:** when a photo is deleted on the phone (or moved to the phone's own trash), TeleNest notices within seconds and keeps showing the cloud copy.
+- **Status you can read:** current phase, speed, time left, and a "Status details" section that explains why a backup is waiting or stopped.
+
+### 🔐 Vault: end-to-end encrypted private space
+
+- **Real end-to-end encryption:** a random 256-bit vault key encrypts every file on the phone (AES-256-GCM in 1 MiB chunks, tampering and truncation are detected) before upload. File and folder names are encrypted too.
+- **Password + recovery code:** the vault key is locked by your password (Argon2id, PBKDF2 as fallback) and by a 25-character recovery code shown once at setup. Neither is stored anywhere. Save the code: without the password *and* the code, nobody (including the developer) can open the vault.
+- **Fingerprint shortcut** (hardware-backed Android Keystore key), **brute-force delays** after wrong passwords, **intruder photo** (front camera) after repeated wrong tries.
+- **Auto-lock** after 1 minute in the background and when you leave; screenshots are blocked while the vault is open.
+- File-manager interface with folders, sorting, an encrypted thumbnail cache, a full-screen viewer, 3 parallel uploads with progress, and a 30-day vault trash.
+- Files up to 8 GB (split into encrypted parts).
+
+### 🎬 Viewers and players
+
+- One shared full-screen viewer for photos and videos (Drive, Gallery and Vault): swipe between items, pinch and double-tap zoom, inline **Media3 / ExoPlayer** video.
+- **PDF viewer** (Android `PdfRenderer`), **text viewer**, audio playback, and "Open with" for anything else; APKs open in Android's installer.
+- Sharp grid thumbnails: TeleNest makes a small, sharp preview from the original when Telegram's own thumbnail is too small.
+
+### 👥 Accounts, app lock and settings
+
+- **Several Telegram accounts** with one-tap switching. Each account has its own TDLib session and its own local databases; nothing mixes between accounts. Removing an account also removes its local data.
+- **App lock** with the phone's own screen lock (fingerprint, face, PIN or pattern); re-locks after 30 s to 10 min in the background (you choose). Off until you turn it on.
+- **Cloud usage** for Drive, Gallery and Vault, a cache analyser and a cache size limit.
+- **Material 3 design** with light, dark and system themes and a choice of accent colours; edge-to-edge layout that stays above the keyboard.
+- **11 languages:** English, বাংলা, हिन्दी, Español, Français, العربية, Português, Русский, اردو, Deutsch, 中文, switchable inside the app.
+- **In-app feedback** with optional screenshots (see privacy below).
 
 ---
 
-### 🔒 3. Zero-Knowledge Client-Side Encryption & Secure Vault
-- **Client-Side File Encryption:** Files placed in your **Secure Vault** are encrypted on your device with **AES-256-GCM** (`javax.crypto`) before they are uploaded. The key is derived from your master password with **PBKDF2-HMAC-SHA256 (250,000 iterations)**, and the file header is authenticated. Files written by older versions (10,000 iterations) are still read correctly. Telegram stores only the encrypted blob.
-- **Master Password:** Stored only as an **Argon2id** hash (64 MB, 2 passes) for verification. A convenience copy lives inside `EncryptedSharedPreferences` (Android Keystore-backed AES-256) so the vault can unlock via biometrics.
-- **Encrypted Settings:** Preferences, API credentials and master-password data are kept in `EncryptedSharedPreferences`. The local Room cache holds only file/folder index metadata and is *not* encrypted (see Roadmap).
-- **Biometric Unlock Bound to the Android Keystore:** Fingerprint / face unlock uses a hardware-backed AES key that requires a fresh biometric authentication for every use (`BiometricPrompt` + `CryptoObject`). The key is invalidated automatically if a new fingerprint or face is enrolled, after which the master password is required once to re-enable biometrics.
-- **Auto-Lock:** When the app has been in the background for more than 30 seconds, it locks and asks for the master password or biometrics again.
+## 🛡️ Privacy & security
+
+- **No TeleNest server.** The app talks only to Telegram's servers (through TDLib), to GitHub (to check for updates) and, only when you send feedback, to the feedback database.
+- **No ads, no analytics, no tracking SDKs.**
+- **Feedback:** what you type in *Send feedback* (and any screenshots you attach) is stored in the developer's Supabase project. The app can only add feedback there; it cannot read anyone's feedback back.
+- **Your Telegram session stays on your phone.** Android cloud backup and device-to-device transfer are turned off for TeleNest, so after moving to a new phone you simply sign in again.
+- **Open source:** every line is in this repository.
 
 ---
 
-### ⚡ 4. Transfer Engine & Background Auto-Backup
-- **Foreground Transfer Service:** Heavy multi-file uploads and downloads run reliably through an Android Foreground Service equipped with persistent status bar notifications, live transfer speed gauges, and byte-level progress bars.
-- **Pause, Resume & Cancel Controls:** Pause any active transfer, resume interrupted downloads without losing progress, or cancel individual transfers.
-- **Dedicated Transfer Center:** Centralized screen inside the navigation drawer showing **Active**, **Completed**, and **Failed** transfers, complete with retry actions and clear options.
-- **Cloud Metadata Backup & History:** Automatically mirrors your virtual folder trees, starred lists, and color manifests to the cloud, allowing one-tap restoration on new devices.
+## ⚠️ Honest limitations
+
+We prefer you know these before you rely on TeleNest:
+
+- **Your data is as safe as your Telegram account.** Anyone who gets into your Telegram account can see Drive and Gallery files (only the Vault is end-to-end encrypted). Turn on Telegram's 2-step verification.
+- **Drive's optional encryption and the old hidden "Secure Storage" use a key that is the same in every TeleNest install** (unless you set your own password in an older version). Treat them as "hidden from the Telegram app", not as strong protection. Use the **Vault** for anything truly private.
+- The local cache databases on the phone are not encrypted.
+- The Gallery trash is per phone: another phone signed in to the same account still shows the item until it is deleted from the cloud.
+- A first Gallery backup of a large library can take a long time (Android limits background work), and restoring many files runs while the screen is open.
+- Vault uploads are in-memory: if Android closes the app during an upload, start it again. Vault downloads cannot resume.
+- 32-bit-only phones are not supported yet.
+- Not available yet: picture-in-picture, video gestures and speed control, background audio with lock-screen controls.
 
 ---
 
-### 🖼️ 5. Gallery Backup (photos & videos)
-Backs up the phone's photos and videos to your own Telegram account (Saved Messages by default, or a private "TeleNest Gallery" channel):
-- **Original files, byte for byte:** sent as documents, never re-compressed. Each file's SHA-256 is computed on the phone and stored with it; a restore is only kept when the SHA-256 and size match.
-- **Marked as backed up only when Telegram confirms it:** files over 2 GB are split into parts and count as backed up only when every part arrived.
-- **One-way and safe:** Gallery Backup never deletes or changes anything on the phone. If a backup message is deleted outside TeleNest, the item is uploaded again.
-- **Delete with a 30-day trash:** deleting in TeleNest's Gallery hides the item at once and puts it in the Gallery trash (kept on this phone only); its cloud backup is deleted after 30 days, or right away with "Delete now". Phone files are never deleted, and deleted items are not backed up again unless you pick "Back up again" in Gallery settings › Backup stopped.
-- **Phone deletes keep the backup:** a photo deleted on the phone (or moved to the phone's trash) leaves the phone section of the grid within seconds; its cloud backup stays.
-- **Dates:** the timeline uses the EXIF / video capture date, else the phone's capture date, else the file date. Restored files get that date in the phone's media library (Android 10+: `DATE_TAKEN`; older: file time).
-- **Conditions:** Wi-Fi only / Wi-Fi + mobile / mobile only, charging only, chosen folders, photos and/or videos, "only new from now".
-- **Limits:** the first backup of a big library can take days (Android limits long background work); restore runs while the screen is open. Folder Sync (two-way / mirror folder pairs) was removed in 3.9.7-beta.
-
----
-
-### 🚀 6. High-Speed 60fps/120fps Performance Architecture (v3.4.0)
-- **Indexed SQLite + Write-Ahead Logging (WAL):** 12 composite and secondary Room indexes on `drive_items` and `transfers` with `WRITE_AHEAD_LOGGING` enabled so background sync writes never block UI reads.
-- **Batched Thumbnail & File Path Pipeline:** Coalesces high-frequency TDLib file/thumbnail callbacks into single database transactions (`180ms` window), eliminating recomposition storms when loading large media folders.
-- **Instant Folder Navigation & Smart Cooldown Cache:** Serves folder contents immediately from indexed Room cache with zero artificial delay while refreshing cloud changes silently in the background.
-- **Tuned Coil Image & Video Frame Engine:** Configured with a 25% RAM `MemoryCache`, 250 MB `DiskCache`, `RGB_565` bitmap decoding, `Precision.INEXACT` thumbnail sizing, and bounded 4-thread parallel frame decoding.
-- **Off-Main-Thread Chronological Media Grouping:** Pre-computes Google Photos-style date sections on `Dispatchers.Default` reusing a single `Calendar` instance for instant tab switching.
-
----
-
-### 🎬 6. Built-in Media Players & Document Viewers
-- **ExoPlayer Video & Audio Playback (AndroidX Media3):** Stream videos and play audio files directly from Telegram's cloud with the standard Media3 player controls, or hand a file to another app via "Open with".
-- **Pinch-to-Zoom Image Gallery:** High-performance photo viewer powered by **Coil** with multi-touch zoom, pan gestures and instant sharing.
-- **Native PDF Document Viewer:** Multi-page PDF rendering directly inside the app (Android `PdfRenderer`) with pinch-to-zoom.
-- **Text File Viewer:** Plain-text viewer for code, logs, Markdown, JSON, and text files.
-- **APK Installer:** Opens downloaded APK files with Android's system package installer.
-
----
-
-### 🔍 6. Smart Search, Categorization & Filtering
-- **Real-Time Instant Search:** Rapidly search through thousands of cloud files and directories by keyword, filename, or extension with instant UI updates.
-- **Category Filter Chips:** Instant one-tap filtering in any folder or global media tab:
-  - 🖼️ **Photos:** JPEG, PNG, WEBP, GIF, RAW, SVG
-  - 🎥 **Videos:** MP4, MKV, AVI, MOV, WEBM
-  - 🎵 **Audio:** MP3, FLAC, WAV, AAC, OGG, M4A
-  - 📄 **Documents:** PDF, DOCX, XLSX, PPTX, TXT, EPUB
-  - 📦 **APKs:** Android Application Packages
-- **Dual Directional & Attribute Sorting:**
-  - Sort by **Name** (A–Z / Z–A)
-  - Sort by **Date Modified** (Newest / Oldest)
-  - Sort by **File Size** (Largest / Smallest)
-  - Tactile, elevated sort direction and menu buttons for swift switching.
-- **Dedicated Media Tab & Starred Workspace:**
-  - **Media Tab:** Aggregates all cloud photos and videos into an infinite chronological gallery.
-  - **Starred Tab:** Quick access to bookmarked critical files and folders across all workspaces.
-
----
-
-### 🗑️ 7. 30-Day Recycle Bin (Trash & Restore Engine)
-- **Soft-Delete Safety Net:** Accidental file or folder deletions are moved to the Trash rather than permanently purged.
-- **30-Day Grace Period:** Items remain in the Recycle Bin for 30 days with live countdown days indicators before automated permanent deletion.
-- **One-Tap Exact Restoration:** Restores any file or nested folder tree back to its original parent channel or virtual folder path.
-- **Permanent Destruction:** Permanently delete specific sensitive files or empty the entire trash bin with a single tap.
-
----
-
-### 💾 8. Available Offline & Cache Management
-- **Permanent Offline Vault:** Mark important files as **Available Offline**. These files are saved to protected internal app storage (`filesDir/offline_files`) and are completely immune to cache clearing or network outages.
-- **Granular Storage Analyzer:** Visual pie charts and breakdown meters showing **Cloud Usage** vs. **Local Device Usage**.
-- **Custom Cache Policies:** Set maximum cache size thresholds (e.g., 500 MB, 2 GB, 10 GB, Unlimited) and automatically prune cached files older than 7, 30, or 90 days.
-
----
-
-### 🎨 9. Material Design 3 & Pure Black AMOLED Theme
-- **Google Material Design 3 (M3):** Follows modern M3 design standards with dynamic tonal elevation, fluid animations, and responsive components.
-- **Pure Black AMOLED Mode (`#000000`):** Features true black backgrounds optimized for OLED/AMOLED screens, delivering maximum contrast and significant battery savings.
-- **14+ Material 3 Accent Themes:** Choose from an extensive palette of primary theme colors (Ocean Blue, Teal, Emerald Green, Indigo, Amber, Sunset Orange, Ruby Red, etc.).
-- **3-Way Theme Mode:** Seamlessly toggle between **Light**, **Dark**, and **Use System Default**.
-- **Dynamic Adaptive Layouts:** Optimized for compact phones, large screens, foldables, and tablets.
-
----
-
-### 🔄 10. Direct In-App Auto-Updater
-- **GitHub Releases Integration:** Built-in repository update engine that queries the GitHub Releases API (`api.github.com/repos/hasibullakhan/TeleNest/releases/latest`).
-- **One-Tap Update Flow:** Displays changelog notes, version numbers, and file sizes directly in-app.
-- **Native Package Installer:** Downloads the release APK into secure cache and invokes Android's `PackageInstaller` for a frictionless update experience without requiring manual browser downloads.
-
----
-
-### 🌐 11. Multi-Language Internationalization (11 Languages)
-TeleNest is localized into 11 languages, switchable on-the-fly without restarting:
-1. 🇺🇸 **English** (`en`)
-2. 🇧🇩 **বাংলা — Bengali** (`bn`)
-3. 🇮🇳 **हिन्दी — Hindi** (`hi`)
-4. 🇪🇸 **Español — Spanish** (`es`)
-5. 🇫🇷 **Français — French** (`fr`)
-6. 🇸🇦 **العربية — Arabic** (`ar`)
-7. 🇧🇷 **Português — Portuguese** (`pt`)
-8. 🇷🇺 **Русский — Russian** (`ru`)
-9. 🇵🇰 **اردو — Urdu** (`ur`)
-10. 🇩🇪 **Deutsch — German** (`de`)
-11. 🇨🇳 **中文 — Chinese** (`zh`)
-
----
-
-### 👥 12. Google Drive-Style Multi-Account & Instant Account Switcher
-- **Log In to Multiple Telegram Accounts:** Sign in to 2, 3, 5, or more Telegram accounts simultaneously without ever logging out of your primary account.
-- **1-Tap Instant Account Switching:** Switch between your saved Telegram accounts directly from the **Profile Screen** (`Telegram Accounts` switcher card) with a single tap, just like switching Gmail accounts in Google Drive.
-- **100% Per-Account Data & Session Isolation:**
-  - **Dedicated TDLib Session Slots:** Each account runs in its own isolated native TDLib directory (`tdlib` vs `tdlib_slot_<id>`).
-  - **Per-Account Room Databases (not encrypted):** Managed dynamically by `AccountDatabaseManager` (`teledrive.db` vs `teledrive_slot_<id>.db`) using reactive `flatMapLatest` Flow switching so files, folders, thumbnails, starred items, and trash never mix across accounts.
-  - **Scoped Cloud Manifests:** Virtual folders, folder colors, and cloud manifests are strictly isolated per account slot.
-- **Seamless Account Management:** Pre-fills your saved Telegram API ID & API Hash when adding a new account, includes a `"Back to Previous Account"` option during login, and automatically switches to the next active account if you log out of the current one.
-
----
-
-## 🏗️ Technical Architecture & Under the Hood
-
-TeleNest follows Google's recommended **Clean Architecture** and **Modern Android Architecture (MVI / MVVM)** patterns:
+## 🏗️ Architecture
 
 ```text
-┌────────────────────────────────────────────────────────────────────────┐
-│                        Jetpack Compose UI Layer                        │
-│   Material 3 • Adaptive Screens • Navigation • StateFlow ViewModels    │
-└───────────────────────────────────┬────────────────────────────────────┘
-                                    │
-┌───────────────────────────────────▼────────────────────────────────────┐
-│                       Domain & Use Cases Layer                         │
-│   DriveRepository • AuthRepository • TransferManager • CryptoManager   │
-└─────────┬─────────────────────────┬──────────────────────────┬─────────┘
-          │                         │                          │
-┌─────────▼──────────┐   ┌──────────▼──────────┐   ┌───────────▼─────────┐
-│    TDLib Native    │   │  Room + Encrypted   │   │  Background Engine  │
-│   libtdjni (C++)   │   │   Room + Keystore   │   │   TransferService   │
-│   MTProto 2.0 RPC  │   │  AES-GCM + Argon2   │   │ WorkManager Backup  │
-└─────────┬──────────┘   └─────────────────────┘   └─────────────────────┘
-          │
-┌─────────▼──────────────────────────────────────────────────────────────┐
-│                    Telegram Cloud (MTProto Servers)                    │
-│      Saved Messages • Private Cloud Channels • JSON Manifest Sync      │
-└────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│ Jetpack Compose UI (Material 3)  ·  ViewModels + StateFlow  ·  Hilt  │
+└───────────────┬──────────────────────┬───────────────────┬───────────┘
+                │                      │                   │
+       ┌────────▼────────┐   ┌─────────▼────────┐   ┌──────▼─────────┐
+       │  Drive          │   │  Gallery backup  │   │  Vault         │
+       │  DriveRepository│   │  engine + worker │   │  crypto + cloud│
+       └────────┬────────┘   └─────────┬────────┘   └──────┬─────────┘
+                │   Room (per account) · WorkManager · Keystore         │
+                └──────────────────────┬───────────────────┘
+                              ┌────────▼────────┐
+                              │ TDLib (MTProto) │
+                              └────────┬────────┘
+                                       ▼
+                 Telegram cloud: Saved Messages · private channels
 ```
 
-### Key Libraries & Tech Stack
-
-| Technology | Purpose |
-| :--- | :--- |
-| **Kotlin 2.0** | Core programming language with Coroutines and Flow |
-| **Jetpack Compose (M3)** | Declarative UI framework with Material You dynamic color system |
-| **TDLib (Telegram Database Library)** | Native C++ library for direct MTProto 2.0 communication |
-| **Room (SQLite, WAL)** | Local cache for file and folder metadata |
-| **`javax.crypto` + Android Keystore** | AES-256-GCM vault encryption, PBKDF2 key derivation, biometric-bound keys |
-| **Argon2 (`argon2kt`)** | Memory-hard hashing of the master password |
-| **AndroidX Media3 (ExoPlayer)** | Video streaming and background audio playback engine |
-| **Coil** | Asynchronous image loading, thumbnail caching, and SVG rendering |
-| **AndroidX WorkManager** | Periodic background media and camera backup |
-| **Dagger Hilt** | Dependency injection framework |
-| **Kotlinx Serialization** | High-performance JSON serialization for cloud manifests |
+| Technology | Used for |
+|:--|:--|
+| Kotlin 2.1, Coroutines, Flow | App code |
+| Jetpack Compose, Material 3 | User interface |
+| TDLib (`tdlibx`) | Direct Telegram connection |
+| Room (SQLite, WAL) | Per-account local index and queues |
+| WorkManager + foreground services | Background Gallery backup and transfers |
+| `javax.crypto`, Android Keystore, Argon2 (`argon2kt`) | Vault and file encryption, biometric keys |
+| AndroidX Media3 (ExoPlayer) | Video and audio playback |
+| CameraX | Vault intruder photo |
+| Coil | Images and thumbnails |
+| Hilt | Dependency injection |
 
 ---
 
-## 📊 Comparison: TeleNest vs. Alternatives
+## 🛠️ Build from source
 
-| Feature | TeleNest | Google Drive | Telegram Saved Messages | Web-Based Telegram Bots |
-| :--- | :---: | :---: | :---: | :---: |
-| **Storage Cap** | **Unlimited** | 15 GB Free | Unlimited | Account Bound |
-| **Subscription Cost** | **100% Free** | Monthly Fee | Free | Often Paid / Ad-Supported |
-| **Folder Hierarchy** | **Full Nested Folders** | Full Nested Folders | Flat Chat Stream | Limited / Flat |
-| **Client-Side Encryption** | **Yes (AES-GCM + PBKDF2)** | No (Google has keys) | No | Rarely |
-| **Direct MTProto Connection** | **Yes (Direct to Telegram)** | N/A | Yes | **No (Relies on 3rd-party servers)** |
-| **Color Coding** | **24 Folder Colors** | Yes | No | No |
-| **Recycle Bin (Trash)** | **Yes (30-day restore)** | Yes | No (Instant delete) | No |
-| **Integrated Video/Audio Player** | **Yes (Media3 ExoPlayer)** | Basic | Basic | Web Player |
-| **Offline Vault** | **Yes (Cache-Immune)** | Yes | Cache Only | No |
+**Requirements:** Android Studio (recent), JDK 17 or 21, Android SDK 36, Gradle 9.3.1 (the repo has no `gradlew`; use an installed Gradle or Android Studio).
 
----
+```bash
+git clone https://github.com/hasibullakhan/TeleNest.git
+cd TeleNest
 
-## 🛠️ Building & Compiling from Source
+# one-time debug signing key (git-ignored)
+keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey \
+  -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 
-### Prerequisites
-- **Android Studio** Ladybug (2024.2.1) or newer
-- **JDK 17** or **JDK 21**
-- **Android SDK** API 36 (`compileSdk = 36`, `minSdk = 24`)
-- **Gradle 9.3.1** (the repo has no `gradlew` yet, so use an installed Gradle or let Android Studio manage it)
-- **Git**
+gradle assembleDebug          # APK: app/build/outputs/apk/debug/app-debug.apk
+gradle :app:testDebugUnitTest # unit tests
+```
 
-### Step-by-Step Instructions
-
-1. **Clone the Repository:**
-   ```bash
-   git clone https://github.com/hasibullakhan/TeleNest.git
-   cd TeleNest
-   ```
-
-2. **Telegram API credentials:** Create an app at [my.telegram.org](https://my.telegram.org) → *API development tools* to get your `api_id` and `api_hash`. You type them into the app's login screen. Nothing needs to be edited in the source.
-
-3. **Debug signing key (one time):** `app/build.gradle.kts` expects `debug.keystore` in the project root (it is git-ignored). Create it with:
-   ```bash
-   keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey \
-     -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-   ```
-
-4. **Build the Debug APK:**
-   ```bash
-   gradle assembleDebug
-   ```
-   The APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
-
-5. **Install onto Device via ADB:**
-   ```bash
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
-   ```
+Telegram API credentials are built in for normal use; developers can also get their own at [my.telegram.org](https://my.telegram.org).
 
 ---
 
-## 🚢 Releases & Automatic Updates
+## 🚢 Releases
 
-- Pushing a change to `app/build.gradle.kts` on `main` (a new `versionName`) triggers the **Build & Release APK** workflow. It builds a release APK, signs it with the project key stored in **GitHub Actions Secrets** (`KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`; the key is never committed) and publishes a GitHub Release.
-- Installed apps check `releases/latest` on start-up and offer **Update Now** when the tag is newer than their version. Android only accepts an update signed with the same key and a higher `versionCode`.
 - Every push and pull request runs **Build & Test Check** (compile + unit tests).
+- A version change in `app/build.gradle.kts` on `main` runs **Build & Release APK**: the APK is built, signed with the project key from GitHub Actions secrets (never committed) and published as a GitHub Release.
+- Versions with a suffix such as `-beta` are published as pre-releases for testers; installed apps only update to normal releases.
 
 ---
 
-## 🧭 Roadmap (not implemented yet)
+## 👤 Author
 
-These ideas appeared in earlier documentation but are **not** in the app today:
-
-- Encrypted local database (SQLCipher) for the Room cache
-- Screenshot / screen-recording block (`FLAG_SECURE`) inside the vault and a configurable auto-lock timeout
-- Video gestures (brightness / volume swipe, double-tap seek), playback speed and Picture-in-Picture
-- Background audio playback with lock-screen controls
-- Syntax-highlighted code viewer, EXIF inspector, APK inspector
-- Splitting very large files (>2 GB) is partly implemented; treat it as experimental
-- More unit tests and a committed Gradle wrapper
-
----
-
-## 🔐 Security & Privacy Policy
-
-- **No Intermediate Servers:** TeleNest does not host or operate any middleman server. Communication takes place strictly between your device and Telegram's official servers.
-- **No Analytics & No Tracking:** Zero analytics SDKs, zero advertising frameworks, and zero tracking pixels.
-- **Open Source Auditability:** All source code is publicly accessible in this repository for community review and verification.
-
----
-
-## 👤 Author & Maintainer
-
-**Hasibulla Khan**
-- 🌐 **Facebook:** [facebook.com/HasibullaKhanHK](https://www.facebook.com/HasibullaKhanHK)
-- 🐙 **GitHub:** [@hasibullakhan](https://github.com/hasibullakhan)
-- 📧 **Contact:** `hasibullakhanhk@gmail.com`
-
----
+**Hasibulla Khan** · [GitHub @hasibullakhan](https://github.com/hasibullakhan) · [Facebook](https://www.facebook.com/HasibullaKhanHK)
 
 ## 📄 License
 
-This project is open-source software licensed under the **[MIT License](LICENSE)**.  
-Copyright © 2026 **Hasibulla Khan**. All rights reserved.
+[MIT License](LICENSE) · Copyright © 2026 Hasibulla Khan.
+Fonts: Inter and Plus Jakarta Sans under the SIL Open Font License (see [`licenses/`](licenses)).

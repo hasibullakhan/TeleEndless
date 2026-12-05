@@ -306,6 +306,7 @@ fun GalleryScreen(
                     GalleryTile(
                         item = item,
                         loadThumbnail = viewModel::thumbnailPath,
+                        resolveFileId = viewModel::currentFileId,
                         selectionMode = selectionMode,
                         isSelected = item.key in selected,
                         onClick = {
@@ -396,6 +397,8 @@ private fun openOnPhone(context: Context, uri: Uri, mime: String?, isVideo: Bool
 internal fun GalleryTile(
     item: GalleryItemUi,
     loadThumbnail: suspend (GalleryGridRow) -> String?,
+    /** This app run's Telegram file id of a cloud item (stored ids may mean another file). */
+    resolveFileId: suspend (GalleryGridRow) -> Int?,
     selectionMode: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit,
@@ -421,7 +424,7 @@ internal fun GalleryTile(
             )
     ) {
         when (item) {
-            is GalleryItemUi.Cloud -> CloudThumb(item, label, loadThumbnail)
+            is GalleryItemUi.Cloud -> CloudThumb(item, label, loadThumbnail, resolveFileId)
             is GalleryItemUi.Local -> PhoneThumb(item.uri, item.isVideo, label, onFailed = {})
         }
         val split = (item as? GalleryItemUi.Cloud)?.row?.partCount?.let { it > 1 } == true
@@ -591,7 +594,12 @@ private fun LocalBadge(status: String, modifier: Modifier) {
 
 /** Cloud item: the sharp copy on this phone when there is one, else Telegram's small preview. */
 @Composable
-private fun BoxScope.CloudThumb(item: GalleryItemUi.Cloud, label: String, loadThumbnail: suspend (GalleryGridRow) -> String?) {
+private fun BoxScope.CloudThumb(
+    item: GalleryItemUi.Cloud,
+    label: String,
+    loadThumbnail: suspend (GalleryGridRow) -> String?,
+    resolveFileId: suspend (GalleryGridRow) -> Int?
+) {
     var useLocal by remember(item.key) { mutableStateOf(item.localUri != null) }
     val local = item.localUri
     if (useLocal && local != null) {
@@ -604,17 +612,20 @@ private fun BoxScope.CloudThumb(item: GalleryItemUi.Cloud, label: String, loadTh
         if (value == null) value = loadThumbnail(row)
     }
     val p = path
+    // Read from the message in this app run: a file id stored earlier may now mean another file.
+    val fileId by produceState<Int?>(initialValue = null, row.chatId, row.messageId) { value = resolveFileId(row) }
+    val freshId = fileId
     // A photo that is not on this phone: Telegram keeps only a small (blurry) preview, so a sharp
     // copy is made from the original while it is on screen (same as Drive, see SharpPreviewManager).
-    val sharpFile = remember(row.chatId, row.messageId, p, row.localPath) {
-        if (row.isVideo || row.partCount > 1 || row.remoteUniqueId.isNullOrBlank()) null
+    val sharpFile = remember(row.chatId, row.messageId, p, row.localPath, freshId) {
+        if (row.isVideo || row.partCount > 1 || row.remoteUniqueId.isNullOrBlank() || freshId == null) null
         else com.awd.teledrive.domain.model.DriveItem.File(
             id = row.messageId,
             parentChatId = row.chatId,
             name = row.displayName,
             size = row.byteLength,
             mimeType = row.mimeType,
-            telegramFileId = row.telegramFileId,
+            telegramFileId = freshId,
             thumbnailPath = p,
             localPath = row.localPath?.takeIf { File(it).exists() },
             remoteUniqueId = row.remoteUniqueId
