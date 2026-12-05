@@ -4,6 +4,8 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 
 ## Table of contents
 
+> New here? [Architecture](ARCHITECTURE.md) explains with diagrams how everything works together.
+
 1. [Connection and storage](#1-connection-and-storage)
 2. [Drive (file manager)](#2-drive-file-manager)
 3. [Gallery backup](#3-gallery-backup)
@@ -41,6 +43,10 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 | Trash | Deleted Drive items go to the trash first (30 days) and can be restored to where they were. Only items put in the trash with 3.11.0 or later are deleted automatically after 30 days; older trash entries stay until you delete them. |
 | Reinstall / new phone | Folders, which folder each file is in, trash, stars and secure folders are kept in the cloud manifest in Saved Messages (a small file when large) with the time of each change. Two phones' changes are merged item by item (the later change wins), so every phone and every reinstall shows the same Drive. Nothing is moved to the trash or deleted before the manifest was read. |
 | Shortcuts | Pin a folder to the phone's home screen. |
+| Sharing | *Share to Telegram number* sends a file to a contact by phone number. A channel folder can create a private invite link and lists the people who have access. |
+| Receive from other apps | TeleNest appears in Android's *Share* menu: pictures, videos and files shared from any app (one or many) are uploaded to your Drive. |
+| Metadata backups | The folder structure can be exported or imported as JSON, saved as a manual revision to Telegram, and restored from *Cloud backups* (earlier versions of your folder structure). |
+| Secure Storage (hidden) | A long press on the Home tab opens the older Secure Storage, kept for existing users. For anything truly private use the Vault. |
 | Only TeleNest files | Drive shows only files uploaded by TeleNest (caption is the file name or a TeleNest tag, or recorded in the manifest) and only TeleNest channels. Other Telegram chats and files are hidden from the app and never deleted. Gallery and Vault messages never appear in Drive. |
 | Optional encryption | A file can be encrypted (AES-256-GCM) before upload; such files show a lock badge and open, with a preview, only inside TeleNest. See the security note in §4. |
 | Sharp thumbnails | For pictures whose Telegram thumbnail is small, TeleNest downloads the picture once (≤ 15 MB), keeps a ~540 px copy in its cache (80 MB cap) and removes the original unless you asked for it. |
@@ -121,7 +127,9 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 ## 9. Storage, cache and offline files
 
 - Cloud usage for Drive, Gallery and Vault (Home, Settings, Profile, Cloud Analysis).
-- Cache details and a cache size limit.
+- Cache details, a cache size limit and a *Media age limit* (how long cached media is kept).
+- *Download location*: downloads are saved to the public `Downloads` folder; *Auto-download thumbnails* loads previews while you browse.
+- A background refresh runs every 6 hours so the Drive list is up to date when you open the app.
 - *Available offline* keeps chosen files in the app's private storage, untouched by cache cleaning.
 
 ## 10. Appearance and languages
@@ -147,3 +155,17 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 - Syntax highlighting, EXIF viewer, APK inspector.
 - Resumable Vault downloads, a persistent Vault upload queue, background bulk restore.
 - Two-way folder sync (removed in 3.9.7 because it could delete phone files).
+
+## 14. Everything at a glance
+
+| Area | Highlights |
+|:--|:--|
+| Drive | Nested folders, secure folders, search / filter / sort, move / copy / rename / share / star, trash, offline files, split large files, share intake from other apps, metadata backups |
+| Gallery | Byte-exact photo and video backup, SHA-256 verification, no duplicate uploads, timeline grid, viewer, favourites, trash, save to phone, copy to Drive, duplicate cleanup |
+| Vault | End-to-end encryption, password + recovery code, recovery sheet PDF/picture, fingerprint shortcut, intruder photo, auto-lock, files up to 8 GB |
+| State | Folders, places, trash, stars, favourites and deleted-for-good survive reinstall and are the same on every phone |
+| Transfers | One-at-a-time Drive queue, foreground notification, 3 parallel Vault uploads, flood-wait handling |
+| Accounts | Several Telegram accounts with separate data |
+| Security | App lock with the phone's screen lock, FLAG_SECURE in the Vault, no TeleNest server, no ads, no analytics |
+| Look | Material 3, light/dark/system, accent colours, 11 languages |
+| Updates | In-app update from GitHub Releases |
