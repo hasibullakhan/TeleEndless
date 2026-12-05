@@ -597,8 +597,11 @@ class DriveRepository @Inject constructor(
         val chatId = savedMessagesChatId
         scope.launch {
             val found = LinkedHashMap<Long, TdApi.Message>()
-            var anyAnswer = false
-            // 1. Telegram's search for the manifest tag (text manifests and manifest files).
+            // 1. Telegram's search for the manifest tag (text manifests and manifest files). Only a
+            // search that answered every page counts as "read": the manifest can be far older than
+            // the newest messages (Gallery backups), and writing or deleting on a partial read could
+            // replace the folders and the trash kept in the cloud. Not read -> tried again later.
+            var searchComplete = true
             var fromId = 0L
             for (page in 0 until 5) {
                 val req = TdApi.SearchChatMessages()
@@ -607,19 +610,20 @@ class DriveRepository @Inject constructor(
                 req.fromMessageId = fromId
                 req.limit = 100
                 val res = withTimeoutOrNull(20_000L) { sendTdSuspend(req) }
-                val (msgs, next) = searchResultMessages(res) ?: break
-                anyAnswer = true
+                val parsed = searchResultMessages(res)
+                if (parsed == null) {
+                    searchComplete = false
+                    break
+                }
+                val (msgs, next) = parsed
                 msgs.forEach { found[it.id] = it }
                 if (msgs.isEmpty() || next == 0L || next == fromId) break
                 fromId = next
             }
             // 2. The newest messages (the search index can lag behind a fresh edit).
             val history = withTimeoutOrNull(20_000L) { sendTdSuspend(TdApi.GetChatHistory(chatId, 0, 0, 100, false)) } as? TdApi.Messages
-            if (history != null) {
-                anyAnswer = true
-                history.messages.forEach { found[it.id] = it }
-            }
-            if (anyAnswer && chatId == savedMessagesChatId) cloudManifestLoaded = true
+            history?.messages?.forEach { found[it.id] = it }
+            if (searchComplete && chatId == savedMessagesChatId) cloudManifestLoaded = true
             try {
                 processManifestMessages(found.values.toList())
             } catch (e: Exception) {
