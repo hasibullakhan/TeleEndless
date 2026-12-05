@@ -108,4 +108,19 @@ class GalleryPolicyTest {
         assertEquals(GalleryPolicy.Overall.PENDING, GalleryPolicy.overall(base.copy(chargingOnly = true, charging = true)))
         assertEquals(GalleryPolicy.Overall.BACKING_UP, GalleryPolicy.overall(base.copy(isRunning = true, chargingOnly = true, charging = false)))
     }
+
+    @Test
+    fun cloudCopyMissing_detectsDeletedBackups() {
+        val indexed = setOf(10L, 11L, 12L)
+        // Every recorded message is still there: still backed up.
+        assertFalse(GalleryPolicy.cloudCopyMissing("10", indexed))
+        assertFalse(GalleryPolicy.cloudCopyMissing("10,11, 12", indexed))
+        // One part of a split backup was deleted in Telegram.
+        assertTrue(GalleryPolicy.cloudCopyMissing("11,13", indexed))
+        // The single message was deleted.
+        assertTrue(GalleryPolicy.cloudCopyMissing("99", indexed))
+        // Nothing recorded at all.
+        assertTrue(GalleryPolicy.cloudCopyMissing(null, indexed))
+        assertTrue(GalleryPolicy.cloudCopyMissing("", indexed))
+    }
 }

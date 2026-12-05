@@ -280,6 +280,13 @@ class GalleryViewModel @Inject constructor(
     fun createDriveFolder(name: String, isVirtual: Boolean, parentVirtualId: String, onCreated: (MoveCopyDestination?) -> Unit) =
         driveRepository.createFolderForPicker(name, isVirtual, parentVirtualId, onCreated)
 
+    /**
+     * How many of the selected cloud items have no copy on this phone right now (deleting them
+     * removes the only copy). Shown in the delete confirmation.
+     */
+    suspend fun countWithoutPhoneCopy(items: List<GalleryItemUi>): Int =
+        items.filterIsInstance<GalleryItemUi.Cloud>().count { !repository.phoneCopyExists(it.localUri) }
+
     /** Deletes the cloud backups of the selected items (phone files stay, never backed up again). */
     fun deleteSelectedFromCloud(items: List<GalleryItemUi>) {
         if (_batch.value is BatchUi.Running) return
@@ -362,8 +369,10 @@ class GalleryViewModel @Inject constructor(
     companion object {
         fun captureOf(row: GalleryGridRow): CaptureTime {
             val source = CaptureSource.fromCode(row.captureSource)
-            return if (source == CaptureSource.UNKNOWN || (row.captureLocalMs == null && row.captureInstantMs == null)) CaptureTime.UNKNOWN
+            val capture = if (source == CaptureSource.UNKNOWN || (row.captureLocalMs == null && row.captureInstantMs == null)) CaptureTime.UNKNOWN
             else CaptureTime(row.captureLocalMs, row.captureOffsetMin, row.captureInstantMs, source)
+            // Same rule as phone items below, so backing up never moves a picture to another day.
+            return CaptureTimeParser.withFileDateFallback(capture, row.fileModifiedMs)
         }
 
         /**

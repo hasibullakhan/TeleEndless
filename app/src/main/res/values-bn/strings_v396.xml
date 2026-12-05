@@ -14,7 +14,9 @@
         <item quantity="one">ক্লাউড থেকে %dটি ব্যাকআপ ডিলিট করবেন?</item>
         <item quantity="other">ক্লাউড থেকে %dটি ব্যাকআপ ডিলিট করবেন?</item>
     </plurals>
-    <string name="gallery_delete_message">Telegram থেকে ব্যাকআপ কপিটি ডিলিট হবে। ছবি বা ভিডিওটি এই ফোনে থেকে যাবে, আর TeleNest এটা আবার ব্যাকআপ করবে না।</string>
+    <string name="gallery_delete_message">Telegram থেকে ব্যাকআপ কপি চিরতরে ডিলিট হবে (Telegram-এ কোনো ট্র্যাশ নেই)। যেসব ছবি বা ভিডিও এখনো এই ফোনে আছে, সেগুলো ফোনে থেকে যাবে, আর TeleNest ওগুলো আবার ব্যাকআপ করবে না।</string>
+    <string name="gallery_delete_cloud_only_warning">এর মধ্যে %dটি এই ফোনে নেই। ক্লাউডের কপিটাই ওগুলোর একমাত্র কপি, ডিলিট করলে চিরতরে হারিয়ে যাবে।</string>
+    <string name="gallery_delete_cloud_only_ack">আমি বুঝেছি, তবুও ডিলিট করুন</string>
     <string name="gallery_delete_local_skipped">সিলেক্ট করা %dটি আইটেম শুধু এই ফোনে আছে, তাই ওগুলোর জন্য ডিলিট করার কিছু নেই।</string>
     <string name="gallery_delete_confirm">ডিলিট</string>
     <string name="gallery_state_removed">আপনি ক্লাউড থেকে ডিলিট করেছেন (আর ব্যাকআপ হবে না)</string>

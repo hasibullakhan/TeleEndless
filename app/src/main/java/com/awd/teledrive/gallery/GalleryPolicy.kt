@@ -99,6 +99,16 @@ object GalleryPolicy {
     /** Free space needed to stage an original before uploading it (file + 64 MB margin). */
     fun requiredStagingBytes(sizeBytes: Long): Long = sizeBytes + 64L * 1024 * 1024
 
+    /**
+     * True when an item recorded as backed up ([remoteMessageIds], comma separated) is no longer
+     * fully in the chat's index after a complete read: one of its messages was deleted outside
+     * TeleNest (Telegram app, another device, "Clear history"), or no message was recorded at all.
+     */
+    fun cloudCopyMissing(remoteMessageIds: String?, indexed: Set<Long>): Boolean {
+        val ids = remoteMessageIds?.split(',')?.mapNotNull { it.trim().toLongOrNull() }.orEmpty()
+        return ids.isEmpty() || ids.any { it !in indexed }
+    }
+
     /** Number of parts a file of [sizeBytes] is uploaded in, given the per-part limit. */
     fun partCount(sizeBytes: Long, partLimit: Long): Int {
         if (sizeBytes <= partLimit) return 1
