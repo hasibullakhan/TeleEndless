@@ -66,6 +66,34 @@ object CaptureTimeParser {
         return CaptureTime.UNKNOWN
     }
 
+    /**
+     * A backed-up item's timeline date: its capture date, else its file date. Phone items without a
+     * capture date already show under their file date (as the phone's own gallery does), so a
+     * picture without EXIF (WhatsApp, downloads) stays on the same day after it is backed up instead
+     * of moving to "Date unknown".
+     */
+    fun withFileDateFallback(capture: CaptureTime, fileModifiedMs: Long?): CaptureTime {
+        if (capture.isKnown) return capture
+        val fm = fileModifiedMs ?: return capture
+        // sdkInt 29: the pre-Android-10 "DATE_TAKEN equals mtime" rule is about MediaStore, not this.
+        return fromDeviceTaken(fm, 0L, 29) ?: capture
+    }
+
+    /**
+     * The instant to stamp on a restored file (MediaStore DATE_TAKEN / file time): the capture
+     * instant, else the camera wall clock (with its offset, or read in [zone] when the offset is not
+     * known), else the original file date. Null when nothing plausible is known.
+     */
+    fun restoreInstantMs(capture: CaptureTime, fileModifiedMs: Long?, zone: TimeZone): Long? {
+        capture.instantMs?.let { if (isPlausibleInstant(it)) return it }
+        capture.localWallClockMs?.let { local ->
+            val offsetMs = capture.offsetMinutes?.let { it * 60_000L } ?: zone.getOffset(local - zone.rawOffset).toLong()
+            val instant = local - offsetMs
+            if (isPlausibleInstant(instant)) return instant
+        }
+        return fileModifiedMs?.takeIf { it > 0L && isPlausibleInstant(it) }
+    }
+
     // ---- date heading helpers ---------------------------------------------------------------
 
     /** Calendar day used for the date heading, or null for "Date unknown". */

@@ -42,7 +42,7 @@ Unlike third-party bots, web wrappers, or cloud middleman services that risk you
 | 📁 **Drive Experience** | Unlimited Nested Folders, 24 Custom Colors, Grid & List Layouts, Scroll State Memory, Home Screen Pinning |
 | 🔒 **Privacy & Vault** | Client-Side Vault Encryption (AES-256-GCM + PBKDF2), Android Keystore-bound Biometric Unlock, Argon2id Master Password, Encrypted Settings |
 | ⚡ **Transfer Engine** | Native Foreground Service, Pause/Resume/Cancel, Byte-accurate Progress Gauges |
-| 🔄 **AutoSync & Folder Pairs** | Full AutoSync Engine (Two-way, Upload only, Upload & delete, Mirror, Download), Instant Upload, File Filters |
+| 🖼️ **Gallery Backup** | Original photos & videos to your Telegram, SHA-256 checked restore, capture dates kept, never deletes phone files |
 | 🎬 **Built-in Media** | Media3 (ExoPlayer) Video & Audio Playback, Photo Viewer with Pinch-to-Zoom, PDF Reader, Text Viewer, APK Installer |
 | 🔍 **Search & Sorting** | Real-time Search, Smart Filter Chips (Photos, Videos, Audio, Docs, APKs), Multi-attribute Sorting |
 | 🗑️ **Recycle Bin** | 30-Day Trash Grace Period, One-Tap Exact Path Restoration, Permanent Deletion |
@@ -94,20 +94,14 @@ Unlike third-party bots, web wrappers, or cloud middleman services that risk you
 
 ---
 
-### 🔄 5. Advanced AutoSync & Folder Pairs Engine (7 Sync Modes)
-TeleNest includes a dedicated folder synchronization engine inspired by Autosync (`com.ttxapps.autosync`), allowing you to pair any local phone folder (or your entire Internal Storage) with any Telegram Cloud Drive folder:
-- **7 Complete Sync Methods (English & Bengali Descriptions):**
-  - 🔄 **Two-way:** Syncs additions, modifications, and deletions in both directions between device and cloud.
-  - ⬆️ **Upload only:** Uploads new and modified local files to the cloud while keeping cloud files safe if deleted locally.
-  - 📤 **Upload then delete:** Uploads local files to the cloud and automatically deletes the local copy to free up phone storage.
-  - 🪞 **Upload mirror:** Makes the cloud folder an exact mirror of the local folder (files deleted on phone are removed from cloud).
-  - ⬇️ **Download only:** Downloads new files from the cloud folder to the device while keeping local files if deleted in cloud.
-  - 📥 **Download then delete:** Downloads files from the cloud folder to the phone and automatically deletes them from the cloud folder.
-  - 📲 **Download mirror:** Makes the local folder an exact mirror of the cloud folder (files deleted in cloud are removed from phone).
-- **Hierarchical Cloud & Device Folder Pickers:** Drill down step-by-step into parent and nested subfolders just like a native file manager—never cluttered with flat subfolder lists.
-- **Original Timestamp Preservation:** Keeps the original modified date and the EXIF capture date of photos and videos during uploads and downloads so gallery ordering does not break.
-- **Instant Auto-Detection & Real-Time Observers:** Combines Android `ContentObserver` (MediaStore), recursive `FileObserver` (up to 150 directories on background I/O threads), and `NetworkCallback` to sync changes automatically within seconds.
-- **Granular Sync Conditions:** Wi-Fi only, metered Wi-Fi control, roaming guard, charging-only mode, minimum battery threshold, per-file size limits, parallel transfers, and custom schedules.
+### 🖼️ 5. Gallery Backup (photos & videos)
+Backs up the phone's photos and videos to your own Telegram account (Saved Messages by default, or a private "TeleNest Gallery" channel):
+- **Original files, byte for byte:** sent as documents, never re-compressed. Each file's SHA-256 is computed on the phone and stored with it; a restore is only kept when the SHA-256 and size match.
+- **Marked as backed up only when Telegram confirms it:** files over 2 GB are split into parts and count as backed up only when every part arrived.
+- **One-way and safe:** Gallery Backup never deletes or changes anything on the phone. If a backup message is deleted outside TeleNest, the item is uploaded again.
+- **Dates:** the timeline uses the EXIF / video capture date, else the phone's capture date, else the file date. Restored files get that date in the phone's media library (Android 10+: `DATE_TAKEN`; older: file time).
+- **Conditions:** Wi-Fi only / Wi-Fi + mobile / mobile only, charging only, chosen folders, photos and/or videos, "only new from now".
+- **Limits:** the first backup of a big library can take days (Android limits long background work); restore runs while the screen is open. Folder Sync (two-way / mirror folder pairs) was removed in 3.9.7-beta.
 
 ---
 
@@ -200,7 +194,7 @@ TeleNest is localized into 11 languages, switchable on-the-fly without restartin
 - **1-Tap Instant Account Switching:** Switch between your saved Telegram accounts directly from the **Profile Screen** (`Telegram Accounts` switcher card) with a single tap, just like switching Gmail accounts in Google Drive.
 - **100% Per-Account Data & Session Isolation:**
   - **Dedicated TDLib Session Slots:** Each account runs in its own isolated native TDLib directory (`tdlib` vs `tdlib_slot_<id>`).
-  - **Per-Account Encrypted Room Databases:** Managed dynamically by `AccountDatabaseManager` (`teledrive.db` vs `teledrive_slot_<id>.db`) using reactive `flatMapLatest` Flow switching so files, folders, thumbnails, starred items, and trash never mix across accounts.
+  - **Per-Account Room Databases (not encrypted):** Managed dynamically by `AccountDatabaseManager` (`teledrive.db` vs `teledrive_slot_<id>.db`) using reactive `flatMapLatest` Flow switching so files, folders, thumbnails, starred items, and trash never mix across accounts.
   - **Scoped Cloud Manifests:** Virtual folders, folder colors, and cloud manifests are strictly isolated per account slot.
 - **Seamless Account Management:** Pre-fills your saved Telegram API ID & API Hash when adding a new account, includes a `"Back to Previous Account"` option during login, and automatically switches to the next active account if you log out of the current one.
 

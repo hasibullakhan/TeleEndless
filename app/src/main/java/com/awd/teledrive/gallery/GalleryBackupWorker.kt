@@ -21,7 +21,6 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.awd.teledrive.R
-import com.awd.teledrive.data.repository.AutosyncManager
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -150,13 +149,13 @@ class GalleryBackupWorker(
 
 /**
  * Schedules Gallery Backup work. All work names carry the account, so accounts never share jobs.
- * Never touches the Folder Sync / autosync jobs.
+ * Only Gallery jobs: other WorkManager jobs are never touched.
  */
 @Singleton
 class GalleryWorkScheduler @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val settingsStore: GallerySettingsStore,
-    private val autosyncManager: dagger.Lazy<AutosyncManager>
+    private val secureSettings: com.awd.teledrive.data.secure.SecureSettings
 ) {
     private val wm get() = WorkManager.getInstance(context)
 
@@ -173,7 +172,7 @@ class GalleryWorkScheduler @Inject constructor(
 
     private fun networkConstraints(slot: String): Constraints {
         val s = settingsStore.read(slot)
-        val sharedWifiOnly = runCatching { autosyncManager.get().globalSettings.value.wifiOnly }.getOrDefault(true)
+        val sharedWifiOnly = secureSettings.legacySharedWifiOnly()
         val type = when (s.effectiveNetworkMode(sharedWifiOnly)) {
             // UNMETERED alone could still be mobile data; the engine also checks the actual transport.
             GalleryPolicy.NetworkMode.WIFI_ONLY -> NetworkType.UNMETERED

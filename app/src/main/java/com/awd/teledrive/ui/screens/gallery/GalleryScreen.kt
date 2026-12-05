@@ -28,6 +28,9 @@ import com.awd.teledrive.gallery.GalleryPhase
 import com.awd.teledrive.gallery.GalleryStopReason
 import com.awd.teledrive.gallery.data.GalleryStatus
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -168,19 +171,43 @@ fun GalleryScreen(
     BatchDialog(batch, onDismiss = viewModel::dismissBatch)
     confirmDelete?.let { list ->
         val cloud = list.count { it is GalleryItemUi.Cloud }
+        // Checked live: items whose only copy is in the cloud are gone for good once deleted.
+        val cloudOnly by produceState<Int?>(initialValue = null, list) { value = viewModel.countWithoutPhoneCopy(list) }
+        var understood by remember(list) { mutableStateOf(false) }
+        val needsAck = (cloudOnly ?: 0) > 0
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
             icon = { Icon(Icons.Default.DeleteOutline, null) },
             title = { Text(pluralStringResource(R.plurals.gallery_delete_title, cloud, cloud)) },
             text = {
-                Text(
-                    stringResource(R.string.gallery_delete_message) +
-                        if (cloud < list.size) "\n\n" + stringResource(R.string.gallery_delete_local_skipped, list.size - cloud) else ""
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        stringResource(R.string.gallery_delete_message) +
+                            if (cloud < list.size) "\n\n" + stringResource(R.string.gallery_delete_local_skipped, list.size - cloud) else ""
+                    )
+                    if (needsAck) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            stringResource(R.string.gallery_delete_cloud_only_warning, cloudOnly ?: 0),
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { understood = !understood }
+                                .padding(top = 8.dp)
+                        ) {
+                            androidx.compose.material3.Checkbox(checked = understood, onCheckedChange = { understood = it })
+                            Text(stringResource(R.string.gallery_delete_cloud_only_ack))
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
-                    enabled = cloud > 0,
+                    enabled = cloud > 0 && cloudOnly != null && (!needsAck || understood),
                     onClick = {
                         viewModel.deleteSelectedFromCloud(list)
                         confirmDelete = null

@@ -445,14 +445,6 @@ fun GalleryBackupSettingsScreen(
                 )
             }
             item {
-                Text(
-                    stringResource(R.string.gallery_network_separate_note),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
-                )
-            }
-            item {
                 SwitchRow(
                     icon = Icons.Default.BatteryChargingFull,
                     title = stringResource(R.string.gallery_charging_only),

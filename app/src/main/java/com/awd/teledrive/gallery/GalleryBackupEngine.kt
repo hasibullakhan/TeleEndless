@@ -3,7 +3,6 @@ package com.awd.teledrive.gallery
 import android.content.Context
 import android.util.Log
 import com.awd.teledrive.core.utils.FileUtils
-import com.awd.teledrive.data.repository.AutosyncManager
 import com.awd.teledrive.di.AccountDatabaseManager
 import com.awd.teledrive.gallery.data.GalleryDao
 import com.awd.teledrive.gallery.data.GalleryQueueEntity
@@ -83,7 +82,7 @@ class GalleryBackupEngine @Inject constructor(
     private val metadata: GalleryMetadata,
     private val telegram: GalleryTelegram,
     private val network: GalleryNetwork,
-    private val autosyncManager: dagger.Lazy<AutosyncManager>,
+    private val secureSettings: com.awd.teledrive.data.secure.SecureSettings,
     private val authRepository: dagger.Lazy<com.awd.teledrive.data.repository.AuthRepository>
 ) {
     companion object {
@@ -270,7 +269,7 @@ class GalleryBackupEngine @Inject constructor(
         }
     }
 
-    private fun sharedWifiOnly(): Boolean = runCatching { autosyncManager.get().globalSettings.value.wifiOnly }.getOrDefault(true)
+    private fun sharedWifiOnly(): Boolean = secureSettings.legacySharedWifiOnly()
 
     /** The networks this account's Gallery Backup may use right now. */
     fun networkMode(slot: String): GalleryPolicy.NetworkMode = settingsStore.read(clean(slot)).effectiveNetworkMode(sharedWifiOnly())
@@ -439,20 +438,32 @@ class GalleryBackupEngine @Inject constructor(
         for (key in gone) {
             val chatId = key.toLongOrNull() ?: continue
             lock(indexLocks, s).withLock { dao.deleteRemoteChat(chatId) }
-            val now = System.currentTimeMillis()
-            for (row in dao.getDoneInChat(chatId)) {
-                val sha = row.sha256
-                val copy = if (sha != null) completeCopy(dao, sha, row.sizeBytes) else null
-                dao.upsertQueue(
-                    if (copy != null) {
-                        row.copy(remoteChatId = copy.first, remoteMessageIds = copy.second.joinToString(","), updatedAt = now)
-                    } else {
-                        row.copy(status = GalleryStatus.PENDING, attempts = 0, nextAttemptAt = 0L, lastError = null, remoteChatId = 0L, remoteMessageIds = null, updatedAt = now)
-                    }
-                )
-            }
+            requeueWithoutCloudCopy(dao, dao.getDoneInChat(chatId))
         }
         settingsStore.putStringSet(s, K_GONE_CHATS, settingsStore.getStringSet(s, K_GONE_CHATS) - gone)
+    }
+
+    /**
+     * Items recorded as backed up whose cloud copy is gone: point them at another complete copy with
+     * the same bytes if one exists, otherwise put them back in the queue (uploaded again if the file
+     * is still on the phone, marked gone otherwise). Returns how many were re-queued.
+     */
+    private suspend fun requeueWithoutCloudCopy(dao: GalleryDao, rows: List<GalleryQueueEntity>): Int {
+        val now = System.currentTimeMillis()
+        var requeued = 0
+        for (row in rows) {
+            val sha = row.sha256
+            val copy = if (sha != null) completeCopy(dao, sha, row.sizeBytes) else null
+            if (copy == null) requeued++
+            dao.upsertQueue(
+                if (copy != null) {
+                    row.copy(remoteChatId = copy.first, remoteMessageIds = copy.second.joinToString(","), updatedAt = now)
+                } else {
+                    row.copy(status = GalleryStatus.PENDING, attempts = 0, nextAttemptAt = 0L, lastError = null, remoteChatId = 0L, remoteMessageIds = null, updatedAt = now)
+                }
+            )
+        }
+        return requeued
     }
 
     // ---- cloud index ----------------------------------------------------------------------------
@@ -500,6 +511,17 @@ class GalleryBackupEngine @Inject constructor(
             if (full && complete) {
                 dao.deleteRemoteNotSeen(chatId, refreshId)
                 settingsStore.putLong(s, fullKey, now)
+                // Backups deleted outside TeleNest must not stay "backed up" (they would vanish
+                // from the grid and never upload again). Rows finished after this read started
+                // are skipped: their messages may simply not have been read yet.
+                val indexed = dao.getRemoteIds(chatId).toHashSet()
+                val missing = dao.getDoneInChat(chatId).filter {
+                    it.updatedAt < refreshId && GalleryPolicy.cloudCopyMissing(it.remoteMessageIds, indexed)
+                }
+                if (missing.isNotEmpty()) {
+                    val n = requeueWithoutCloudCopy(dao, missing)
+                    Log.i(TAG, "refresh: ${missing.size} backed-up item(s) missing in chat $chatId, $n re-queued")
+                }
             }
             if ((complete || reachedOld) && newestSeen > lastTop) settingsStore.putLong(s, topKey, newestSeen)
             if (cleanupStalePending && stalePending.isNotEmpty() && !hasActiveUpload(s)) {

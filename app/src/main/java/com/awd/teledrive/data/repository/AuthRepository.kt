@@ -56,6 +56,7 @@ class AuthRepository @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val accountDatabaseManager: AccountDatabaseManager,
     private val gallerySettingsStore: com.awd.teledrive.gallery.GallerySettingsStore,
+    private val vaultLocalStore: com.awd.teledrive.vault.VaultLocalStore,
     @param:ApplicationContext private val context: Context,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -568,6 +569,31 @@ class AuthRepository @Inject constructor(
         } catch (_: Exception) {}
         try {
             File(context.filesDir, "account_avatars/avatar_${clean}.jpg").delete()
+        } catch (_: Exception) {}
+        // Vault data of this account on this phone: key blob copy, encrypted index and thumbnails,
+        // intruder photos, attempt counters. The vault itself stays in the account's Saved
+        // Messages, so signing in again brings it back (password or recovery code needed).
+        // Without this a new account on the reused "default" slot saw the old vault as "Locked".
+        try { vaultLocalStore.deleteAll(clean) } catch (_: Exception) {}
+        clearSharedPreviewCaches()
+    }
+
+    /**
+     * Picture caches shared by all accounts (keyed by Telegram's file id, so they cannot be split
+     * per account). They hold small previews, including previews of encrypted files, so they are
+     * emptied whenever an account is removed; they are rebuilt when pictures are shown again.
+     */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    private fun clearSharedPreviewCaches() {
+        for (name in listOf("sharp_previews", "enc_preview_tmp", "gallery_to_drive")) {
+            try {
+                File(context.cacheDir, name).listFiles()?.forEach { it.deleteRecursively() }
+            } catch (_: Exception) {}
+        }
+        try {
+            val loader = coil.Coil.imageLoader(context)
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
         } catch (_: Exception) {}
     }
 

@@ -85,4 +85,37 @@ class CaptureTimeParserTest {
         assertEquals("+0530", CaptureTimeParser.formatOffset(330))
         assertEquals("-0045", CaptureTimeParser.formatOffset(-45))
     }
+
+    @Test
+    fun withFileDateFallback_keepsPictureOnItsFileDay() {
+        val fm = 1_577_880_000_000L // 2020-01-01T12:00:00Z
+        val fallback = CaptureTimeParser.withFileDateFallback(CaptureTime.UNKNOWN, fm)
+        assertEquals(fm, fallback.instantMs)
+        assertEquals(CaptureTimeParser.Day(2020, 1, 1), CaptureTimeParser.dayOf(fallback, java.util.TimeZone.getTimeZone("UTC")))
+        // A real capture date always wins over the file date.
+        val exif = CaptureTime(1_560_000_000_000L, null, null, CaptureSource.EXIF_LOCAL)
+        assertEquals(exif, CaptureTimeParser.withFileDateFallback(exif, fm))
+        // No file date either: stays unknown.
+        assertEquals(CaptureTime.UNKNOWN, CaptureTimeParser.withFileDateFallback(CaptureTime.UNKNOWN, null))
+    }
+
+    @Test
+    fun restoreInstant_prefersCaptureThenFileDate() {
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val dhaka = java.util.TimeZone.getTimeZone("Asia/Dhaka")
+        // Exact instant known.
+        val instant = CaptureTime(null, null, 1_546_286_400_000L, CaptureSource.VIDEO_UTC)
+        assertEquals(1_546_286_400_000L, CaptureTimeParser.restoreInstantMs(instant, 1L, utc))
+        // Wall clock 2019-06-15 12:00 with offset +06:00 -> 06:00Z.
+        val wall = 1_560_600_000_000L // 2019-06-15T12:00:00 as "UTC-encoded" wall clock
+        val withOffset = CaptureTime(wall, 360, null, CaptureSource.EXIF_WITH_OFFSET)
+        assertEquals(wall - 360 * 60_000L, CaptureTimeParser.restoreInstantMs(withOffset, null, utc))
+        // Wall clock without offset: read in the phone's zone (Dhaka is +06:00, no DST).
+        val noOffset = CaptureTime(wall, null, null, CaptureSource.EXIF_LOCAL)
+        assertEquals(wall - 6 * 3_600_000L, CaptureTimeParser.restoreInstantMs(noOffset, null, dhaka))
+        // Nothing but the file date.
+        assertEquals(1_577_880_000_000L, CaptureTimeParser.restoreInstantMs(CaptureTime.UNKNOWN, 1_577_880_000_000L, utc))
+        // Nothing plausible at all.
+        assertNull(CaptureTimeParser.restoreInstantMs(CaptureTime.UNKNOWN, 0L, utc))
+    }
 }

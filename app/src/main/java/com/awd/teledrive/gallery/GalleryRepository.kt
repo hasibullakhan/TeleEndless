@@ -55,7 +55,7 @@ class GalleryRepository @Inject constructor(
     private val telegram: GalleryTelegram,
     private val telegramClient: TelegramClient,
     private val network: GalleryNetwork,
-    private val autosyncManager: dagger.Lazy<com.awd.teledrive.data.repository.AutosyncManager>
+    private val secureSettings: com.awd.teledrive.data.secure.SecureSettings
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val thumbPermits = Semaphore(4)
@@ -142,7 +142,7 @@ class GalleryRepository @Inject constructor(
     }
 
     /** The old shared "Backup over Wi-Fi only" setting (used until Gallery's own network choice is made). */
-    fun wifiOnly(): Boolean = runCatching { autosyncManager.get().globalSettings.value.wifiOnly }.getOrDefault(true)
+    fun wifiOnly(): Boolean = secureSettings.legacySharedWifiOnly()
 
     fun networkMode(): GalleryPolicy.NetworkMode = settingsStore.active.value.effectiveNetworkMode(wifiOnly())
 
@@ -167,6 +167,14 @@ class GalleryRepository @Inject constructor(
 
     /** Content URI of a phone photo/video (for sharp previews and opening it). */
     fun phoneUri(volume: String, mediaId: Long, isVideo: Boolean): android.net.Uri = mediaStore.contentUri(volume, mediaId, isVideo)
+
+    /** True only if [uri] still points at a file on this phone that we can read (checked now). */
+    suspend fun phoneCopyExists(uri: android.net.Uri?): Boolean = uri != null && withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns._ID), null, null, null)
+                ?.use { it.moveToFirst() } ?: false
+        }.getOrDefault(false)
+    }
 
     fun mediaAccess(): MediaAccess = mediaStore.mediaAccess()
     fun hasOriginalAccess(): Boolean = mediaStore.hasOriginalAccess()
@@ -472,7 +480,9 @@ class GalleryRepository @Inject constructor(
             onProgress((i + 1).toFloat() / (parts.size + 1))
         }
         val digest = MessageDigest.getInstance("SHA-256")
-        val target = createDownloadTarget(row.displayName, row.mimeType) ?: return@withContext RestoreResult.Failed
+        val capture = CaptureTime(row.captureLocalMs, row.captureOffsetMin, row.captureInstantMs, CaptureSource.fromCode(row.captureSource))
+        val dateMs = CaptureTimeParser.restoreInstantMs(capture, row.fileModifiedMs, java.util.TimeZone.getDefault())
+        val target = createDownloadTarget(row.displayName, row.mimeType, dateMs) ?: return@withContext RestoreResult.Failed
         var total = 0L
         val ok = try {
             target.open().use { out ->
@@ -509,20 +519,28 @@ class GalleryRepository @Inject constructor(
         fun discard()
     }
 
-    private fun createDownloadTarget(name: String, mime: String): DownloadTarget? {
+    /** [dateMs]: the original date, so the phone's gallery shows the file on its own day, not today. */
+    private fun createDownloadTarget(name: String, mime: String, dateMs: Long?): DownloadTarget? {
         return if (Build.VERSION.SDK_INT >= 29) {
             val resolver = context.contentResolver
-            val values = ContentValues().apply {
+            fun values(withDate: Boolean) = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TeleNest")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
+                if (withDate && dateMs != null) put(MediaStore.MediaColumns.DATE_TAKEN, dateMs)
             }
-            val uri = runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }.getOrNull() ?: return null
+            val uri = runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values(true)) }.getOrNull()
+                ?: runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values(false)) }.getOrNull()
+                ?: return null
             object : DownloadTarget {
                 override fun open(): OutputStream = resolver.openOutputStream(uri, "w") ?: throw java.io.IOException("open")
                 override fun publish() {
-                    resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    resolver.update(uri, ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        // The media scan that runs when the file is published may reset it: set it again.
+                        if (dateMs != null) put(MediaStore.MediaColumns.DATE_TAKEN, dateMs)
+                    }, null, null)
                 }
                 override fun discard() {
                     runCatching { resolver.delete(uri, null, null) }
@@ -538,6 +556,7 @@ class GalleryRepository @Inject constructor(
                 override fun open(): OutputStream = tmp.outputStream()
                 override fun publish() {
                     tmp.renameTo(file)
+                    if (dateMs != null) runCatching { file.setLastModified(dateMs) }
                     android.media.MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), null, null)
                 }
                 override fun discard() {
