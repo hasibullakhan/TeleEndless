@@ -36,9 +36,10 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 | Upload | Every file is sent as a document, so photos and videos keep their original bytes and metadata. Camera button takes a full-size photo. |
 | Views | Grid and list, folder colours, type icons, thumbnails, path chips, section headers. The scroll position is kept per folder. |
 | Search, filter, sort | Live search; filters All, Photos, Videos, Audio, Documents, APKs; sort by name, date or size in both directions. |
-| Actions | Move, copy (also between folders and channels), rename, share, star, download to `Download/`, delete. |
+| Actions | Move, copy (also between folders and channels), rename, share, star (also several selected items at once), download to `Download/`, delete. |
 | Sections | Home, Recent, Starred, Offline, Trash. |
-| Trash | Deleted Drive items go to the trash first (30 days) and can be restored to where they were. The trash and the folder list are stored in the cloud manifest (a small file when large), so they survive a reinstall. |
+| Trash | Deleted Drive items go to the trash first (30 days) and can be restored to where they were. Only items put in the trash with 3.11.0 or later are deleted automatically after 30 days; older trash entries stay until you delete them. |
+| Reinstall / new phone | Folders, which folder each file is in, trash, stars and secure folders are kept in the cloud manifest in Saved Messages (a small file when large) with the time of each change. Two phones' changes are merged item by item (the later change wins), so every phone and every reinstall shows the same Drive. Nothing is moved to the trash or deleted before the manifest was read. |
 | Shortcuts | Pin a folder to the phone's home screen. |
 | Only TeleNest files | Drive shows only files uploaded by TeleNest (caption is the file name or a TeleNest tag, or recorded in the manifest) and only TeleNest channels. Other Telegram chats and files are hidden from the app and never deleted. Gallery and Vault messages never appear in Drive. |
 | Optional encryption | A file can be encrypted (AES-256-GCM) before upload; such files show a lock badge and open, with a preview, only inside TeleNest. See the security note in §4. |
@@ -65,14 +66,16 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 - One timeline sorted by capture date (EXIF / video date, else the file date) mixing cloud backups and phone items that are not backed up yet (badge).
 - Phone items use the phone's own thumbnails; cloud-only items use Telegram's thumbnail or a sharp preview.
 - Full-screen viewer with swipe, zoom, inline video and an Info panel (date taken, camera, source phone, folder).
-- Selection mode: delete, copy to a Drive folder, save to phone (`Download/TeleNest`, original date restored).
+- Selection mode: delete, star, copy to a Drive folder, save to phone (`Download/TeleNest`, original date restored).
+- **Favourites:** the star button in the top bar shows only starred items; star or unstar in the viewer or for several selected items. A star belongs to the file's bytes (SHA-256), so every copy and every phone shows it.
 
 ### 3.4 Deleting, trash and "Backup stopped"
-- **Delete in TeleNest** = Gallery trash. The item is hidden at once. After **30 days** every cloud copy (all parts) is deleted from Telegram; *Delete now* and *Empty trash* do it immediately; *Restore* brings it back. The trash is stored on this phone only.
+- **Delete in TeleNest** = Gallery trash. The item is hidden at once. After **30 days** every cloud copy (all parts) is deleted from Telegram; *Delete now* and *Empty trash* do it immediately; *Restore* brings it back.
+- **Kept in the cloud:** the Gallery trash, items deleted for good, *Back up again* and favourites are stored in a small state file in Saved Messages (`tn_gallery_state_….json`, caption `#TNGALLERY_STATE`) with the time of each change. A reinstall or another phone shows the same trash and favourites, and bytes that were deleted for good are never uploaded again.
 - Phone files are **never** deleted by TeleNest.
 - Items deleted in TeleNest are not uploaded again. They are listed under *Gallery backup settings › Backup stopped*, where *Back up again* turns them back on.
 - **Deleted on the phone:** the cloud backup stays and keeps showing. TeleNest notices within seconds while the app is running (media observer), otherwise at the next Gallery open or backup pass.
-- **Reinstall / new phone:** uploads wait until all existing backups were read; before each upload Telegram is also searched for the file's SHA-256, so nothing already backed up is uploaded again.
+- **Reinstall / new phone:** uploads wait until the Gallery state file and all existing backups were read; before each upload Telegram is also searched for the file's SHA-256, so nothing already backed up is uploaded again.
 - **Remove duplicate backups** (Gallery backup settings) deletes extra cloud copies of the same file and keeps the oldest one.
 - **Deleted in the Telegram app:** after the next complete read TeleNest uploads that item again if the phone still has it.
 
@@ -84,6 +87,7 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 |:--|:--|
 | Encryption | Random 256-bit vault key. Files: AES-256-GCM in 1 MiB chunks (tampering and truncation detected). Names, folders and metadata are sealed in encrypted captions. |
 | Keys | The vault key is wrapped by your password and by a 25-character recovery code (Argon2id, PBKDF2 fallback) in a key blob kept in Saved Messages, on the phone and in an exportable key file. Neither password nor code is stored. |
+| Recovery sheet | Finishing the recovery-code page (setup or *New recovery code*) saves a one-page A4 PDF in `Download/TeleNest Recovery` and a picture with the same design in `Pictures/TeleNest Recovery`: the code, where it comes from, that it is the only way back in when the password is forgotten, and that the password and the code are the only keys. *Save PDF and picture* saves it again. Gallery backup skips that picture folder; other backup apps may not. A sheet saved during a setup that was left before finishing is deleted again. |
 | Password | At least 8 characters with a letter, a digit and a symbol. |
 | Unlock | Password, fingerprint (Keystore key, per phone) or recovery code. Wrong tries: 4 free, then a 30 s delay that doubles up to 1 h. |
 | Intruder alert | Front-camera photo after every 3 wrong tries, stored encrypted. |
@@ -101,6 +105,7 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 
 - Foreground service with notification for uploads and downloads.
 - Transfers screen: progress and cancel.
+- Uploads run one after another; a file whose send gets no answer from Telegram fails after 2 minutes instead of holding up the rest, and a lost send result is checked every 30 seconds. Telegram's "retry after" answers are waited out (Gallery up to 5 minutes inside a pass, Vault up to 15 minutes per wait).
 - Vault upload queue lives in memory (lost if Android closes the app); Vault downloads do not resume.
 
 ## 7. Accounts
