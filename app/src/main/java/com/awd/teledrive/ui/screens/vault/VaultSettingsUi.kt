@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.text.format.Formatter
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -62,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.awd.teledrive.R
 import com.awd.teledrive.vault.IntruderShot
+import com.awd.teledrive.vault.RecoverySheet
 import com.awd.teledrive.vault.VaultBiometric
 import com.awd.teledrive.vault.VaultEntry
 import com.awd.teledrive.vault.VaultPasswordPolicy
@@ -346,6 +348,12 @@ internal fun VaultSettings(viewModel: VaultViewModel) {
     }
 
     newCode?.let { code ->
+        var savingSheet by remember(code) { mutableStateOf(false) }
+        var sheetFailed by remember(code) { mutableStateOf(false) }
+        val close = {
+            newCode = null
+            viewModel.setAllowScreenshots(false)
+        }
         AlertDialog(
             onDismissRequest = {},
             title = { Text(stringResource(R.string.vault_recovery_title)) },
@@ -353,11 +361,36 @@ internal fun VaultSettings(viewModel: VaultViewModel) {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(stringResource(R.string.vault_new_recovery_done), style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(12.dp))
-                    RecoveryCodeBlock(code)
+                    RecoveryCodeBlock(code, inUse = true)
+                    Spacer(Modifier.height(8.dp))
+                    Text(stringResource(R.string.vault_recovery_autosave), style = MaterialTheme.typography.bodySmall)
+                    if (sheetFailed) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            stringResource(R.string.vault_sheet_failed_finish),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { newCode = null; viewModel.setAllowScreenshots(false) }) { Text(stringResource(R.string.vault_recovery_finish)) }
+                // The new code already works: finishing saves the recovery sheet (PDF + picture)
+                // unless it was saved already; if neither file could be saved, the next tap closes.
+                TextButton(enabled = !savingSheet, onClick = {
+                    if (sheetFailed || RecoverySheet.isSaved(code)) {
+                        close()
+                    } else {
+                        savingSheet = true
+                        val texts = recoverySheetTexts(context)
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) { RecoverySheet.saveAll(context, code, texts, inUse = true) }
+                            savingSheet = false
+                            Toast.makeText(context, recoverySheetMessage(context, result), Toast.LENGTH_LONG).show()
+                            if (result.any) close() else sheetFailed = true
+                        }
+                    }
+                }) { Text(stringResource(R.string.vault_recovery_finish)) }
             }
         )
     }
