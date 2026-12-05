@@ -1,0 +1,14 @@
+name: Idea or feature request
+description: Something you would like TeleNest to do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is it useful? What do you do today instead?
