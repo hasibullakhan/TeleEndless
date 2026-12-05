@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -151,6 +152,8 @@ class DriveRepository @Inject constructor(
     companion object {
         const val TRASH_RETENTION_MS = 30L * 24 * 60 * 60 * 1000L // 30 Days
         const val RECENT_WINDOW_MS = 7L * 24 * 60 * 60 * 1000L   // 7 Days
+        /** How long an upload waits for Telegram's first answer before it fails (and the next one starts). */
+        private const val SEND_ANSWER_TIMEOUT_MS = 120_000L
     }
 
     private fun schedulePathUpdatesFlush() {
@@ -2658,7 +2661,23 @@ class DriveRepository @Inject constructor(
         sendAsDirectMedia: Boolean = false
     ) {
         val targetChatId = chatId ?: savedMessagesChatId
-        if (targetChatId == 0L) return
+        if (targetChatId == 0L) {
+            // Saved Messages is not known yet (right after the app started): wait for it instead of
+            // dropping the file without a word.
+            scope.launch {
+                fetchFiles()
+                val id = kotlinx.coroutines.withTimeoutOrNull(30_000L) { _savedMessagesChatIdFlow.first { it != 0L } }
+                if (id != null) {
+                    uploadFile(filePath, originalFileName, null, virtualFolderId, encryptFile, sendAsDirectMedia)
+                } else {
+                    transferRepository.addTransfer(
+                        0, "upload_failed_" + System.nanoTime(), originalFileName, false,
+                        File(filePath).length(), status = TransferRepository.Status.FAILED
+                    )
+                }
+            }
+            return
+        }
         val vfTag = if (virtualFolderId != null && virtualFolderId != "0") "[VF:$virtualFolderId]" else ""
         val sourceFile = File(filePath)
         val originalTimestampMillis = FileUtils.extractOriginalTimestampMillis(sourceFile)
@@ -2845,8 +2864,11 @@ class DriveRepository @Inject constructor(
 
             // Step 2: Send message to Telegram (this starts the upload) and wait for initial response
             val sendAck = kotlinx.coroutines.CompletableDeferred<Pair<String, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>?>>()
+            var temporaryMessageId = 0L
             telegramClient.send(TdApi.SendMessage(targetChatId, null, null, null, null, inputMessageContent)) { result ->
+                if (sendAck.isCompleted) return@send
                 if (result is TdApi.Message) {
+                    temporaryMessageId = result.id
                     onMessageSent(result.id)
                     val content = result.content
                     val file = when (content) {
@@ -2901,6 +2923,9 @@ class DriveRepository @Inject constructor(
                         val alreadyDone = completedMessageSends.remove(result.id)
                         if (alreadyDone != null) {
                             kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(alreadyDone)
+                        } else if (failedMessageSends.remove(result.id) == true) {
+                            // The failure arrived before this answer.
+                            kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(null)
                         } else {
                             pendingMessageSends.getOrPut(result.id) { kotlinx.coroutines.CompletableDeferred() }
                         }
@@ -2926,10 +2951,17 @@ class DriveRepository @Inject constructor(
                 }
             }
             
-            val (activeUniqueId, messageSendDeferred) = sendAck.await()
+            // No answer at all (Telegram not running for this account): the file fails visibly
+            // instead of holding up every file queued after it.
+            val ack = kotlinx.coroutines.withTimeoutOrNull(SEND_ANSWER_TIMEOUT_MS) { sendAck.await() }
+                ?: Pair(tempId, null).also {
+                    sendAck.complete(it)
+                    transferRepository.updateTransferManual(tempId, 0f, context.getString(R.string.failed_with_error, "No answer from Telegram"))
+                }
+            val (activeUniqueId, messageSendDeferred) = ack
             if (messageSendDeferred != null) {
                 // Wait until TDLib confirms the message send succeeded (or failed) so tempEncFile is NEVER deleted during upload
-                val sentMsg = messageSendDeferred.await()
+                val sentMsg = awaitMessageSend(targetChatId, temporaryMessageId, messageSendDeferred)
                 if (sentMsg != null) {
                     val exactOriginalSize = if (!isSecure && sourceDiskFile.exists() && sourceDiskFile.length() > 0L) {
                         sourceDiskFile.length()
@@ -2990,6 +3022,38 @@ class DriveRepository @Inject constructor(
                 }
             } catch (e: Exception) {
                 Log.e("DriveRepo", "Failed to cleanup temp files", e)
+            }
+        }
+    }
+
+    /**
+     * Waits for the end of a message send (null = failed). The success or failure update can be
+     * missed (for example while Telegram restarts), so the temporary message is checked every 30 s:
+     * a failed send ends the wait, and a message that is gone is looked up as sent (so one lost
+     * update can never hold up the files queued after this one).
+     */
+    private suspend fun awaitMessageSend(chatId: Long, temporaryId: Long, deferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>): TdApi.Message? {
+        while (true) {
+            kotlinx.coroutines.withTimeoutOrNull(30_000L) { deferred.await() }
+            if (deferred.isCompleted) return deferred.await()
+            if (temporaryId == 0L) continue
+            when (val check = kotlinx.coroutines.withTimeoutOrNull(20_000L) { sendTdSuspend(TdApi.GetMessage(chatId, temporaryId)) }) {
+                is TdApi.Message -> if (check.sendingState is TdApi.MessageSendingStateFailed) {
+                    pendingMessageSends.remove(temporaryId)
+                    return null
+                }
+                is TdApi.Error -> {
+                    // Gone: sent (its update may still arrive) or deleted.
+                    kotlinx.coroutines.withTimeoutOrNull(10_000L) { deferred.await() }
+                    if (deferred.isCompleted) return deferred.await()
+                    pendingMessageSends.remove(temporaryId)
+                    completedMessageSends.remove(temporaryId)?.let { return it }
+                    if (failedMessageSends.remove(temporaryId) == true) return null
+                    Log.w("DriveRepo", "Send result of $temporaryId was missed; the folder is read again")
+                    fetchFiles(if (chatId == savedMessagesChatId) null else chatId, forceRefresh = true)
+                    return null
+                }
+                else -> Unit
             }
         }
     }

@@ -57,6 +57,12 @@ class HomeViewModel @Inject constructor(
     private val secureSessionManager: SecureSessionManager,
     private val cloudUsageRepository: com.awd.teledrive.data.repository.CloudUsageRepository
 ) : ViewModel() {
+    companion object {
+        /** Queues uploads independently of the screen (shared by every HomeViewModel instance). */
+        private val submissionScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+        private val submissionMutex = Mutex()
+    }
+
 
     val userProfile: StateFlow<TelegramUserProfile?> = authRepository.userProfile
 
@@ -430,7 +436,7 @@ class HomeViewModel @Inject constructor(
         fetchItems(forceRefresh = true)
     }
 
-    private val uploadSubmissionMutex = Mutex()
+    private val uploadSubmissionMutex get() = submissionMutex
 
     fun uploadFile(
         filePath: String,
@@ -456,7 +462,8 @@ class HomeViewModel @Inject constructor(
             else -> "0"
         }
         val slot = activeSlotId.value
-        viewModelScope.launch(Dispatchers.IO) {
+        // Not tied to this screen: leaving Home while many files are queued never drops the rest.
+        submissionScope.launch {
             uploadSubmissionMutex.withLock {
                 if (activeSlotId.value != slot) return@withLock
                 if (!newPassword.isNullOrBlank() && !masterPasswordService.isPasswordSet()) {

@@ -125,6 +125,8 @@ class GalleryBackupEngine @Inject constructor(
         private const val AUTH_WAIT_MS = 45_000L
         /** Short pause between two uploads, so thousands of files never flood Telegram or the phone. */
         private const val ITEM_PAUSE_MS = 250L
+        /** Telegram's "retry after" up to this long is waited out inside the pass. */
+        private const val MAX_INLINE_FLOOD_WAIT_SEC = 300
     }
 
     private val runLocks = ConcurrentHashMap<String, Mutex>()
@@ -1263,7 +1265,7 @@ class GalleryBackupEngine @Inject constructor(
             }
         } catch (e: GalleryTelegram.TelegramError) {
             val current = dao.getQueueItem(row.sourceKey) ?: row
-            return fail(dao, current, "telegram:${e.code} ${e.message.orEmpty().take(80)}".trim(), e.retryAfterSec)
+            return fail(dao, current, "telegram:${e.code} ${e.message.orEmpty().take(80)}".trim(), e.retryAfterSec, slot)
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
                 dao.getQueueItem(row.sourceKey)?.let { if (it.status == GalleryStatus.UPLOADING) dao.upsertQueue(it.copy(status = GalleryStatus.PENDING, updatedAt = System.currentTimeMillis())) }
@@ -1294,7 +1296,32 @@ class GalleryBackupEngine @Inject constructor(
         }
     }
 
-    private suspend fun fail(dao: GalleryDao, row: GalleryQueueEntity, error: String, retryAfterSec: Int?): GalleryStopReason {
+    private suspend fun fail(dao: GalleryDao, row: GalleryQueueEntity, error: String, retryAfterSec: Int?, slot: String? = null): GalleryStopReason {
+        if (retryAfterSec != null && retryAfterSec > 0) {
+            // Telegram asked to slow down ("retry after N"): not this file's fault, so no failed
+            // attempt is counted. A short wait is waited out here and the backup goes on by itself;
+            // only a long one ends the pass (a job comes back later).
+            val waitMs = (retryAfterSec + 1) * 1000L
+            val now = System.currentTimeMillis()
+            dao.upsertQueue(row.copy(status = GalleryStatus.PENDING, nextAttemptAt = now + waitMs, lastError = error, updatedAt = now))
+            noteError(error)
+            if (slot == null || retryAfterSec > MAX_INLINE_FLOOD_WAIT_SEC) return GalleryStopReason.ERROR
+            val until = now + waitMs
+            while (System.currentTimeMillis() < until) {
+                delay(1_000L)
+                abortReason(slot)?.let { reason ->
+                    return when (reason) {
+                        ABORT_WIFI -> GalleryStopReason.WAITING_FOR_WIFI
+                        ABORT_MOBILE -> GalleryStopReason.WAITING_FOR_MOBILE
+                        ABORT_CHARGING -> GalleryStopReason.WAITING_FOR_CHARGING
+                        ABORT_OFFLINE -> GalleryStopReason.OFFLINE
+                        ABORT_ACCOUNT -> GalleryStopReason.ACCOUNT_NOT_ACTIVE
+                        else -> GalleryStopReason.PAUSED
+                    }
+                }
+            }
+            return GalleryStopReason.NONE
+        }
         Log.w(TAG, "Item failed: $error")
         _state.update { it.copy(failedThisRun = it.failedThisRun + 1, lastError = error) }
         val attempts = row.attempts + 1
