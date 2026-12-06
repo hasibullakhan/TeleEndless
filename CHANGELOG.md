@@ -3,6 +3,21 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.12.2-beta (2026-12-06)
+
+- Gallery no longer shows "something went wrong" when two scans of the phone run at the same time.
+- A split file (over 2 GB) with a lost part can now be deleted from the trash; Telegram is searched for its other parts first.
+- When the chosen download folder can no longer be used, files go to Downloads again and the app says so.
+- App updates check the downloaded APK against GitHub's SHA-256 checksum.
+- The text viewer shows the page number.
+
+## 3.12.1-beta (2026-12-06)
+
+- Keep folders and multipart files recoverable across partial deletions.
+- Improve account isolation, gallery scan reporting, folder downloads and saving to device.
+- Check APK download completion, limit text preview memory and open starred folders.
+- Complete Bengali string translations.
+
 ## 3.12.0 (2026-12-06)
 
 **Safety fixes**

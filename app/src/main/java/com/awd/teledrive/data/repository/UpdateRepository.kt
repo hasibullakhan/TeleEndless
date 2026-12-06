@@ -110,6 +110,21 @@ class UpdateRepository @Inject constructor(
         _updateState.value = UpdateState.Idle
     }
 
+    private val downloading = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun sha256Hex(file: File): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun downloadAndInstallUpdate(release: GitHubRelease) {
         val apkAsset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
         val apkUrl = apkAsset?.browser_download_url?.takeIf { it.isNotBlank() }
@@ -124,6 +139,7 @@ class UpdateRepository @Inject constructor(
             return
         }
 
+        if (!downloading.compareAndSet(false, true)) return
         scope.launch {
             try {
                 val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -131,7 +147,10 @@ class UpdateRepository @Inject constructor(
                 val targetApk = File(updatesDir, "TeleNest-$safeTag.apk")
                 val expectedSize = apkAsset.size
 
-                if (targetApk.exists() && ((expectedSize > 0L && targetApk.length() == expectedSize) || (expectedSize <= 0L && targetApk.length() > 10_000_000L))) {
+                val expectedSha = apkAsset.digest?.takeIf { it.startsWith("sha256:", ignoreCase = true) }
+                    ?.substringAfter(':')?.lowercase()?.takeIf { it.length == 64 }
+                if (targetApk.exists() && ((expectedSize > 0L && targetApk.length() == expectedSize) || (expectedSize <= 0L && targetApk.length() > 10_000_000L)) &&
+                    (expectedSha == null || sha256Hex(targetApk) == expectedSha)) {
                     _updateState.value = UpdateState.Idle
                     withContext(Dispatchers.Main) {
                         launchApkInstaller(targetApk)
@@ -191,8 +210,18 @@ class UpdateRepository @Inject constructor(
                     }
                 }
 
+                if (downloadedBytes == 0L || (expectedSize > 0 && downloadedBytes != expectedSize) ||
+                    (totalBytes > 0 && downloadedBytes != totalBytes)) {
+                    tempApk.delete()
+                    throw java.io.IOException("Incomplete APK download")
+                }
+                // The file GitHub published, byte for byte (Android then checks the signature).
+                if (expectedSha != null && sha256Hex(tempApk) != expectedSha) {
+                    tempApk.delete()
+                    throw java.io.IOException("Downloaded APK is damaged (checksum mismatch)")
+                }
                 if (targetApk.exists()) targetApk.delete()
-                tempApk.renameTo(targetApk)
+                if (!tempApk.renameTo(targetApk)) throw java.io.IOException("Could not save downloaded APK")
 
                 _updateState.value = UpdateState.Idle
                 withContext(Dispatchers.Main) {
@@ -201,6 +230,8 @@ class UpdateRepository @Inject constructor(
             } catch (e: Exception) {
                 Log.e("UpdateRepository", "Failed to download APK update", e)
                 _updateState.value = UpdateState.Error(e.message ?: "Download failed")
+            } finally {
+                downloading.set(false)
             }
         }
     }

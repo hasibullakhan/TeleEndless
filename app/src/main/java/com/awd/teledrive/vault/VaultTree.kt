@@ -29,6 +29,12 @@ object VaultTree {
         }
     }
 
+    /** A folder stays addressable until every direct child has a confirmed deletion. */
+    fun deletableFolders(folders: List<VaultEntry.Folder>, entries: List<VaultEntry>, removed: Set<String>): List<VaultEntry.Folder> {
+        val occupied = entries.filter { it.id !in removed }.mapTo(HashSet()) { it.parentId }
+        return folders.filter { it.id !in removed && it.id !in occupied }
+    }
+
     /** Every folder or file below [folderId] (not including it). */
     fun descendants(entries: List<VaultEntry>, folderId: String): List<VaultEntry> {
         val result = ArrayList<VaultEntry>()

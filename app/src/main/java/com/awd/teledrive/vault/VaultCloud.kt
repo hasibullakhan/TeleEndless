@@ -143,7 +143,7 @@ class VaultCloud @Inject constructor(
                 val map = parts[entry.id].orEmpty()
                 val ids = (1 until entry.partCount).mapNotNull { map[it] }
                 // Missing parts are left out: opening such a file then fails instead of giving a broken file.
-                if (ids.size == entry.partCount - 1) entry.copy(partIds = ids) else entry
+                entry.copy(partIds = ids)
             } else entry
         }
     }

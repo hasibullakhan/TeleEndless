@@ -1,6 +1,6 @@
 package com.awd.teledrive.ui.screens.preview
 
-import android.content.ClipData
+import java.io.RandomAccessFile
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,7 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -33,7 +33,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.awd.teledrive.R
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -46,16 +47,20 @@ fun TextViewerScreen(
     var isLoading by remember { mutableStateOf(true) }
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    var page by remember(filePath) { mutableStateOf(0L) }
+    var hasNext by remember(filePath) { mutableStateOf(false) }
     val fileName = filePath.substringAfterLast('/')
 
-    LaunchedEffect(filePath) {
+    LaunchedEffect(filePath, page) {
+        isLoading = true
         try {
-            val file = File(filePath)
-            if (file.exists()) {
-                content = file.readText()
-            }
+            val result = withContext(Dispatchers.IO) { readTextPage(File(filePath), page) }
+            content = result.first
+            hasNext = result.second
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
+            hasNext = false
             content = context.getString(R.string.err_read_file, e.message ?: "")
         } finally {
             isLoading = false
@@ -65,13 +70,26 @@ fun TextViewerScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(fileName, maxLines = 1) },
+                title = {
+                    Column {
+                        Text(fileName, maxLines = 1)
+                        if (page > 0 || hasNext) {
+                            Text(
+                                stringResource(R.string.text_page_number, page + 1),
+                                style = androidx.compose.material3.MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                     }
                 },
                 actions = {
+                    if (page > 0) TextButton(onClick = { page-- }, enabled = !isLoading) { Text(stringResource(R.string.back)) }
+                    if (hasNext) TextButton(onClick = { page++ }, enabled = !isLoading) { Text(stringResource(R.string.next)) }
+
                     IconButton(onClick = {
                         clipboardManager.setText(AnnotatedString(content))
                     }) {
@@ -103,3 +121,26 @@ fun TextViewerScreen(
         }
     }
 }
+
+/** Each UTF-8 code point belongs to the page containing its first byte. */
+internal fun readTextPage(file: File, page: Long): Pair<String, Boolean> =
+    RandomAccessFile(file, "r").use { input ->
+        val size = input.length()
+        val pageBytes = 32 * 1024L
+        fun boundary(position: Long): Long {
+            var offset = position.coerceAtMost(size)
+            input.seek(offset)
+            // A valid UTF-8 character has at most three continuation bytes.
+            repeat(3) {
+                if (offset >= size || input.read() and 0xC0 != 0x80) return offset
+                offset++
+            }
+            return offset
+        }
+        val start = boundary(page * pageBytes)
+        val end = boundary((page + 1) * pageBytes)
+        val bytes = ByteArray((end - start).toInt())
+        input.seek(start)
+        input.readFully(bytes)
+        String(bytes, Charsets.UTF_8) to (end < size)
+    }

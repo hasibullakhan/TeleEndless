@@ -50,31 +50,31 @@ class GalleryTelegram @Inject constructor(
      * Send results by old (temporary) message id, recorded for every send as it arrives (a result
      * can arrive before the caller knows the temporary id). Entries older than 15 minutes are dropped.
      */
-    private val sendResults = ConcurrentHashMap<Long, Pair<Long, TdApi.Object>>()
+    private val sendResults = ConcurrentHashMap<Pair<String, Long>, Pair<Long, TdApi.Object>>()
     /** Last known upload bytes by file id, only while a Gallery upload watches that file. */
-    private val uploadBytes = ConcurrentHashMap<Int, Long>()
-    private val watchedFileIds = ConcurrentHashMap<Int, Boolean>()
+    private val uploadBytes = ConcurrentHashMap<Pair<String, Int>, Long>()
+    private val watchedFileIds = ConcurrentHashMap<Pair<String, Int>, Boolean>()
 
     init {
         scope.launch {
             telegramClient.slotUpdates.collect { slotUpdate ->
                 when (val u = slotUpdate.update) {
-                    is TdApi.UpdateMessageSendSucceeded -> recordResult(u.oldMessageId, u.message)
-                    is TdApi.UpdateMessageSendFailed -> recordResult(u.oldMessageId, u.error ?: TdApi.Error(400, "Send failed"))
-                    is TdApi.UpdateFile -> if (watchedFileIds.containsKey(u.file.id)) uploadBytes[u.file.id] = u.file.remote.uploadedSize
+                    is TdApi.UpdateMessageSendSucceeded -> recordResult(slotUpdate.slotId, u.oldMessageId, u.message)
+                    is TdApi.UpdateMessageSendFailed -> recordResult(slotUpdate.slotId, u.oldMessageId, u.error ?: TdApi.Error(400, "Send failed"))
+                    is TdApi.UpdateFile -> if (watchedFileIds.containsKey(slotUpdate.slotId to u.file.id)) uploadBytes[slotUpdate.slotId to u.file.id] = u.file.remote.uploadedSize
                     else -> Unit
                 }
             }
         }
     }
 
-    private fun recordResult(oldId: Long, result: TdApi.Object) {
+    private fun recordResult(slot: String, oldId: Long, result: TdApi.Object) {
         val now = System.currentTimeMillis()
-        sendResults[oldId] = now to result
+        sendResults[slot to oldId] = now to result
         if (sendResults.size > 200) sendResults.entries.removeIf { now - it.value.first > 15 * 60_000L }
     }
 
-    private fun takeResult(tempId: Long): TdApi.Object? = sendResults.remove(tempId)?.second
+    private fun takeResult(slot: String, tempId: Long): TdApi.Object? = sendResults.remove(slot to tempId)?.second
 
     suspend fun send(slot: String, function: TdApi.Function<out TdApi.Object>, timeoutMs: Long = REQUEST_TIMEOUT_MS): TdApi.Object? =
         withTimeoutOrNull(timeoutMs) {
@@ -291,13 +291,13 @@ class GalleryTelegram @Inject constructor(
 
         val tempId = sent.id
         val fileId = (sent.content as? TdApi.MessageDocument)?.document?.document?.id ?: 0
-        if (fileId != 0) watchedFileIds[fileId] = true
+        if (fileId != 0) watchedFileIds[slot to fileId] = true
         try {
             var lastBytes = -1L
             var lastChange = System.currentTimeMillis()
             var lastPoll = System.currentTimeMillis()
             while (true) {
-                takeResult(tempId)?.let { result ->
+                takeResult(slot, tempId)?.let { result ->
                     when (result) {
                         is TdApi.Message -> return result
                         is TdApi.Error -> throw TelegramError(result.code, result.message)
@@ -308,7 +308,7 @@ class GalleryTelegram @Inject constructor(
                     cancelSend(slot, chatId, tempId, fileId)
                     throw UploadAborted(reason)
                 }
-                val bytes = if (fileId != 0) uploadBytes[fileId] ?: 0L else 0L
+                val bytes = if (fileId != 0) uploadBytes[slot to fileId] ?: 0L else 0L
                 if (bytes > lastBytes) {
                     lastBytes = bytes
                     lastChange = System.currentTimeMillis()
@@ -324,13 +324,13 @@ class GalleryTelegram @Inject constructor(
                     lastPoll = now
                     when (val check = send(slot, TdApi.GetMessage(chatId, tempId), 15_000L)) {
                         is TdApi.Message -> if (check.sendingState is TdApi.MessageSendingStateFailed) {
-                            takeResult(tempId)?.let { if (it is TdApi.Message) return it }
+                            takeResult(slot, tempId)?.let { if (it is TdApi.Message) return it }
                             throw TelegramError(0, "Send failed")
                         }
                         is TdApi.Error -> {
                             // The temporary message is gone: either it was sent (update on its way) or removed.
                             repeat(20) {
-                                takeResult(tempId)?.let { result ->
+                                takeResult(slot, tempId)?.let { result ->
                                     if (result is TdApi.Message) return result
                                     if (result is TdApi.Error) throw TelegramError(result.code, result.message)
                                 }
@@ -350,10 +350,10 @@ class GalleryTelegram @Inject constructor(
             cancelSend(slot, chatId, tempId, fileId)
             throw e
         } finally {
-            sendResults.remove(tempId)
+            sendResults.remove(slot to tempId)
             if (fileId != 0) {
-                watchedFileIds.remove(fileId)
-                uploadBytes.remove(fileId)
+                watchedFileIds.remove(slot to fileId)
+                uploadBytes.remove(slot to fileId)
             }
         }
     }

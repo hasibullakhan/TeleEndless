@@ -285,7 +285,6 @@ fun PreviewPager(
             if (file.localPath != null) {
                 ViewerAction(Icons.Default.DownloadForOffline, stringResource(R.string.save_success)) {
                     onSaveToDevice(file)
-                    Toast.makeText(context, context.getString(R.string.save_success), Toast.LENGTH_SHORT).show()
                 }
                 if (shown != null) {
                     ViewerAction(Icons.Default.Share, stringResource(R.string.share)) {

@@ -6,7 +6,9 @@ import kotlinx.serialization.Serializable
 data class GitHubReleaseAsset(
     val name: String = "",
     val browser_download_url: String = "",
-    val size: Long = 0L
+    val size: Long = 0L,
+    /** "sha256:<hex>", given by GitHub for every release file. */
+    val digest: String? = null
 )
 
 @Serializable

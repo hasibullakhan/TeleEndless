@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
+import com.awd.teledrive.R
 import com.awd.teledrive.data.local.DriveDao
 import com.awd.teledrive.data.local.TransferDao
 import com.awd.teledrive.data.local.TransferEntity
@@ -163,6 +164,7 @@ class TransferRepository @Inject constructor(
                         ?: return@withLock
 
                     val isDownload = entity.isDownload
+                    if (isDownload && isTerminalStatus(entity.status)) return@withLock
                     val isCompleted = if (isDownload) file.local.isDownloadingCompleted else file.remote.isUploadingCompleted
                     val totalSize = when {
                         entity.totalSize > 0L -> entity.totalSize
@@ -177,7 +179,7 @@ class TransferRepository @Inject constructor(
                     val progress = if (isEffectivelyCompleted) 1.0f else maxOf(entity.progress, rawProgress).coerceAtMost(0.99f)
                     val effectiveDownloadedSize = if (isEffectivelyCompleted) totalSize else maxOf(currentSize, (progress * totalSize).toLong())
 
-                    val status = when {
+                    var status = when {
                         isEffectivelyCompleted -> Status.COMPLETED
                         isDownload && file.local.isDownloadingActive -> Status.DOWNLOADING
                         !isDownload && (file.remote.isUploadingActive || file.remote.uploadedSize > 0L) -> Status.UPLOADING
@@ -195,6 +197,17 @@ class TransferRepository @Inject constructor(
                     } else if (fileId != 0 && entity.fileId != fileId) {
                         transferDao.updateFileId(targetUniqueId, fileId)
                         idMigrated = true
+                    }
+
+                    if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
+                        val driveItem = try {
+                            if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (!saveToPublicDownloads(localPath, entity.fileName, driveItem?.createdAt ?: 0L)) {
+                            status = Status.FAILED
+                        }
                     }
 
                     val isTerminal = status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED
@@ -215,14 +228,6 @@ class TransferRepository @Inject constructor(
                     if (isTerminal) {
                         lastUpdateMap.remove(targetUniqueId)
                         lastProgressMap.remove(targetUniqueId)
-                        if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
-                            val driveItem = try {
-                                if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
-                            } catch (_: Exception) {
-                                null
-                            }
-                            saveToPublicDownloads(localPath, entity.fileName, driveItem?.createdAt ?: 0L)
-                        }
 
                         synchronized(queue) {
                             if (uniqueId.isNotEmpty()) {
@@ -307,101 +312,69 @@ class TransferRepository @Inject constructor(
         }
     }
 
-    fun saveToPublicDownloads(internalPath: String, fileName: String, originalTimestampMillis: Long = 0L) {
-        try {
-            val sourceFile = File(internalPath)
-            if (!sourceFile.exists()) {
-                Log.e("TransferRepo", "Source file not found: $internalPath")
-                return
+    fun saveToPublicDownloads(internalPath: String, fileName: String, originalTimestampMillis: Long = 0L): Boolean {
+        return try {
+            val source = File(internalPath)
+            val name = File(fileName).name
+            require(name.isNotBlank() && name != "." && name != "..")
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                ?: "application/octet-stream"
+            val timestamp = originalTimestampMillis.takeIf { it > 0 } ?: com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(source)
+            var custom = secureSettings.getDownloadUri()
+            if (!custom.isNullOrEmpty()) {
+                val tree = runCatching { DocumentFile.fromTreeUri(context, android.net.Uri.parse(custom)) }.getOrNull()
+                if (tree == null || !tree.canWrite()) {
+                    // The chosen folder is gone or its permission was taken away: go back to
+                    // Downloads (as before 3.12.1) and tell the user once.
+                    Log.w("TransferRepo", "Chosen download folder not writable, using Downloads")
+                    secureSettings.saveDownloadUri("")
+                    custom = null
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        android.widget.Toast.makeText(context, R.string.download_folder_lost, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
             }
-
-            val resolvedTimestampMs = if (originalTimestampMillis > 0L) {
-                originalTimestampMillis
+            val resolver = context.contentResolver
+            if (custom.isNullOrEmpty() && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                var target = File(dir, name)
+                var suffix = 1
+                while (!target.createNewFile()) {
+                    target = File(dir, "${File(name).nameWithoutExtension} (${suffix++})" + File(name).extension.let { if (it.isEmpty()) "" else ".$it" })
+                }
+                try {
+                    source.inputStream().use { input -> target.outputStream().use { input.copyTo(it) } }
+                    com.awd.teledrive.core.utils.FileUtils.restoreOriginalTimestampAndScan(context, target, timestamp)
+                } catch (e: Exception) { target.delete(); throw e }
             } else {
-                com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(sourceFile)
-            }
-
-            val userDownloadUri = secureSettings.getDownloadUri()
-            if (!userDownloadUri.isNullOrEmpty()) {
-                saveToUserSelectedFolder(sourceFile, fileName, userDownloadUri)
-                return
-            }
-
-            val extension = fileName.substringAfterLast('.', "").lowercase()
-            val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
-
-            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (downloadsDir != null && (downloadsDir.exists() || downloadsDir.mkdirs()) && downloadsDir.canWrite()) {
-                val destFile = File(downloadsDir, fileName)
-                FileOutputStream(destFile).use { output ->
-                    FileInputStream(sourceFile).use { input ->
-                        input.copyTo(output)
+                val uri = if (!custom.isNullOrEmpty()) {
+                    val dir = DocumentFile.fromTreeUri(context, android.net.Uri.parse(custom))
+                    requireNotNull(dir?.createFile(mime, name)?.uri)
+                } else {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
+                    requireNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
                 }
-                com.awd.teledrive.core.utils.FileUtils.restoreOriginalTimestampAndScan(context, destFile, resolvedTimestampMs)
-                return
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val contentValues = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    if (resolvedTimestampMs > 0L) {
-                        put(MediaStore.MediaColumns.DATE_MODIFIED, resolvedTimestampMs / 1000L)
-                        put(MediaStore.MediaColumns.DATE_TAKEN, resolvedTimestampMs)
-                    }
-                }
-
-                val resolver = context.contentResolver
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-
-                if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { output ->
-                        FileInputStream(sourceFile).use { input ->
-                            input.copyTo(output)
+                try {
+                    requireNotNull(resolver.openOutputStream(uri)).use { output -> source.inputStream().use { it.copyTo(output) } }
+                    if (custom.isNullOrEmpty()) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                            if (timestamp > 0) put(MediaStore.MediaColumns.DATE_MODIFIED, timestamp / 1000)
                         }
+                        check(resolver.update(uri, values, null, null) > 0)
                     }
-                    if (resolvedTimestampMs > 0L) {
-                        try {
-                            val tsValues = ContentValues().apply {
-                                put(MediaStore.MediaColumns.DATE_MODIFIED, resolvedTimestampMs / 1000L)
-                                put(MediaStore.MediaColumns.DATE_TAKEN, resolvedTimestampMs)
-                            }
-                            resolver.update(uri, tsValues, null, null)
-                        } catch (_: Exception) {}
-                    }
-                    Log.d("TransferRepo", "Saved to Downloads folder: $fileName")
-                }
+                } catch (e: Exception) { runCatching { resolver.delete(uri, null, null) }; throw e }
             }
+            true
         } catch (e: Exception) {
-            Log.e("TransferRepo", "Error saving file: ${e.message}")
-        }
-    }
-
-    private fun saveToUserSelectedFolder(sourceFile: File, fileName: String, uriString: String) {
-        try {
-            val treeUri = android.net.Uri.parse(uriString)
-            val docUri = DocumentFile.fromTreeUri(context, treeUri)
-
-            if (docUri == null || !docUri.canWrite()) {
-                secureSettings.saveDownloadUri("")
-                return
-            }
-
-            val extension = fileName.substringAfterLast('.', "").lowercase()
-            val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
-
-            val newFile = docUri.createFile(mimeType, fileName)
-            if (newFile != null) {
-                context.contentResolver.openOutputStream(newFile.uri)?.use { output ->
-                    FileInputStream(sourceFile).use { input ->
-                        input.copyTo(output)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e("TransferRepo", "Failed saving to custom folder: ${e.message}")
+            Log.e("TransferRepo", "Saving download failed", e)
+            false
         }
     }
 

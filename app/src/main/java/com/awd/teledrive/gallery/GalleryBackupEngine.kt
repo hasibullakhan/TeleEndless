@@ -131,6 +131,8 @@ class GalleryBackupEngine @Inject constructor(
 
     private val runLocks = ConcurrentHashMap<String, Mutex>()
     private val scanLocks = ConcurrentHashMap<String, Mutex>()
+    /** Whether the last scan per account read every storage volume (for a pass that waited on it). */
+    private val lastScanComplete = ConcurrentHashMap<String, Boolean>()
     private val indexLocks = ConcurrentHashMap<String, Mutex>()
     private val presenceLocks = ConcurrentHashMap<String, Mutex>()
     private val trashLocks = ConcurrentHashMap<String, Mutex>()
@@ -266,7 +268,7 @@ class GalleryBackupEngine @Inject constructor(
         }
 
         setPhase(GalleryPhase.SCANNING)
-        scan(slot, force = false)
+        val scanComplete = scan(slot, force = false)
         applyFilters(slot)
         reconcileUploading(slot)
 
@@ -283,7 +285,11 @@ class GalleryBackupEngine @Inject constructor(
                     else dao.nextBatchSelected(settings.selectedBuckets.toList(), now, GalleryPolicy.MAX_AUTOMATIC_ATTEMPTS, BATCH)
                 }
             }
-            if (batch.isEmpty()) return GalleryStopReason.NONE
+            if (batch.isEmpty()) {
+                if (scanComplete) return GalleryStopReason.NONE
+                noteError("scan:incomplete")
+                return GalleryStopReason.ERROR
+            }
             conditionStop(settings)?.let { return it }
             beforeUpload()
             setPhase(GalleryPhase.UPLOADING)
@@ -999,13 +1005,19 @@ class GalleryBackupEngine @Inject constructor(
     suspend fun scan(slot: String, force: Boolean): Boolean = withContext(Dispatchers.IO) {
         val s = clean(slot)
         val mutex = lock(scanLocks, s)
-        if (!mutex.tryLock()) return@withContext false
+        if (!mutex.tryLock()) {
+            // Another scan of this account is running (Gallery opened, new photo noticed): wait
+            // for it and use its result instead of reporting a failed scan.
+            mutex.withLock { }
+            return@withContext lastScanComplete[s] ?: false
+        }
+        var complete = false
         try {
             _state.update { if (it.slot == s) it.copy(scanning = true) else it }
             val settings = settingsStore.read(s)
             if (!settings.setupDone || mediaStore.mediaAccess() == MediaAccess.NONE) return@withContext false
             val selection = settings.selection
-            if (selection.isEmpty) return@withContext true
+            if (selection.isEmpty) { complete = true; return@withContext true }
             val dao = dao(s)
             val now = System.currentTimeMillis()
             val volumes = mediaStore.volumes()
@@ -1051,8 +1063,10 @@ class GalleryBackupEngine @Inject constructor(
             }
             if (okVolumes.size == volumes.size) settingsStore.putLong(s, K_SCAN_SINCE_SEC, now / 1000 - 10)
             applyFilters(s)
-            true
+            complete = okVolumes.size == volumes.size
+            complete
         } finally {
+            lastScanComplete[s] = complete
             _state.update { if (it.slot == s) it.copy(scanning = false) else it }
             mutex.unlock()
         }
