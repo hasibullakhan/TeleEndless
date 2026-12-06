@@ -574,7 +574,7 @@ class VaultManager @Inject constructor(
                 emit(VaultNotice.OFFLINE_LIST)
                 return false
             }
-            if (session.currentKeys() == null) return false
+            if (session.currentKeys() !== keys || slot() != slot) return false
             // A file uploaded while the scan ran may be missing from it: keep what was added in the last 2 minutes.
             val now = System.currentTimeMillis()
             val have = scanned.map { it.id }.toHashSet()
@@ -731,7 +731,12 @@ class VaultManager @Inject constructor(
         } else local
         val doomed = LinkedHashMap<String, VaultEntry>()
         for (e in items) {
-            doomed[e.id] = all.firstOrNull { it.id == e.id } ?: return@withContext false
+            val current = all.firstOrNull { it.id == e.id }
+            if (current == null || current.trashedAt != e.trashedAt || slot() != slot) {
+                emit(VaultNotice.ACTION_FAILED)
+                return@withContext false
+            }
+            doomed[e.id] = current
             if (e is VaultEntry.Folder) VaultTree.descendants(all, e.id).forEach { doomed[it.id] = it }
         }
         val removed = mutableSetOf<String>()
