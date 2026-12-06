@@ -3,6 +3,14 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.12.4-beta (2026-12-06)
+
+**Easier login**
+- New "Login tutorial" card at the top of the login and "Add another account" screens. It opens the step-by-step guide in your language.
+- A clear "Need an API ID and API Hash?" card at the bottom with a button to Telegram's official site my.telegram.org.
+- The Two-Step Verification screen now explains that it wants your existing Telegram password (not a new TeleNest password), shows your Telegram password hint, and says what to do if you forgot it.
+- Settings › About has a "Login tutorial" link.
+
 ## 3.12.2 (2026-12-06)
 
 Includes everything from 3.12.1-beta and 3.12.2-beta.

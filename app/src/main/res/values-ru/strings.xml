@@ -67,4 +67,21 @@
     <string name="restart_app">Перезапустить</string>
     <string name="back">Назад</string>
     <string name="close">Закрыть</string>
+
+    <!-- Login help (tutorial, my.telegram.org, two-step password) -->
+    <string name="login_tutorial_title">Впервые здесь? Посмотрите инструкцию по входу</string>
+    <string name="login_tutorial_desc">Пошагово с картинками: получите API ID и API Hash, затем войдите.</string>
+    <string name="login_tutorial_open">Открыть инструкцию</string>
+    <string name="login_tutorial_row">Инструкция по входу</string>
+    <string name="api_site_title">Нужны API ID и API Hash?</string>
+    <string name="api_site_desc">Получите их бесплатно на официальном сайте Telegram my.telegram.org: войдите по номеру телефона, откройте \"API development tools\" и создайте приложение. Затем скопируйте оба кода в поля выше.</string>
+    <string name="api_site_button">Открыть my.telegram.org</string>
+    <string name="two_step_info_title">Это ваш пароль Telegram</string>
+    <string name="two_step_info_not_new">Это не новый пароль для TeleNest. Это пароль двухэтапной аутентификации, который вы раньше задали в Telegram (Настройки › Конфиденциальность › Двухэтапная аутентификация).</string>
+    <string name="two_step_info_why">Telegram спрашивает его только у аккаунтов, где этот пароль включён. Аккаунты без него пропускают этот шаг.</string>
+    <string name="two_step_info_private">TeleNest отправляет его только в Telegram, чтобы завершить вход, и никогда не сохраняет.</string>
+    <string name="two_step_hint">Ваша подсказка: %1$s</string>
+    <string name="two_step_forgot">Забыли? В приложении Telegram откройте Настройки › Конфиденциальность › Двухэтапная аутентификация и нажмите \"Забыли пароль?\". TeleNest не может его увидеть или сбросить.</string>
+    <string name="telegram_password_label">Пароль Telegram</string>
+    <string name="no_browser_found">Не найден браузер, чтобы открыть ссылку.</string>
 </resources>

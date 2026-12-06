@@ -67,4 +67,21 @@
     <string name="restart_app">Reiniciar aplicativo</string>
     <string name="back">Voltar</string>
     <string name="close">Fechar</string>
+
+    <!-- Login help (tutorial, my.telegram.org, two-step password) -->
+    <string name="login_tutorial_title">Novo por aqui? Veja o tutorial de login</string>
+    <string name="login_tutorial_desc">Passo a passo com imagens: obtenha seu API ID e API Hash e depois faça login.</string>
+    <string name="login_tutorial_open">Abrir tutorial</string>
+    <string name="login_tutorial_row">Tutorial de login</string>
+    <string name="api_site_title">Precisa de um API ID e API Hash?</string>
+    <string name="api_site_desc">Obtenha-os grátis no site oficial do Telegram, my.telegram.org: entre com seu número de telefone, abra \"API development tools\" e crie um app. Depois copie os dois códigos nas caixas acima.</string>
+    <string name="api_site_button">Abrir my.telegram.org</string>
+    <string name="two_step_info_title">Esta é a sua senha do Telegram</string>
+    <string name="two_step_info_not_new">Não é uma senha nova para o TeleNest. É a senha de verificação em duas etapas que você definiu antes no Telegram (Configurações › Privacidade e Segurança › Verificação em Duas Etapas).</string>
+    <string name="two_step_info_why">O Telegram só pede essa senha em contas que a ativaram. Contas sem ela pulam esta etapa.</string>
+    <string name="two_step_info_private">O TeleNest a envia apenas ao Telegram para concluir o login e nunca a salva.</string>
+    <string name="two_step_hint">Sua dica: %1$s</string>
+    <string name="two_step_forgot">Esqueceu? No app do Telegram abra Configurações › Privacidade e Segurança › Verificação em Duas Etapas e toque em \"Esqueceu a senha?\". O TeleNest não pode vê-la nem redefini-la.</string>
+    <string name="telegram_password_label">Senha do Telegram</string>
+    <string name="no_browser_found">Nenhum navegador encontrado para abrir o link.</string>
 </resources>

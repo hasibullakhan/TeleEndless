@@ -67,4 +67,21 @@
     <string name="restart_app">Redémarrer l\'application</string>
     <string name="back">Retour</string>
     <string name="close">Fermer</string>
+
+    <!-- Login help (tutorial, my.telegram.org, two-step password) -->
+    <string name="login_tutorial_title">Nouveau ? Regardez le tutoriel de connexion</string>
+    <string name="login_tutorial_desc">Étape par étape avec des images : obtenez votre API ID et votre API Hash, puis connectez-vous.</string>
+    <string name="login_tutorial_open">Ouvrir le tutoriel</string>
+    <string name="login_tutorial_row">Tutoriel de connexion</string>
+    <string name="api_site_title">Besoin d\'un API ID et d\'un API Hash ?</string>
+    <string name="api_site_desc">Obtenez-les gratuitement sur le site officiel de Telegram, my.telegram.org : connectez-vous avec votre numéro de téléphone, ouvrez \"API development tools\" et créez une app. Copiez ensuite les deux codes dans les champs ci-dessus.</string>
+    <string name="api_site_button">Ouvrir my.telegram.org</string>
+    <string name="two_step_info_title">C\'est votre mot de passe Telegram</string>
+    <string name="two_step_info_not_new">Ce n\'est pas un nouveau mot de passe pour TeleNest. C\'est le mot de passe de validation en deux étapes que vous avez défini dans Telegram (Paramètres › Confidentialité et sécurité › Validation en deux étapes).</string>
+    <string name="two_step_info_why">Telegram ne le demande que pour les comptes où il est activé. Les comptes sans ce mot de passe passent cette étape.</string>
+    <string name="two_step_info_private">TeleNest l\'envoie uniquement à Telegram pour terminer la connexion et ne l\'enregistre jamais.</string>
+    <string name="two_step_hint">Votre indice : %1$s</string>
+    <string name="two_step_forgot">Oublié ? Dans l\'app Telegram, ouvrez Paramètres › Confidentialité et sécurité › Validation en deux étapes et touchez \"Mot de passe oublié ?\". TeleNest ne peut ni le voir ni le réinitialiser.</string>
+    <string name="telegram_password_label">Mot de passe Telegram</string>
+    <string name="no_browser_found">Aucun navigateur trouvé pour ouvrir le lien.</string>
 </resources>
