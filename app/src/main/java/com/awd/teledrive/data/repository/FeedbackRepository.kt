@@ -151,6 +151,8 @@ class FeedbackRepository @Inject constructor(
     }
 
     companion object {
+        /** Safety cap that matches the server's table rule (the real limit users hit is the 10 MB below). */
+        const val MAX_SCREENSHOTS = 50
         /** All screenshots of one feedback together may be at most 10 MB (checked on the originals). */
         const val MAX_TOTAL_BYTES = 10L * 1024 * 1024
         const val TOO_LARGE = "too_large"
