@@ -117,7 +117,6 @@ fun NavGraph(navController: NavHostController) {
     val isLocked by securityViewModel.isLocked.collectAsState()
     val loginUiState by loginViewModel.uiState.collectAsState()
     val isSecureActive by securityViewModel.isSecureModeActive.collectAsState(false)
-    val showCacheWarning by settingsViewModel.showCacheWarning.collectAsState()
     val pendingSharedFiles by com.awd.teledrive.MainActivity.pendingSharedFiles.collectAsState()
     val isStagingSharedFiles by com.awd.teledrive.MainActivity.isStagingSharedFiles.collectAsState()
 
@@ -431,20 +430,4 @@ fun NavGraph(navController: NavHostController) {
         AppLockScreen(viewModel = securityViewModel)
     }
 
-    if (showCacheWarning) {
-        AlertDialog(
-            onDismissRequest = { settingsViewModel.dismissCacheWarning() },
-            title = { Text(stringResource(R.string.clear_cache_confirm_title)) },
-            text = { Text(stringResource(R.string.cache_limit_reached_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    settingsViewModel.clearCache()
-                    settingsViewModel.dismissCacheWarning()
-                }) { Text(stringResource(R.string.clear_now), color = MaterialTheme.colorScheme.primary) }
-            },
-            dismissButton = {
-                TextButton(onClick = { settingsViewModel.dismissCacheWarning() }) { Text(stringResource(R.string.later)) }
-            }
-        )
-    }
 }

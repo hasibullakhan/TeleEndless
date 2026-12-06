@@ -202,7 +202,14 @@
     <string name="category_database">Database &amp; System</string>
     <string name="category_database_desc">Essential files for app operation and file metadata.</string>
     <string name="category_media_files">Media &amp; Files</string>
-    <string name="category_media_files_desc">Photos, videos, and documents saved locally for offline access.</string>
+    <string name="category_media_files_desc">Files you opened or downloaded in the app. Counted in the cache limit; the oldest are deleted first.</string>
+    <string name="cache_used_of_limit">%1$s of %2$s used</string>
+    <string name="cache_used_no_limit">%1$s used · no limit</string>
+    <string name="cache_auto_trim_note">When the limit is reached, the oldest cached files are deleted automatically and the newest stay. Offline files and uploads are never deleted.</string>
+    <string name="category_temp_uploads">Uploads in progress</string>
+    <string name="category_temp_uploads_desc">Temporary copies of files being uploaded. Deleted as soon as the upload ends. Not counted in the limit.</string>
+    <string name="category_offline">Offline files</string>
+    <string name="category_offline_desc">Files you made available offline. Not counted in the cache limit and never deleted automatically.</string>
     <string name="auto_download_thumbnails">Auto-download Thumbnails</string>
     <string name="auto_download_thumbnails_desc">Automatically download image previews while browsing.</string>
     <string name="cloud_analysis">Cloud Storage Analysis</string>

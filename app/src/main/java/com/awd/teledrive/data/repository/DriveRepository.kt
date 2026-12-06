@@ -1549,7 +1549,8 @@ class DriveRepository @Inject constructor(
                 mimeType = entity.mimeType,
                 telegramFileId = entity.telegramFileId,
                 thumbnailPath = entity.thumbnailPath,
-                localPath = validOfflinePath ?: entity.localPath,
+                // A cached copy may have been removed by the cache limit (CacheJanitor): never show it as on the phone.
+                localPath = validOfflinePath ?: entity.localPath?.takeIf { it.isNotEmpty() && isOfflineFilePresentCached(it) },
                 isStarred = entity.isStarred,
                 remoteUniqueId = entity.remoteUniqueId ?: "",
                 splitGroupId = entity.splitGroupId,
@@ -2697,6 +2698,7 @@ class DriveRepository @Inject constructor(
             scope.launch {
                 splitUploadMutex.withLock {
                     if (!FileUtils.hasEnoughSpace(context, sourceFile.length())) {
+                        CacheFiles.deleteStagedUploadCopy(context, sourceFile)
                         transferRepository.addTransfer(
                             0, "prep_" + System.nanoTime(), originalFileName, false,
                             sourceFile.length(), status = TransferRepository.Status.FAILED
@@ -2710,6 +2712,8 @@ class DriveRepository @Inject constructor(
                             transferRepository.updateTransferManual(placeholderId, progress, context.getString(R.string.splitting_file_perc, (progress * 100).toInt()), throttled = true)
                         }
                         transferRepository.removeTransfer(placeholderId)
+                        // The parts are separate files now; a staged copy of the whole file is not needed.
+                        CacheFiles.deleteStagedUploadCopy(context, sourceFile)
                         val groupId = FileUtils.generateSplitGroupId()
                         val partMessageIds = mutableListOf<Long>()
 
@@ -2736,6 +2740,7 @@ class DriveRepository @Inject constructor(
                         }
                     } catch (e: Exception) {
                         transferRepository.updateTransferManual(placeholderId, 0f, context.getString(R.string.split_fail))
+                        CacheFiles.deleteStagedUploadCopy(context, sourceFile)
                     }
                 }
             }
@@ -2837,6 +2842,7 @@ class DriveRepository @Inject constructor(
                     val reason = if (e is com.awd.teledrive.data.secure.DriveKeyRing.KeyUnavailableException) context.getString(R.string.drive_key_unavailable) else "Encryption failed"
                     transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + (reason))
                     try { tempEncFile?.parentFile?.deleteRecursively() } catch (_: Exception) {}
+                    if (!deleteSourceAfter) CacheFiles.deleteStagedUploadCopy(context, java.io.File(filePath))
                     return@enqueueTransfer 
                 }
             }
@@ -3034,6 +3040,9 @@ class DriveRepository @Inject constructor(
                         Log.d("DriveRepo", "Cleaned up source part: $filePath")
                     }
                 }
+                // The copy staged in the app's cache for this upload (picker, share, camera, Gallery
+                // "copy to Drive") is not needed any more: it must never stay behind as cache.
+                if (!deleteSourceAfter) CacheFiles.deleteStagedUploadCopy(context, java.io.File(filePath))
             } catch (e: Exception) {
                 Log.e("DriveRepo", "Failed to cleanup temp files", e)
             }
