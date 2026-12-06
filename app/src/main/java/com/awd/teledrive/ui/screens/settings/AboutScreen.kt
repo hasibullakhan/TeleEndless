@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.Info
@@ -227,6 +228,19 @@ fun AboutScreen(
                 onClick = {
                     val intent = Intent(Intent.ACTION_VIEW, "https://telenest.hasibulla.live/".toUri())
                     context.startActivity(intent)
+                }
+            )
+
+            SettingsClickableRow(
+                icon = Icons.AutoMirrored.Filled.MenuBook,
+                title = stringResource(R.string.login_tutorial_row),
+                subtitle = "tutorial.hasibulla.live",
+                accent = SettingsAccent.Violet,
+                onClick = {
+                    com.awd.teledrive.ui.screens.auth.openWebPage(
+                        context,
+                        com.awd.teledrive.ui.screens.auth.LoginLinks.tutorialUrl(context)
+                    )
                 }
             )
 

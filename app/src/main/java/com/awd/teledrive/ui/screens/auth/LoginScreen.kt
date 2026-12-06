@@ -319,6 +319,9 @@ fun LoginContent(
 
                 when (uiState) {
                     is LoginUiState.InitialSetup -> {
+                        // Tutorial first: above every box (owner's choice)
+                        LoginTutorialCard(modifier = Modifier.padding(bottom = 18.dp))
+
                         // Direct 3-box layout: 1. API ID, 2. API Hash, 3. Phone Number with Country Code Selector
                         Card(
                             shape = MaterialTheme.shapes.large,
@@ -490,15 +493,8 @@ fun LoginContent(
                             }
                         }
 
-                        TextButton(
-                            onClick = {
-                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://my.telegram.org"))
-                                context.startActivity(intent)
-                            },
-                            modifier = Modifier.padding(top = 12.dp)
-                        ) {
-                            Text(stringResource(R.string.api_hint), fontSize = 12.sp)
-                        }
+                        // Where API ID / API Hash come from: at the very bottom
+                        TelegramApiSiteCard(modifier = Modifier.padding(top = 24.dp, bottom = 8.dp))
                     }
 
                     is LoginUiState.EnteringCode -> {
@@ -552,13 +548,14 @@ fun LoginContent(
                     }
 
                     is LoginUiState.EnteringPassword -> {
+                        TwoStepPasswordInfo(hint = uiState.hint, modifier = Modifier.padding(bottom = 18.dp))
                         OutlinedTextField(
                             value = password,
                             onValueChange = {
                                 password = it
                                 onClearError()
                             },
-                            label = { Text(stringResource(R.string.password)) },
+                            label = { Text(stringResource(R.string.telegram_password_label)) },
                             modifier = Modifier.fillMaxWidth(),
                             visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
@@ -594,6 +591,7 @@ fun LoginContent(
                                 Text(stringResource(R.string.unlock), style = MaterialTheme.typography.titleMedium)
                             }
                         }
+                        TwoStepForgotNote(modifier = Modifier.padding(top = 14.dp))
                         if (canCancelAddAccount) {
                             Spacer(modifier = Modifier.height(12.dp))
                             OutlinedButton(

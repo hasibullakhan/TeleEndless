@@ -626,4 +626,21 @@
     <string name="drive_key_unavailable">Encryption key not ready. Check the internet connection and try again.</string>
     <string name="download_folder_lost">The chosen download folder can no longer be used. Files now go to Downloads. You can choose a folder again in Settings.</string>
     <string name="text_page_number">Page %1$d (copy copies this page)</string>
+
+    <!-- Login help (tutorial, my.telegram.org, two-step password) -->
+    <string name="login_tutorial_title">New here? Watch the login tutorial</string>
+    <string name="login_tutorial_desc">Step by step with pictures: get your API ID and API Hash, then log in.</string>
+    <string name="login_tutorial_open">Open tutorial</string>
+    <string name="login_tutorial_row">Login tutorial</string>
+    <string name="api_site_title">Need an API ID and API Hash?</string>
+    <string name="api_site_desc">Get them free on Telegram\'s official website my.telegram.org: log in with your phone number, open \"API development tools\" and create an app. Then copy the two codes into the boxes above.</string>
+    <string name="api_site_button">Open my.telegram.org</string>
+    <string name="two_step_info_title">This is your Telegram password</string>
+    <string name="two_step_info_not_new">It is not a new password for TeleNest. It is the Two-Step Verification password you set earlier in Telegram (Settings › Privacy and Security › Two-Step Verification).</string>
+    <string name="two_step_info_why">Telegram only asks for it on accounts that have this password turned on. Accounts without one skip this step.</string>
+    <string name="two_step_info_private">TeleNest sends it only to Telegram to finish the login and never saves it.</string>
+    <string name="two_step_hint">Your hint: %1$s</string>
+    <string name="two_step_forgot">Forgot it? In the Telegram app open Settings › Privacy and Security › Two-Step Verification and tap \"Forgot password?\". TeleNest cannot see or reset it.</string>
+    <string name="telegram_password_label">Telegram password</string>
+    <string name="no_browser_found">No browser found to open the link.</string>
 </resources>

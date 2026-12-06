@@ -623,4 +623,21 @@
     <string name="copied_items_toast">%1$dটি আইটেম %2$s-এ কপি হয়েছে</string>
     <string name="download_folder_lost">বেছে নেওয়া ডাউনলোড ফোল্ডারটা আর ব্যবহার করা যাচ্ছে না। ফাইল এখন Downloads-এ যাবে। Settings থেকে আবার ফোল্ডার বেছে নিতে পারবেন।</string>
     <string name="text_page_number">পাতা %1$d (Copy শুধু এই পাতা কপি করে)</string>
+
+    <!-- Login help (tutorial, my.telegram.org, two-step password) -->
+    <string name="login_tutorial_title">নতুন? লগইন টিউটোরিয়াল দেখুন</string>
+    <string name="login_tutorial_desc">ছবি দিয়ে ধাপে ধাপে: API ID আর API Hash নিন, তারপর লগইন করুন।</string>
+    <string name="login_tutorial_open">টিউটোরিয়াল খুলুন</string>
+    <string name="login_tutorial_row">লগইন টিউটোরিয়াল</string>
+    <string name="api_site_title">API ID আর API Hash লাগবে?</string>
+    <string name="api_site_desc">Telegram-এর অফিসিয়াল ওয়েবসাইট my.telegram.org থেকে ফ্রিতে নিন: ফোন নম্বর দিয়ে লগইন করুন, \"API development tools\" খুলুন আর একটা app বানান। তারপর দুটো কোড উপরের বক্সে কপি করে দিন।</string>
+    <string name="api_site_button">my.telegram.org খুলুন</string>
+    <string name="two_step_info_title">এটা আপনার Telegram-এর পাসওয়ার্ড</string>
+    <string name="two_step_info_not_new">এটা TeleNest-এর নতুন কোনো পাসওয়ার্ড না। এটা সেই Two-Step Verification পাসওয়ার্ড, যেটা আপনি আগে Telegram-এ সেট করেছিলেন (Settings › Privacy and Security › Two-Step Verification)।</string>
+    <string name="two_step_info_why">যেসব অ্যাকাউন্টে এই পাসওয়ার্ড চালু আছে, শুধু সেগুলোতেই Telegram এটা চায়। পাসওয়ার্ড না থাকলে এই ধাপ আসে না।</string>
+    <string name="two_step_info_private">TeleNest এটা শুধু লগইন শেষ করতে Telegram-কে পাঠায়, কোথাও সেভ করে না।</string>
+    <string name="two_step_hint">আপনার হিন্ট: %1$s</string>
+    <string name="two_step_forgot">ভুলে গেছেন? Telegram app-এ Settings › Privacy and Security › Two-Step Verification খুলে \"Forgot password?\" চাপুন। TeleNest এটা দেখতে বা রিসেট করতে পারে না।</string>
+    <string name="telegram_password_label">Telegram পাসওয়ার্ড</string>
+    <string name="no_browser_found">লিংক খোলার মতো কোনো ব্রাউজার পাওয়া যায়নি।</string>
 </resources>

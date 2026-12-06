@@ -67,4 +67,21 @@
     <string name="restart_app">Reiniciar aplicación</string>
     <string name="back">Atrás</string>
     <string name="close">Cerrar</string>
+
+    <!-- Login help (tutorial, my.telegram.org, two-step password) -->
+    <string name="login_tutorial_title">¿Eres nuevo? Mira el tutorial de inicio de sesión</string>
+    <string name="login_tutorial_desc">Paso a paso con imágenes: consigue tu API ID y API Hash y luego inicia sesión.</string>
+    <string name="login_tutorial_open">Abrir tutorial</string>
+    <string name="login_tutorial_row">Tutorial de inicio de sesión</string>
+    <string name="api_site_title">¿Necesitas un API ID y un API Hash?</string>
+    <string name="api_site_desc">Consíguelos gratis en la web oficial de Telegram, my.telegram.org: inicia sesión con tu número de teléfono, abre \"API development tools\" y crea una app. Después copia los dos códigos en las casillas de arriba.</string>
+    <string name="api_site_button">Abrir my.telegram.org</string>
+    <string name="two_step_info_title">Esta es tu contraseña de Telegram</string>
+    <string name="two_step_info_not_new">No es una contraseña nueva para TeleNest. Es la contraseña de verificación en dos pasos que configuraste antes en Telegram (Ajustes › Privacidad y seguridad › Verificación en dos pasos).</string>
+    <string name="two_step_info_why">Telegram solo la pide en las cuentas que la tienen activada. Las cuentas sin ella se saltan este paso.</string>
+    <string name="two_step_info_private">TeleNest solo la envía a Telegram para completar el inicio de sesión y nunca la guarda.</string>
+    <string name="two_step_hint">Tu pista: %1$s</string>
+    <string name="two_step_forgot">¿La olvidaste? En la app de Telegram abre Ajustes › Privacidad y seguridad › Verificación en dos pasos y toca \"¿Olvidaste tu contraseña?\". TeleNest no puede verla ni restablecerla.</string>
+    <string name="telegram_password_label">Contraseña de Telegram</string>
+    <string name="no_browser_found">No se encontró ningún navegador para abrir el enlace.</string>
 </resources>

@@ -20,7 +20,8 @@ import javax.inject.Inject
 sealed class LoginUiState {
     object InitialSetup : LoginUiState()
     object EnteringCode : LoginUiState()
-    object EnteringPassword : LoginUiState()
+    /** [hint] = the password hint the user set in Telegram (may be empty). */
+    data class EnteringPassword(val hint: String = "") : LoginUiState()
     object Loading : LoginUiState()
     object Success : LoginUiState()
 }
@@ -73,7 +74,7 @@ class LoginViewModel @Inject constructor(
                 is TdApi.AuthorizationStateWaitTdlibParameters,
                 is TdApi.AuthorizationStateWaitPhoneNumber -> LoginUiState.InitialSetup
                 is TdApi.AuthorizationStateWaitCode -> LoginUiState.EnteringCode
-                is TdApi.AuthorizationStateWaitPassword -> LoginUiState.EnteringPassword
+                is TdApi.AuthorizationStateWaitPassword -> LoginUiState.EnteringPassword(state.passwordHint.orEmpty().trim())
                 is TdApi.AuthorizationStateReady -> LoginUiState.Success
                 null -> {
                     if (!authRepository.isApiConfigured()) LoginUiState.InitialSetup
