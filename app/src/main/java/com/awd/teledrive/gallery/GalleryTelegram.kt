@@ -376,6 +376,8 @@ class GalleryTelegram @Inject constructor(
     /** Downloads a file completely and returns its local path, or null. */
     suspend fun downloadFile(slot: String, fileId: Int, priority: Int, timeoutMs: Long): String? {
         if (fileId == 0) return null
+        // Preview making must never cancel or delete this download.
+        com.awd.teledrive.data.repository.UserRequestedFiles.add(fileId)
         val res = send(slot, TdApi.DownloadFile(fileId, priority, 0, 0, true), timeoutMs) as? TdApi.File ?: return null
         return res.local.path.takeIf { res.local.isDownloadingCompleted && it.isNotEmpty() }
     }

@@ -472,6 +472,7 @@ class GalleryRepository @Inject constructor(
         // The message gives this run's file id (a stored id may mean another file after a restart).
         val fileId = freshIds(slot, row.chatId, row.messageId)?.fileId?.takeIf { it != 0 } ?: return@withContext null
         existingLocalPath(slot, row, fileId)?.let { return@withContext it }
+        com.awd.teledrive.data.repository.UserRequestedFiles.add(fileId)
         telegram.send(slot, org.drinkless.tdlib.TdApi.DownloadFile(fileId, 32, 0, 0, false))
         var done = false
         try {

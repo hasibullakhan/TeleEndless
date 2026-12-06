@@ -426,8 +426,29 @@ fun NavGraph(navController: NavHostController) {
         }
     }
 
+    // Start-up cover with the logo until the app knows the account state and Home has its folders
+    // (at most a few seconds). Shown once per app start.
+    val homeReady by StartupGate.homeReady.collectAsState()
+    var startupOver by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
+    val startupSplashNeeded = !startupOver && when (loginUiState) {
+        is com.awd.teledrive.ui.screens.auth.LoginUiState.Loading -> true
+        is com.awd.teledrive.ui.screens.auth.LoginUiState.Success -> !homeReady
+        else -> false
+    }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(STARTUP_SPLASH_MAX_MS)
+        startupOver = true
+    }
+    LaunchedEffect(startupSplashNeeded, loginUiState) {
+        if (!startupSplashNeeded && loginUiState !is com.awd.teledrive.ui.screens.auth.LoginUiState.Loading) startupOver = true
+    }
+    StartupSplash(visible = startupSplashNeeded)
+
     if (isLocked) {
         AppLockScreen(viewModel = securityViewModel)
     }
 
 }
+
+/** The start-up cover never stays longer than this, whatever is still loading. */
+private const val STARTUP_SPLASH_MAX_MS = 6_000L

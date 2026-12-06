@@ -681,10 +681,11 @@ private fun BoxScope.CloudThumb(
     // Read from the message in this app run: a file id stored earlier may now mean another file.
     val fileId by produceState<Int?>(initialValue = null, row.chatId, row.messageId) { value = resolveFileId(row) }
     val freshId = fileId
-    // A photo that is not on this phone: Telegram keeps only a small (blurry) preview, so a sharp
-    // copy is made from the original while it is on screen (same as Drive, see SharpPreviewManager).
+    // A photo or video that is not on this phone: Telegram keeps only a small (blurry) preview, so a
+    // sharp copy is made while it is on screen (same as Drive, see SharpPreviewManager; videos need
+    // only the few MB that hold their first picture).
     val sharpFile = remember(row.chatId, row.messageId, p, row.localPath, freshId) {
-        if (row.isVideo || row.partCount > 1 || row.remoteUniqueId.isNullOrBlank() || freshId == null) null
+        if (row.partCount > 1 || row.remoteUniqueId.isNullOrBlank() || freshId == null) null
         else com.awd.teledrive.domain.model.DriveItem.File(
             id = row.messageId,
             parentChatId = row.chatId,

@@ -4,12 +4,25 @@ package com.awd.teledrive.core.utils
  * The cache size rule, like a security-camera recorder: everything that counts as cache is sorted
  * from newest to oldest, the newest are kept until the limit is reached, everything older goes.
  *
+ * Previews (thumbnails, sharp grid pictures) are tiny and make every grid look right, so they are
+ * kept before big cached files: opened videos, photos and documents are removed first (oldest
+ * first), previews only when the limit cannot be met otherwise.
+ *
  * Pure logic (no Android), tested in CachePlanTest.
  */
 object CachePlan {
 
-    /** One cached file. [owner] says who may delete it (an account's Telegram cache or the app). */
-    data class Entry(val owner: String, val size: Long, val modifiedMs: Long, val path: String = "")
+    /**
+     * One cached file. [owner] says who may delete it (an account's Telegram cache or the app).
+     * [preview] marks small preview pictures, which stay longer than big cached files.
+     */
+    data class Entry(
+        val owner: String,
+        val size: Long,
+        val modifiedMs: Long,
+        val path: String = "",
+        val preview: Boolean = false
+    )
 
     data class Result(
         /** Files that have to go, oldest first. */
@@ -30,12 +43,25 @@ object CachePlan {
         val kept = LinkedHashMap<String, Long>()
         val remove = ArrayList<Entry>()
         var used = 0L
-        // Newest first; for equal times the bigger file goes first, so the result is stable.
-        val sorted = entries.sortedWith(compareByDescending<Entry> { it.modifiedMs }.thenBy { it.size }.thenBy { it.path })
+        val cap = budget.coerceAtLeast(0L)
+        // Files being written right now always stay (and count first).
+        val (protectedFiles, others) = entries.partition { it.modifiedMs > protectNewerThanMs }
+        protectedFiles.forEach {
+            val size = it.size.coerceAtLeast(0L)
+            used += size
+            kept[it.owner] = (kept[it.owner] ?: 0L) + size
+        }
+        // Previews first, then the rest; within each group newest first (for equal times the
+        // smaller file first, so the result is stable).
+        val sorted = others.sortedWith(
+            compareByDescending<Entry> { it.preview }
+                .thenByDescending { it.modifiedMs }
+                .thenBy { it.size }
+                .thenBy { it.path }
+        )
         for (e in sorted) {
             val size = e.size.coerceAtLeast(0L)
-            val fits = used + size <= budget.coerceAtLeast(0L)
-            if (fits || e.modifiedMs > protectNewerThanMs) {
+            if (used + size <= cap) {
                 used += size
                 kept[e.owner] = (kept[e.owner] ?: 0L) + size
             } else {

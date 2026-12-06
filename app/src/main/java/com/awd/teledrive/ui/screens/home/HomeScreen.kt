@@ -241,6 +241,12 @@ fun HomeScreen(
     val filterType by viewModel.filterType.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val isInitialLoading by viewModel.isInitialLoading.collectAsState()
+    // Lets the start-up cover go as soon as this screen has its folders (or knows it has none).
+    LaunchedEffect(isInitialLoading, items.isNotEmpty()) {
+        if (!isInitialLoading || items.isNotEmpty()) {
+            com.awd.teledrive.ui.navigation.StartupGate.homeReady.value = true
+        }
+    }
     val currentFolderId by viewModel.currentFolderId.collectAsState()
     val currentFolderName by viewModel.currentFolderName.collectAsState()
     val currentVirtualFolderId by viewModel.currentVirtualFolderId.collectAsState()
@@ -400,6 +406,10 @@ fun HomeContent(
     onShareFile: (String, DriveItem.File, (Boolean, String?) -> Unit) -> Unit,
     onLogout: () -> Unit
 ) {
+    // Sharp previews for the first files of this folder start right away (see SharpPreviewManager).
+    com.awd.teledrive.ui.screens.common.PrefetchSharpPreviews(
+        remember(items) { items.filterIsInstance<DriveItem.File>() }
+    )
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)

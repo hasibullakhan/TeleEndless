@@ -37,6 +37,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -74,7 +76,13 @@ class DriveRepository @Inject constructor(
     private val VFOLDER_META_PREFIX = "#TELEDRIVE_VFOLDER_DATA"
     private val FILE_META_PREFIX = "#TELEDRIVE_FILE_DATA"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    /** Bumped whenever the manifest changes, so the shared drive index (folder trash/moves) follows it. */
+    private val _manifestVersion = MutableStateFlow(0L)
     private var currentManifest = TeleDriveManifest(updatedAt = 0L)
+        set(value) {
+            field = value
+            _manifestVersion.value = _manifestVersion.value + 1
+        }
     private var manifestMessageId: Long = 0
     /** True once this account's cloud manifest was read in this process. Nothing is written to the cloud before that. */
     @Volatile private var cloudManifestLoaded = false
@@ -1790,18 +1798,21 @@ class DriveRepository @Inject constructor(
     }
 
     @OptIn(FlowPreview::class)
-    fun getItems(chatId: Long?, virtualParentId: String = "0", searchQuery: String = ""): Flow<List<DriveItem>> {
-        val targetChatId = chatId ?: savedMessagesChatId
-        val flow = if (searchQuery.isNotEmpty()) driveDao.searchGlobal(searchQuery)
-        else if (targetChatId != 0L) driveDao.getItemsFlow(targetChatId, virtualParentId)
-        else kotlinx.coroutines.flow.flowOf(emptyList())
+    private class DriveIndex(
+        val allFoldersById: Map<Long, DriveItemEntity>,
+        val allVirtualFoldersById: Map<String, DriveItemEntity>,
+        val uniqueAllFolders: List<DriveItemEntity>,
+        val uniqueAllFiles: List<DriveItemEntity>,
+        val statsIndex: FolderStatsIndex
+    )
 
-        return combine(
-            flow,
+    @OptIn(FlowPreview::class)
+    private val driveIndexFlow: Flow<DriveIndex> by lazy {
+        combine(
             driveDao.getAllFiles(),
             driveDao.getAllFoldersIncludingTrashedFlow(),
-            _folderColorVersion
-        ) { entities, allFiles, allFolders, _ ->
+            _manifestVersion
+        ) { allFiles, allFolders, _ ->
             val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
             val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
                 .associateBy { it.virtualId!! }
@@ -1810,7 +1821,32 @@ class DriveRepository @Inject constructor(
             val uniqueAllFiles = allFiles
                 .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(uniqueAllFiles, uniqueAllFolders)
+            DriveIndex(allFoldersById, allVirtualFoldersById, uniqueAllFolders, uniqueAllFiles, FolderStatsIndex(uniqueAllFiles, uniqueAllFolders))
+        }
+            .debounce(30)
+            .flowOn(Dispatchers.Default)
+            .shareIn(scope, SharingStarted.WhileSubscribed(120_000), replay = 1)
+    }
+
+    fun getItems(chatId: Long?, virtualParentId: String = "0", searchQuery: String = ""): Flow<List<DriveItem>> {
+        val targetChatId = chatId ?: savedMessagesChatId
+        val flow = if (searchQuery.isNotEmpty()) driveDao.searchGlobal(searchQuery)
+        else if (targetChatId != 0L) driveDao.getItemsFlow(targetChatId, virtualParentId)
+        else kotlinx.coroutines.flow.flowOf(emptyList())
+
+        // The whole-drive index (all files and folders, folder sizes) is shared by every folder view
+        // and rebuilt only when the database changes, so opening or leaving a folder only reads that
+        // folder's own rows.
+        return combine(
+            flow,
+            driveIndexFlow,
+            _folderColorVersion
+        ) { entities, index, _ ->
+            val allFoldersById = index.allFoldersById
+            val allVirtualFoldersById = index.allVirtualFoldersById
+            val uniqueAllFolders = index.uniqueAllFolders
+            val uniqueAllFiles = index.uniqueAllFiles
+            val statsIndex = index.statsIndex
             val seenVirtualIds = mutableSetOf<String>()
             val seenPhysicalFolderIds = mutableSetOf<Long>()
             entities
@@ -2988,6 +3024,9 @@ class DriveRepository @Inject constructor(
                     } else null
                     val mapped = mapMessageToEntity(sentMsg.chatId, sentMsg)
                     if (mapped != null) {
+                        // The sharp grid preview is made right now from the file on the phone, so the new
+                        // file never looks blurry and never has to be downloaded again for its preview.
+                        makeUploadPreview(mapped.remoteUniqueId, originalFileName, java.io.File(filePath), isSecure, deleteSourceAfter)
                         saveLocalFileOriginalTime(sentMsg.id, sentMsg.chatId, resolvedOrigTs)
                         driveDao.insertItemsPreservingStarred(
                             listOf(
@@ -3046,6 +3085,18 @@ class DriveRepository @Inject constructor(
             } catch (e: Exception) {
                 Log.e("DriveRepo", "Failed to cleanup temp files", e)
             }
+        }
+    }
+
+    private fun makeUploadPreview(uniqueId: String?, fileName: String, source: java.io.File, encrypted: Boolean, isSplitPart: Boolean) {
+        if (isSplitPart || uniqueId.isNullOrBlank() || !source.exists()) return
+        val kind = PreviewImages.kindOf(FileUtils.getMimeType(fileName), fileName) ?: return
+        val target = PreviewImages.fileFor(context, uniqueId, encrypted)
+        if (target.exists()) return
+        try {
+            PreviewImages.write(kind, source, target)
+        } catch (_: Throwable) {
+            // A preview is never worth failing an upload for: the grid makes one later.
         }
     }
 
