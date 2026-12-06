@@ -3,6 +3,21 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.12.5-beta (2026-12-06)
+
+**Login**
+- The login and "Add another account" pages now fit on one phone screen without scrolling (the logo shrinks or hides on small screens).
+- The password page is now "Enter your Telegram password". The password hint is no longer shown. The "Forgot your password?" help is a clearly visible card.
+
+**Settings**
+- Cache Size Limit now works like a security-camera recorder: when the limit is full, the oldest cached files go first and the newest stay. Options: 500 MB, 1, 2, 5, 10 GB, No limit. An older saved limit moves to the nearest new option.
+- Files you made "available offline" never count against the cache limit and are never removed by it.
+- "Media Age Limit" is removed (the size limit is enough).
+- "Metadata Backup" (Backup to cloud, Restore from cloud, Export, Import) is removed from Settings. Folders and file places keep saving to the cloud automatically.
+
+**Feedback**
+- No limit on the number of screenshots any more, only 10 MB in total.
+
 ## 3.12.4-beta (2026-12-06)
 
 **Easier login**

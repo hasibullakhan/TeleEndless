@@ -6,7 +6,6 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,11 +17,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -88,33 +87,32 @@ fun LoginTutorialCard(modifier: Modifier = Modifier) {
             .clickable { openWebPage(context, LoginLinks.tutorialUrl(context)) }
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(shape = CircleShape, color = scheme.primary, contentColor = scheme.onPrimary, modifier = Modifier.size(44.dp)) {
+            Surface(shape = CircleShape, color = scheme.primary, contentColor = scheme.onPrimary, modifier = Modifier.size(36.dp)) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(24.dp))
+                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(20.dp))
                 }
             }
-            Spacer(Modifier.width(14.dp))
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     stringResource(R.string.login_tutorial_title),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
                 )
-                Spacer(Modifier.height(2.dp))
                 Text(
                     stringResource(R.string.login_tutorial_desc),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelSmall,
                     color = scheme.onPrimaryContainer.copy(alpha = 0.85f)
                 )
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
             Icon(
                 Icons.AutoMirrored.Filled.OpenInNew,
                 contentDescription = stringResource(R.string.login_tutorial_open),
                 tint = scheme.primary,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(20.dp)
             )
         }
     }
@@ -131,102 +129,98 @@ fun TelegramApiSiteCard(modifier: Modifier = Modifier) {
         border = BorderStroke(1.dp, scheme.outlineVariant),
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(16.dp)) {
+        Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(shape = CircleShape, color = scheme.secondaryContainer, contentColor = scheme.onSecondaryContainer, modifier = Modifier.size(36.dp)) {
+                Surface(shape = CircleShape, color = scheme.secondaryContainer, contentColor = scheme.onSecondaryContainer, modifier = Modifier.size(28.dp)) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
                 }
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(10.dp))
                 Text(
                     stringResource(R.string.api_site_title),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                     modifier = Modifier.weight(1f)
                 )
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
                 stringResource(R.string.api_site_desc),
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
                 color = scheme.onSurfaceVariant
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
             FilledTonalButton(
                 onClick = { openWebPage(context, LoginLinks.TELEGRAM_API_SITE) },
                 shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth().height(48.dp)
+                modifier = Modifier.fillMaxWidth().height(40.dp)
             ) {
                 Text(stringResource(R.string.api_site_button), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold))
                 Spacer(Modifier.width(8.dp))
-                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
             }
         }
     }
 }
 
-/** Explains on the Two-Step Verification screen which password is wanted. */
+/** Explains on the password page that this is the existing Telegram password, not a new one. */
 @Composable
-fun TwoStepPasswordInfo(hint: String, modifier: Modifier = Modifier) {
+fun TwoStepPasswordInfo(modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Surface(
-            shape = MaterialTheme.shapes.large,
-            color = scheme.primaryContainer.copy(alpha = 0.6f),
-            contentColor = scheme.onPrimaryContainer,
-            border = BorderStroke(1.dp, scheme.primary.copy(alpha = 0.35f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Info, contentDescription = null, tint = scheme.primary, modifier = Modifier.size(22.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        stringResource(R.string.two_step_info_title),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                InfoPoint(stringResource(R.string.two_step_info_not_new))
-                InfoPoint(stringResource(R.string.two_step_info_why))
-                InfoPoint(stringResource(R.string.two_step_info_private))
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = scheme.primaryContainer.copy(alpha = 0.6f),
+        contentColor = scheme.onPrimaryContainer,
+        border = BorderStroke(1.dp, scheme.primary.copy(alpha = 0.35f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Info, contentDescription = null, tint = scheme.primary, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    stringResource(R.string.two_step_info_title),
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                )
             }
-        }
-        if (hint.isNotBlank()) {
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = scheme.surfaceVariant.copy(alpha = 0.6f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Lightbulb, contentDescription = null, tint = scheme.tertiary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        stringResource(R.string.two_step_hint, hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant
-                    )
-                }
-            }
+            Spacer(Modifier.height(6.dp))
+            InfoPoint(stringResource(R.string.two_step_info_not_new))
+            InfoPoint(stringResource(R.string.two_step_info_why))
+            InfoPoint(stringResource(R.string.two_step_info_private))
         }
     }
 }
 
-/** Shown under the Unlock button: what to do when the password is forgotten. */
+/** Under the Unlock button, clearly visible: what to do when the Telegram password is forgotten. */
 @Composable
 fun TwoStepForgotNote(modifier: Modifier = Modifier) {
-    Text(
-        stringResource(R.string.two_step_forgot),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = scheme.tertiaryContainer,
+        contentColor = scheme.onTertiaryContainer,
+        border = BorderStroke(1.5.dp, scheme.tertiary.copy(alpha = 0.6f)),
         modifier = modifier.fillMaxWidth()
-    )
+    ) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.Top) {
+            Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, tint = scheme.tertiary, modifier = Modifier.size(24.dp))
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Text(
+                    stringResource(R.string.two_step_forgot_title),
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(stringResource(R.string.two_step_forgot), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
 }
 
 @Composable
 private fun InfoPoint(text: String) {
-    Row(Modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.Top) {
-        Text("•", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.primary)
+    Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.Top) {
+        Text("•", style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.width(8.dp))
         Text(text, style = MaterialTheme.typography.bodySmall)
     }

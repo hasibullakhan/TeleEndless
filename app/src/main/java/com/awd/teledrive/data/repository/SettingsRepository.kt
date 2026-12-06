@@ -1,6 +1,7 @@
 package com.awd.teledrive.data.repository
 
 import android.content.Context
+import java.io.File
 import android.util.Log
 import com.awd.teledrive.data.remote.TelegramClient
 import com.awd.teledrive.data.secure.SecureSettings
@@ -26,11 +27,8 @@ class SettingsRepository @Inject constructor(
         val database: Long = 0
     )
 
-    private val _cacheSizeLimit = MutableStateFlow(secureSettings.getLong(KEY_CACHE_SIZE_LIMIT, DEFAULT_CACHE_SIZE))
+    private val _cacheSizeLimit = MutableStateFlow(snapToOption(secureSettings.getLong(KEY_CACHE_SIZE_LIMIT, DEFAULT_CACHE_SIZE)))
     val cacheSizeLimit = _cacheSizeLimit.asStateFlow()
-
-    private val _cacheAgeLimit = MutableStateFlow(secureSettings.getInt(KEY_CACHE_AGE_LIMIT, DEFAULT_CACHE_AGE))
-    val cacheAgeLimit = _cacheAgeLimit.asStateFlow()
 
     private val _cacheLimitEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val cacheLimitEvent = _cacheLimitEvent.asSharedFlow()
@@ -47,12 +45,6 @@ class SettingsRepository @Inject constructor(
     fun setCacheSizeLimit(limitBytes: Long) {
         secureSettings.saveLong(KEY_CACHE_SIZE_LIMIT, limitBytes)
         _cacheSizeLimit.value = limitBytes
-        applyCacheSettings()
-    }
-
-    fun setCacheAgeLimit(limitSeconds: Int) {
-        secureSettings.saveInt(KEY_CACHE_AGE_LIMIT, limitSeconds)
-        _cacheAgeLimit.value = limitSeconds
         applyCacheSettings()
     }
 
@@ -79,17 +71,25 @@ class SettingsRepository @Inject constructor(
         val totalLimit = _cacheSizeLimit.value
         if (totalLimit == 0L) return false
 
+        // Files the user made "available offline" are separate and never count against the limit.
         var currentUsage = 0L
-        currentUsage += calculateDirectorySize(context.filesDir)
+        currentUsage += (calculateDirectorySize(context.filesDir) - calculateDirectorySize(File(context.filesDir, OFFLINE_DIR))).coerceAtLeast(0L)
         currentUsage += calculateDirectorySize(context.cacheDir)
         context.externalCacheDir?.let { currentUsage += calculateDirectorySize(it) }
 
         return currentUsage > totalLimit
     }
 
+    /**
+     * Size limit only, like a CCTV recorder: when the cache is over the limit the files that were
+     * used longest ago are deleted first, the newest stay. There is no age limit any more.
+     * Offline files live outside Telegram's cache folder, so this never touches them.
+     */
     fun applyCacheSettings() {
         val totalLimit = _cacheSizeLimit.value
-        val ageLimit = _cacheAgeLimit.value
+
+        // No time based cleaning: the age limit is set so far away that it never fires.
+        telegramClient.send(TdApi.SetOption("storage_max_time_from_last_access", TdApi.OptionValueInteger(NO_AGE_LIMIT_SECONDS)))
 
         if (totalLimit == 0L) {
             telegramClient.send(TdApi.SetOption("storage_max_files_size", TdApi.OptionValueInteger(0)))
@@ -100,9 +100,20 @@ class SettingsRepository @Inject constructor(
 
             val tdlibLimit = (totalLimit - otherUsage).coerceAtLeast(50 * 1024 * 1024L)
             telegramClient.send(TdApi.SetOption("storage_max_files_size", TdApi.OptionValueInteger(tdlibLimit)))
+            // Do not wait for Telegram's own timer: trim the oldest files right now, and on every start.
+            // Newly created files keep Telegram's default protection time (-1), so a running download is safe.
+            telegramClient.send(TdApi.OptimizeStorage(
+                tdlibLimit,
+                NO_AGE_LIMIT_SECONDS.toInt(),
+                Int.MAX_VALUE,
+                -1,
+                null,
+                null,
+                null,
+                false,
+                0
+            )) { }
         }
-        
-        telegramClient.send(TdApi.SetOption("storage_max_time_from_last_access", TdApi.OptionValueInteger(ageLimit.toLong())))
     }
 
     fun triggerCacheCheck() {
@@ -221,31 +232,28 @@ class SettingsRepository @Inject constructor(
 
     companion object {
         const val KEY_CACHE_SIZE_LIMIT = "cache_size_limit"
-        const val KEY_CACHE_AGE_LIMIT = "cache_age_limit"
+        const val OFFLINE_DIR = "offline_files"
+        private const val NO_AGE_LIMIT_SECONDS = 10L * 365 * 24 * 60 * 60
         const val KEY_THUMBNAIL_AUTO_DOWNLOAD = "thumbnail_auto_download"
         const val KEY_BACKUP_WIFI_ONLY = "backup_wifi_only"
         const val KEY_AUTO_BACKUP = "auto_backup_enabled"
 
-        // Default: 512MB
-        const val DEFAULT_CACHE_SIZE = 512 * 1024 * 1024L
-        // Default: 1 month (in seconds)
-        const val DEFAULT_CACHE_AGE = 30 * 24 * 60 * 60 
-        
+        // Default: 500 MB (decimal, so the list reads 500 MB / 1 GB / 2 GB ...)
+        const val DEFAULT_CACHE_SIZE = 500_000_000L
+
         val CACHE_SIZE_OPTIONS = listOf(
-            512 * 1024 * 1024L,   // 512MB
-            1024 * 1024 * 1024L,  // 1GB
-            2048 * 1024 * 1024L,  // 2GB
-            5120 * 1024 * 1024L,  // 5GB
-            10240 * 1024 * 1024L, // 10GB
-            0L                    // Unlimited
+            500_000_000L,    // 500 MB
+            1_000_000_000L,  // 1 GB
+            2_000_000_000L,  // 2 GB
+            5_000_000_000L,  // 5 GB
+            10_000_000_000L, // 10 GB
+            0L               // No limit
         )
 
-        val CACHE_AGE_OPTIONS = listOf(
-            7 * 24 * 60 * 60,      // 1 week
-            30 * 24 * 60 * 60,     // 1 month
-            90 * 24 * 60 * 60,     // 3 months
-            365 * 24 * 60 * 60,    // 1 year
-            0                      // Forever
-        )
+        /** A limit saved by an older version (e.g. 536.9 MB) moves to the closest new option; 0 stays "no limit". */
+        fun snapToOption(saved: Long): Long {
+            if (saved <= 0L) return 0L
+            return CACHE_SIZE_OPTIONS.filter { it > 0L }.minByOrNull { kotlin.math.abs(it - saved) } ?: DEFAULT_CACHE_SIZE
+        }
     }
 }

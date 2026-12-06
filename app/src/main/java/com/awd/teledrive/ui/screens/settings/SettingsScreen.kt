@@ -138,7 +138,6 @@ data class SettingsUiState(
     val totalStorageUsed: Long,
     val internalCacheSize: Long,
     val cacheSizeLimit: Long,
-    val cacheAgeLimit: Int,
     val currentLanguage: String,
     val downloadUri: String?,
     val versionName: String,
@@ -183,13 +182,11 @@ fun SettingsScreen(
     val totalStorageUsed by homeViewModel.totalStorageUsed.collectAsState()
     val internalCacheSize by viewModel.internalCacheSize.collectAsState()
     val cacheSizeLimit by viewModel.cacheSizeLimit.collectAsState()
-    val cacheAgeLimit by viewModel.cacheAgeLimit.collectAsState()
     val currentLanguage by viewModel.currentLanguage.collectAsState()
     val downloadUri by viewModel.downloadUri.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val isThumbnailAutoDownloadEnabled by viewModel.isThumbnailAutoDownloadEnabled.collectAsState()
     val showCacheWarning by viewModel.showCacheWarning.collectAsState()
-    val cloudBackups by viewModel.cloudBackups.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
 
     val context = LocalContext.current
@@ -243,33 +240,6 @@ fun SettingsScreen(
         )
     }
 
-    val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        uri?.let {
-            val json = viewModel.exportMetadata()
-            context.contentResolver.openOutputStream(it)?.use { out ->
-                out.write(json.toByteArray())
-            }
-            Toast.makeText(context, context.getString(R.string.export_success, it.path ?: ""), Toast.LENGTH_LONG).show()
-        }
-    }
-
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        uri?.let {
-            context.contentResolver.openInputStream(it)?.use { input ->
-                val json = input.bufferedReader().readText()
-                if (viewModel.importMetadata(json)) {
-                    Toast.makeText(context, context.getString(R.string.import_success), Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(context, context.getString(R.string.import_fail_format), Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
     val uiState = SettingsUiState(
         isDarkMode = isDarkMode ?: isSystemInDarkTheme(),
         themeMode = isDarkMode,
@@ -279,7 +249,6 @@ fun SettingsScreen(
         totalStorageUsed = totalStorageUsed,
         internalCacheSize = internalCacheSize,
         cacheSizeLimit = cacheSizeLimit,
-        cacheAgeLimit = cacheAgeLimit,
         currentLanguage = currentLanguage,
         downloadUri = downloadUri,
         versionName = viewModel.versionName,
@@ -317,31 +286,9 @@ fun SettingsScreen(
         onSetLanguage = viewModel::setLanguage,
         onSetDownloadUri = viewModel::setDownloadUri,
         onSetCacheSizeLimit = viewModel::setCacheSizeLimit,
-        onSetCacheAgeLimit = viewModel::setCacheAgeLimit,
         onSetThumbnailAutoDownload = viewModel::setThumbnailAutoDownloadEnabled,
         showCacheWarning = showCacheWarning,
         onDismissCacheWarning = viewModel::dismissCacheWarning,
-        onExportMetadata = {
-            exportLauncher.launch("telenest_metadata_${System.currentTimeMillis()}.json")
-        },
-        onImportMetadata = {
-            importLauncher.launch("application/json")
-        },
-        onManualCloudBackup = {
-            viewModel.triggerCloudMetadataBackup()
-            Toast.makeText(context, context.getString(R.string.backup_sent_saved), Toast.LENGTH_SHORT).show()
-        },
-        cloudBackups = cloudBackups,
-        onLoadCloudBackups = viewModel::loadCloudBackups,
-        onRestoreCloudBackup = { msgId ->
-            viewModel.restoreCloudBackup(msgId) { success ->
-                if (success) {
-                    Toast.makeText(context, context.getString(R.string.import_success), Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(context, context.getString(R.string.restore_fail), Toast.LENGTH_LONG).show()
-                }
-            }
-        }
     )
 }
 
@@ -370,23 +317,13 @@ fun SettingsContent(
     onSetLanguage: (String) -> Unit,
     onSetDownloadUri: (String?) -> Unit,
     onSetCacheSizeLimit: (Long) -> Unit,
-    onSetCacheAgeLimit: (Int) -> Unit,
     onSetThumbnailAutoDownload: (Boolean) -> Unit,
     onDismissCacheWarning: () -> Unit,
-    onExportMetadata: () -> Unit,
-    onImportMetadata: () -> Unit,
-    onManualCloudBackup: () -> Unit,
-    cloudBackups: List<com.awd.teledrive.domain.model.CloudBackup>,
-    onLoadCloudBackups: () -> Unit,
-    onRestoreCloudBackup: (Long) -> Unit
 ) {
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showLanguageRestartConfirm by remember { mutableStateOf(false) }
     var showCacheSizeDialog by remember { mutableStateOf(false) }
-    var showCacheAgeDialog by remember { mutableStateOf(false) }
     var showLockDelayDialog by remember { mutableStateOf(false) }
-    var showImportConfirm by remember { mutableStateOf(false) }
-    var showCloudBackupsDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val scrollState = rememberScrollState()
@@ -606,30 +543,6 @@ fun SettingsContent(
         )
     }
 
-    if (showCacheAgeDialog) {
-        AlertDialog(
-            onDismissRequest = { showCacheAgeDialog = false },
-            title = { Text(stringResource(R.string.media_age_limit)) },
-            text = {
-                Column {
-                    SettingsRepository.CACHE_AGE_OPTIONS.forEach { option: Int ->
-                        ListItem(
-                            headlineContent = { Text(formatCacheAge(option, context)) },
-                            modifier = Modifier.clickable {
-                                onSetCacheAgeLimit(option)
-                                showCacheAgeDialog = false
-                            },
-                            trailingContent = {
-                                if (uiState.cacheAgeLimit == option) Icon(Icons.Default.Check, null)
-                            }
-                        )
-                    }
-                }
-            },
-            confirmButton = {}
-        )
-    }
-
     if (showThemeColorDialog) {
         AlertDialog(
             onDismissRequest = { showThemeColorDialog = false },
@@ -799,13 +712,6 @@ fun SettingsContent(
                     accent = SettingsAccent.Amber,
                     onClick = { showCacheSizeDialog = true }
                 )
-                SettingsClickableRow(
-                    icon = Icons.Default.History,
-                    title = stringResource(R.string.media_age_limit),
-                    subtitle = formatCacheAge(uiState.cacheAgeLimit, context),
-                    accent = SettingsAccent.Slate,
-                    onClick = { showCacheAgeDialog = true }
-                )
             }
 
             SettingsSection(title = stringResource(R.string.settings_section_sync)) {
@@ -849,43 +755,6 @@ fun SettingsContent(
                 }
             }
 
-            SettingsSection(
-                title = stringResource(R.string.metadata_backup),
-                footer = stringResource(R.string.metadata_sync_info)
-            ) {
-                SettingsClickableRow(
-                    icon = Icons.Default.CloudUpload,
-                    title = stringResource(R.string.backup_metadata_cloud),
-                    subtitle = stringResource(R.string.backup_metadata_cloud_desc),
-                    accent = SettingsAccent.Blue,
-                    onClick = onManualCloudBackup
-                )
-                SettingsClickableRow(
-                    icon = Icons.Default.History,
-                    title = stringResource(R.string.restore_from_cloud),
-                    subtitle = stringResource(R.string.cloud_backups_desc),
-                    accent = SettingsAccent.Violet,
-                    onClick = {
-                        onLoadCloudBackups()
-                        showCloudBackupsDialog = true
-                    }
-                )
-                SettingsClickableRow(
-                    icon = Icons.Default.Upload,
-                    title = stringResource(R.string.export_metadata),
-                    subtitle = stringResource(R.string.metadata_backup_desc),
-                    accent = SettingsAccent.Green,
-                    onClick = onExportMetadata
-                )
-                SettingsClickableRow(
-                    icon = Icons.Default.Download,
-                    title = stringResource(R.string.import_metadata),
-                    subtitle = stringResource(R.string.import_confirm_message),
-                    accent = SettingsAccent.Amber,
-                    onClick = { showImportConfirm = true }
-                )
-            }
-
             SettingsSection(title = stringResource(R.string.settings_section_support)) {
                 SettingsClickableRow(
                     icon = Icons.Default.Feedback,
@@ -900,56 +769,6 @@ fun SettingsContent(
                     subtitle = "v${uiState.versionName} (${uiState.versionCode})",
                     accent = SettingsAccent.Slate,
                     onClick = onNavigateToAbout
-                )
-            }
-
-            if (showCloudBackupsDialog) {
-                AlertDialog(
-                    onDismissRequest = { showCloudBackupsDialog = false },
-                    title = { Text(stringResource(R.string.cloud_backups)) },
-                    text = {
-                        if (cloudBackups.isEmpty()) {
-                            Text(stringResource(R.string.no_backups_found), modifier = Modifier.padding(16.dp))
-                        } else {
-                            LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
-                                items(cloudBackups) { backup ->
-                                    val dateStr = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(backup.date))
-                                    ListItem(
-                                        headlineContent = { Text(dateStr) },
-                                        supportingContent = { Text(stringResource(R.string.items_count, backup.folderCount)) },
-                                        trailingContent = {
-                                            TextButton(onClick = {
-                                                onRestoreCloudBackup(backup.messageId)
-                                                showCloudBackupsDialog = false
-                                            }) {
-                                                Text(stringResource(R.string.restore))
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { showCloudBackupsDialog = false }) { Text(stringResource(R.string.cancel)) }
-                    }
-                )
-            }
-
-            if (showImportConfirm) {
-                AlertDialog(
-                    onDismissRequest = { showImportConfirm = false },
-                    title = { Text(stringResource(R.string.import_confirm_title)) },
-                    text = { Text(stringResource(R.string.import_confirm_message)) },
-                    confirmButton = {
-                        TextButton(onClick = {
-                            showImportConfirm = false
-                            onImportMetadata()
-                        }) { Text(stringResource(R.string.confirm)) }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { showImportConfirm = false }) { Text(stringResource(R.string.cancel)) }
-                    }
                 )
             }
 
@@ -1114,7 +933,6 @@ fun SettingsPreview() {
                 totalStorageUsed = 1000 * 1000 * 100,
                 internalCacheSize = 1000 * 1000 * 50,
                 cacheSizeLimit = 512 * 1000 * 1000L,
-                cacheAgeLimit = 30 * 24 * 60 * 60,
                 currentLanguage = "en",
                 downloadUri = null,
                 versionName = "2.9.0",
@@ -1136,15 +954,8 @@ fun SettingsPreview() {
             onSetLanguage = {},
             onSetDownloadUri = {},
             onSetCacheSizeLimit = {},
-            onSetCacheAgeLimit = {},
             onSetThumbnailAutoDownload = {},
             onDismissCacheWarning = {},
-            onExportMetadata = {},
-            onImportMetadata = {},
-            onManualCloudBackup = {},
-            cloudBackups = emptyList(),
-            onLoadCloudBackups = {},
-            onRestoreCloudBackup = {}
         )
     }
 }
@@ -1353,13 +1164,3 @@ private fun formatLockDelay(ms: Long, context: android.content.Context): String 
     }
 }
 
-private fun formatCacheAge(seconds: Int, context: android.content.Context): String {
-    return when (seconds) {
-        0 -> context.getString(R.string.no_limit)
-        7 * 24 * 60 * 60 -> "1 " + context.getString(R.string.week)
-        30 * 24 * 60 * 60 -> "1 " + context.getString(R.string.month)
-        90 * 24 * 60 * 60 -> "3 " + context.getString(R.string.months)
-        365 * 24 * 60 * 60 -> "1 " + context.getString(R.string.year)
-        else -> context.getString(R.string.seconds_label, seconds)
-    }
-}

@@ -48,7 +48,7 @@ class FeedbackRepository @Inject constructor(
 
     suspend fun send(message: String, contact: String?, screenshots: List<Uri>): Result = withContext(Dispatchers.IO) {
         try {
-            val picked = screenshots.take(MAX_SCREENSHOTS)
+            val picked = screenshots
             if (picked.sumOf { sizeOf(it) } > MAX_TOTAL_BYTES) {
                 return@withContext Result.Failed(TOO_LARGE)
             }
@@ -151,7 +151,8 @@ class FeedbackRepository @Inject constructor(
     }
 
     companion object {
-        const val MAX_SCREENSHOTS = 3
+        /** Safety cap that matches the server's table rule (the real limit users hit is the 10 MB below). */
+        const val MAX_SCREENSHOTS = 50
         /** All screenshots of one feedback together may be at most 10 MB (checked on the originals). */
         const val MAX_TOTAL_BYTES = 10L * 1024 * 1024
         const val TOO_LARGE = "too_large"
