@@ -438,7 +438,7 @@
     <string name="feedback_message_hint">Describe the problem or your idea</string>
     <string name="feedback_contact_label">Contact (optional)</string>
     <string name="feedback_contact_hint">Telegram @username or email, if you want a reply</string>
-    <string name="feedback_screenshots_label">Screenshots (%1$d/%2$d)</string>
+    <string name="feedback_screenshots_label">Screenshots (%1$d)</string>
     <string name="feedback_add_screenshot">Add screenshot</string>
     <string name="feedback_remove_screenshot">Remove screenshot</string>
     <string name="feedback_privacy_note">Only the TeleNest developer can read this. Other users never see it. Please do not include passwords, and hide private details in screenshots.</string>
@@ -452,7 +452,7 @@
     <string name="app_lock_use_fingerprint">Use fingerprint</string>
     <string name="app_lock_use_pin">Use phone PIN / password</string>
     <string name="feedback_too_large">Screenshots can be 10 MB at most in total. Pick smaller or fewer images.</string>
-    <string name="feedback_size_hint">Up to %1$d screenshots, 10 MB in total</string>
+    <string name="feedback_size_hint">Add as many screenshots as you like, 10 MB in total</string>
 
     <!-- Gallery backup (3.8.0) -->
     <string name="gallery">Gallery</string>
@@ -635,12 +635,13 @@
     <string name="api_site_title">Need an API ID and API Hash?</string>
     <string name="api_site_desc">Get them free on Telegram\'s official website my.telegram.org: log in with your phone number, open \"API development tools\" and create an app. Then copy the two codes into the boxes above.</string>
     <string name="api_site_button">Open my.telegram.org</string>
-    <string name="two_step_info_title">This is your Telegram password</string>
-    <string name="two_step_info_not_new">It is not a new password for TeleNest. It is the Two-Step Verification password you set earlier in Telegram (Settings › Privacy and Security › Two-Step Verification).</string>
+    <string name="two_step_info_title">This is not a new password</string>
+    <string name="two_step_info_not_new">It is the password you already set in Telegram (Settings › Privacy and Security › Two-Step Verification).</string>
     <string name="two_step_info_why">Telegram only asks for it on accounts that have this password turned on. Accounts without one skip this step.</string>
     <string name="two_step_info_private">TeleNest sends it only to Telegram to finish the login and never saves it.</string>
-    <string name="two_step_hint">Your hint: %1$s</string>
-    <string name="two_step_forgot">Forgot it? In the Telegram app open Settings › Privacy and Security › Two-Step Verification and tap \"Forgot password?\". TeleNest cannot see or reset it.</string>
+    <string name="two_step_forgot">In the Telegram app open Settings › Privacy and Security › Two-Step Verification and tap \"Forgot password?\". TeleNest cannot see or reset it.</string>
     <string name="telegram_password_label">Telegram password</string>
     <string name="no_browser_found">No browser found to open the link.</string>
+    <string name="two_step_page_title">Enter your Telegram password</string>
+    <string name="two_step_forgot_title">Forgot your password?</string>
 </resources>

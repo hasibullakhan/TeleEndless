@@ -76,12 +76,13 @@
     <string name="api_site_title">API ID اور API Hash چاہیے؟</string>
     <string name="api_site_desc">انہیں Telegram کی سرکاری ویب سائٹ my.telegram.org سے مفت حاصل کریں: اپنے فون نمبر سے لاگ اِن کریں، \"API development tools\" کھولیں اور ایک app بنائیں۔ پھر دونوں کوڈ اوپر کے خانوں میں کاپی کریں۔</string>
     <string name="api_site_button">my.telegram.org کھولیں</string>
-    <string name="two_step_info_title">یہ آپ کا Telegram پاس ورڈ ہے</string>
-    <string name="two_step_info_not_new">یہ TeleNest کا کوئی نیا پاس ورڈ نہیں ہے۔ یہ وہی Two-Step Verification پاس ورڈ ہے جو آپ نے پہلے Telegram میں سیٹ کیا تھا (Settings › Privacy and Security › Two-Step Verification)۔</string>
+    <string name="two_step_info_title">یہ کوئی نیا پاس ورڈ نہیں ہے</string>
+    <string name="two_step_info_not_new">یہ وہی پاس ورڈ ہے جو آپ نے پہلے Telegram میں سیٹ کیا تھا (Settings › Privacy and Security › Two-Step Verification)۔</string>
     <string name="two_step_info_why">Telegram یہ صرف اُن اکاؤنٹس سے مانگتا ہے جن میں یہ پاس ورڈ آن ہے۔ جن اکاؤنٹس میں یہ نہیں، وہاں یہ قدم نہیں آتا۔</string>
     <string name="two_step_info_private">TeleNest اسے صرف لاگ اِن مکمل کرنے کے لیے Telegram کو بھیجتا ہے اور کبھی محفوظ نہیں کرتا۔</string>
-    <string name="two_step_hint">آپ کا اشارہ: %1$s</string>
-    <string name="two_step_forgot">بھول گئے؟ Telegram ایپ میں Settings › Privacy and Security › Two-Step Verification کھولیں اور \"Forgot password?\" دبائیں۔ TeleNest اسے نہ دیکھ سکتا ہے نہ ری سیٹ کر سکتا ہے۔</string>
+    <string name="two_step_forgot">Telegram ایپ میں Settings › Privacy and Security › Two-Step Verification کھولیں اور \"Forgot password?\" دبائیں۔ TeleNest اسے نہ دیکھ سکتا ہے نہ ری سیٹ کر سکتا ہے۔</string>
     <string name="telegram_password_label">Telegram پاس ورڈ</string>
     <string name="no_browser_found">لنک کھولنے کے لیے کوئی براؤزر نہیں ملا۔</string>
+    <string name="two_step_page_title">اپنا Telegram پاس ورڈ درج کریں</string>
+    <string name="two_step_forgot_title">پاس ورڈ بھول گئے؟</string>
 </resources>

@@ -4438,7 +4438,7 @@ class DriveRepository @Inject constructor(
 
     private fun calculateTotalStorage(): Long {
         return calculateDirectorySize(context.cacheDir) + 
-               calculateDirectorySize(context.filesDir) +
+               (calculateDirectorySize(context.filesDir) - calculateDirectorySize(File(context.filesDir, "offline_files"))).coerceAtLeast(0L) +
                (context.externalCacheDir?.let { calculateDirectorySize(it) } ?: 0L) +
                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                    calculateDirectorySize(context.noBackupFilesDir) + calculateDirectorySize(context.codeCacheDir)

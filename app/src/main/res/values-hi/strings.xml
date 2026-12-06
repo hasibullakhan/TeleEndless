@@ -76,12 +76,13 @@
     <string name="api_site_title">API ID और API Hash चाहिए?</string>
     <string name="api_site_desc">इन्हें Telegram की आधिकारिक वेबसाइट my.telegram.org से मुफ़्त पाएं: अपने फ़ोन नंबर से लॉगिन करें, \"API development tools\" खोलें और एक app बनाएं। फिर दोनों कोड ऊपर के बॉक्स में कॉपी करें।</string>
     <string name="api_site_button">my.telegram.org खोलें</string>
-    <string name="two_step_info_title">यह आपका Telegram पासवर्ड है</string>
-    <string name="two_step_info_not_new">यह TeleNest का कोई नया पासवर्ड नहीं है। यह वही Two-Step Verification पासवर्ड है जो आपने पहले Telegram में सेट किया था (Settings › Privacy and Security › Two-Step Verification)।</string>
+    <string name="two_step_info_title">यह कोई नया पासवर्ड नहीं है</string>
+    <string name="two_step_info_not_new">यह वही पासवर्ड है जो आपने पहले Telegram में सेट किया था (Settings › Privacy and Security › Two-Step Verification)।</string>
     <string name="two_step_info_why">Telegram इसे सिर्फ़ उन्हीं खातों में मांगता है जिनमें यह पासवर्ड चालू है। बिना पासवर्ड वाले खातों में यह कदम नहीं आता।</string>
     <string name="two_step_info_private">TeleNest इसे सिर्फ़ लॉगिन पूरा करने के लिए Telegram को भेजता है और कभी सेव नहीं करता।</string>
-    <string name="two_step_hint">आपका संकेत: %1$s</string>
-    <string name="two_step_forgot">भूल गए? Telegram ऐप में Settings › Privacy and Security › Two-Step Verification खोलें और \"Forgot password?\" दबाएं। TeleNest इसे न देख सकता है, न रीसेट कर सकता है।</string>
+    <string name="two_step_forgot">Telegram ऐप में Settings › Privacy and Security › Two-Step Verification खोलें और \"Forgot password?\" दबाएं। TeleNest इसे न देख सकता है, न रीसेट कर सकता है।</string>
     <string name="telegram_password_label">Telegram पासवर्ड</string>
     <string name="no_browser_found">लिंक खोलने के लिए कोई ब्राउज़र नहीं मिला।</string>
+    <string name="two_step_page_title">अपना Telegram पासवर्ड दर्ज करें</string>
+    <string name="two_step_forgot_title">पासवर्ड भूल गए?</string>
 </resources>

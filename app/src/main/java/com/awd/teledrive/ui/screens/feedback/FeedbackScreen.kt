@@ -73,7 +73,7 @@ fun FeedbackScreen(
     val context = LocalContext.current
 
     val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(FeedbackRepository.MAX_SCREENSHOTS)
+        ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris -> viewModel.addScreenshots(uris) }
 
     LaunchedEffect(state.tooLarge) {
@@ -150,11 +150,11 @@ fun FeedbackScreen(
 
             Column {
                 Text(
-                    text = stringResource(R.string.feedback_screenshots_label, state.screenshots.size, FeedbackRepository.MAX_SCREENSHOTS),
+                    text = stringResource(R.string.feedback_screenshots_label, state.screenshots.size),
                     style = MaterialTheme.typography.titleSmall
                 )
                 Text(
-                    text = stringResource(R.string.feedback_size_hint, FeedbackRepository.MAX_SCREENSHOTS),
+                    text = stringResource(R.string.feedback_size_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -164,7 +164,7 @@ fun FeedbackScreen(
                 modifier = Modifier.horizontalScroll(rememberScrollState())
             ) {
                 state.screenshots.forEach { uri -> ScreenshotThumb(uri = uri, onRemove = { viewModel.removeScreenshot(uri) }) }
-                if (state.screenshots.size < FeedbackRepository.MAX_SCREENSHOTS) {
+                run {
                     Surface(
                         onClick = {
                             picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))

@@ -193,7 +193,7 @@
     <string name="feedback_message_hint">সমস্যা বা আইডিয়াটা লিখুন</string>
     <string name="feedback_contact_label">যোগাযোগ (ঐচ্ছিক)</string>
     <string name="feedback_contact_hint">উত্তর চাইলে Telegram @username বা ইমেইল দিন</string>
-    <string name="feedback_screenshots_label">স্ক্রিনশট (%1$d/%2$d)</string>
+    <string name="feedback_screenshots_label">স্ক্রিনশট (%1$d)</string>
     <string name="feedback_add_screenshot">স্ক্রিনশট দিন</string>
     <string name="feedback_remove_screenshot">স্ক্রিনশট সরান</string>
     <string name="feedback_privacy_note">এটা শুধু TeleNest-এর ডেভেলপার পড়তে পারবেন, অন্য কেউ দেখবে না। পাসওয়ার্ড লিখবেন না, আর স্ক্রিনশটে ব্যক্তিগত তথ্য থাকলে ঢেকে দিন।</string>
@@ -207,7 +207,7 @@
     <string name="app_lock_use_fingerprint">আঙুলের ছাপ দিয়ে খুলুন</string>
     <string name="app_lock_use_pin">ফোনের পিন / পাসওয়ার্ড দিয়ে খুলুন</string>
     <string name="feedback_too_large">সব স্ক্রিনশট মিলিয়ে সর্বোচ্চ ১০ MB দেওয়া যাবে। ছোট বা কম ছবি দিন।</string>
-    <string name="feedback_size_hint">সর্বোচ্চ %1$dটি স্ক্রিনশট, মোট ১০ MB</string>
+    <string name="feedback_size_hint">যতগুলো ইচ্ছা স্ক্রিনশট দিন, মোট ১০ MB</string>
 
     <!-- Gallery backup (3.8.0) -->
     <string name="gallery">গ্যালারি</string>
@@ -632,12 +632,13 @@
     <string name="api_site_title">API ID আর API Hash লাগবে?</string>
     <string name="api_site_desc">Telegram-এর অফিসিয়াল ওয়েবসাইট my.telegram.org থেকে ফ্রিতে নিন: ফোন নম্বর দিয়ে লগইন করুন, \"API development tools\" খুলুন আর একটা app বানান। তারপর দুটো কোড উপরের বক্সে কপি করে দিন।</string>
     <string name="api_site_button">my.telegram.org খুলুন</string>
-    <string name="two_step_info_title">এটা আপনার Telegram-এর পাসওয়ার্ড</string>
-    <string name="two_step_info_not_new">এটা TeleNest-এর নতুন কোনো পাসওয়ার্ড না। এটা সেই Two-Step Verification পাসওয়ার্ড, যেটা আপনি আগে Telegram-এ সেট করেছিলেন (Settings › Privacy and Security › Two-Step Verification)।</string>
+    <string name="two_step_info_title">এটা নতুন কোনো পাসওয়ার্ড না</string>
+    <string name="two_step_info_not_new">এটা সেই পাসওয়ার্ড, যেটা আপনি আগে Telegram-এ সেট করেছিলেন (Settings › Privacy and Security › Two-Step Verification)।</string>
     <string name="two_step_info_why">যেসব অ্যাকাউন্টে এই পাসওয়ার্ড চালু আছে, শুধু সেগুলোতেই Telegram এটা চায়। পাসওয়ার্ড না থাকলে এই ধাপ আসে না।</string>
     <string name="two_step_info_private">TeleNest এটা শুধু লগইন শেষ করতে Telegram-কে পাঠায়, কোথাও সেভ করে না।</string>
-    <string name="two_step_hint">আপনার হিন্ট: %1$s</string>
-    <string name="two_step_forgot">ভুলে গেছেন? Telegram app-এ Settings › Privacy and Security › Two-Step Verification খুলে \"Forgot password?\" চাপুন। TeleNest এটা দেখতে বা রিসেট করতে পারে না।</string>
+    <string name="two_step_forgot">Telegram app-এ Settings › Privacy and Security › Two-Step Verification খুলে \"Forgot password?\" চাপুন। TeleNest এটা দেখতে বা রিসেট করতে পারে না।</string>
     <string name="telegram_password_label">Telegram পাসওয়ার্ড</string>
     <string name="no_browser_found">লিংক খোলার মতো কোনো ব্রাউজার পাওয়া যায়নি।</string>
+    <string name="two_step_page_title">আপনার Telegram পাসওয়ার্ড দিন</string>
+    <string name="two_step_forgot_title">পাসওয়ার্ড ভুলে গেছেন?</string>
 </resources>

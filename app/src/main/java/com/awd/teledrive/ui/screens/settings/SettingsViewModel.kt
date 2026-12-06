@@ -74,9 +74,6 @@ class SettingsViewModel @Inject constructor(
     val cacheSizeLimit = settingsRepository.cacheSizeLimit
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsRepository.DEFAULT_CACHE_SIZE)
 
-    val cacheAgeLimit = settingsRepository.cacheAgeLimit
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsRepository.DEFAULT_CACHE_AGE)
-
     val updateState = updateRepository.updateState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UpdateState.Idle)
 
@@ -178,10 +175,6 @@ class SettingsViewModel @Inject constructor(
 
     fun setCacheSizeLimit(limit: Long) {
         settingsRepository.setCacheSizeLimit(limit)
-    }
-
-    fun setCacheAgeLimit(limitSeconds: Int) {
-        settingsRepository.setCacheAgeLimit(limitSeconds)
     }
 
     fun setThumbnailAutoDownloadEnabled(enabled: Boolean) {

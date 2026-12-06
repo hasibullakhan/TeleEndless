@@ -45,7 +45,6 @@ class FeedbackViewModel @Inject constructor(
             var refused = false
             for (uri in uris.distinct()) {
                 if (uri in current) continue
-                if (current.size + accepted.size >= FeedbackRepository.MAX_SCREENSHOTS) break
                 val size = withContext(Dispatchers.IO) { repository.sizeOf(uri) }
                 if (total + size > FeedbackRepository.MAX_TOTAL_BYTES) {
                     refused = true

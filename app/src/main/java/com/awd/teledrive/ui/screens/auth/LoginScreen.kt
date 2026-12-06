@@ -210,25 +210,28 @@ fun LoginContent(
             )
         }
     ) { padding ->
-        Box(
+        androidx.compose.foundation.layout.BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            // Everything has to fit on one phone screen without scrolling. The less height there is,
+            // the more the header shrinks (scrolling stays only as a last resort for tiny screens or huge fonts).
+            val tight = maxHeight < 760.dp
+            val medium = maxHeight < 880.dp
+            val logoSize = if (tight) 0.dp else if (medium) 48.dp else 64.dp
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(scrollState)
                     .imePadding()
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Top
             ) {
-                Spacer(modifier = Modifier.height(8.dp))
-
                 // Icon Section
-                Surface(
-                    modifier = Modifier.size(80.dp),
+                if (logoSize > 0.dp) Surface(
+                    modifier = Modifier.size(logoSize),
                     shape = MaterialTheme.shapes.extraLarge,
                     color = if (uiState is LoginUiState.InitialSetup && !isAddingNewAccount) androidx.compose.ui.graphics.Color.White else MaterialTheme.colorScheme.primaryContainer,
                     tonalElevation = 2.dp,
@@ -241,7 +244,7 @@ fun LoginContent(
                                 contentDescription = stringResource(R.string.app_name),
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(6.dp)
+                                    .padding(5.dp)
                             )
                         } else {
                             Icon(
@@ -252,14 +255,14 @@ fun LoginContent(
                                     else -> Icons.AutoMirrored.Filled.Login
                                 },
                                 contentDescription = null,
-                                modifier = Modifier.size(38.dp),
+                                modifier = Modifier.size(if (medium) 26.dp else 32.dp),
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(if (logoSize > 0.dp) 8.dp else 0.dp))
 
                 Text(
                     text = when (uiState) {
@@ -269,10 +272,10 @@ fun LoginContent(
                             stringResource(R.string.welcome_title)
                         }
                         is LoginUiState.EnteringCode -> stringResource(R.string.enter_code)
-                        is LoginUiState.EnteringPassword -> stringResource(R.string.two_step_verification)
+                        is LoginUiState.EnteringPassword -> stringResource(R.string.two_step_page_title)
                         else -> stringResource(R.string.app_name)
                     },
-                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.ExtraBold),
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
                     textAlign = TextAlign.Center
                 )
 
@@ -287,10 +290,10 @@ fun LoginContent(
                         is LoginUiState.EnteringPassword -> stringResource(R.string.account_protected)
                         else -> ""
                     },
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = 6.dp, bottom = 20.dp)
+                    modifier = Modifier.padding(top = 2.dp, bottom = if (tight) 10.dp else 12.dp)
                 )
 
                 AnimatedVisibility(
@@ -304,10 +307,10 @@ fun LoginContent(
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 18.dp)
+                            .padding(bottom = 10.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(14.dp),
+                            modifier = Modifier.padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(Icons.Default.ErrorOutline, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -320,7 +323,7 @@ fun LoginContent(
                 when (uiState) {
                     is LoginUiState.InitialSetup -> {
                         // Tutorial first: above every box (owner's choice)
-                        LoginTutorialCard(modifier = Modifier.padding(bottom = 18.dp))
+                        LoginTutorialCard(modifier = Modifier.padding(bottom = 10.dp))
 
                         // Direct 3-box layout: 1. API ID, 2. API Hash, 3. Phone Number with Country Code Selector
                         Card(
@@ -329,14 +332,14 @@ fun LoginContent(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 18.dp)
+                                .padding(bottom = 10.dp)
                         ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                                 Text(
                                     stringResource(R.string.telegram_api).uppercase(),
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(bottom = 12.dp)
+                                    modifier = Modifier.padding(bottom = 6.dp)
                                 )
                                 OutlinedTextField(
                                     value = apiId,
@@ -363,7 +366,7 @@ fun LoginContent(
                                         }
                                     }
                                 )
-                                Spacer(modifier = Modifier.height(12.dp))
+                                Spacer(modifier = Modifier.height(8.dp))
                                 OutlinedTextField(
                                     value = apiHash,
                                     onValueChange = {
@@ -453,7 +456,7 @@ fun LoginContent(
                             shape = MaterialTheme.shapes.medium
                         )
 
-                        Spacer(modifier = Modifier.height(24.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
 
                         val canSubmit = apiId.isNotBlank() && apiHash.isNotBlank() && phoneNumber.isNotBlank()
 
@@ -461,7 +464,7 @@ fun LoginContent(
                             onClick = { onLoginSubmit(apiId, apiHash, phoneNumber) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(54.dp),
+                                .height(48.dp),
                             shape = MaterialTheme.shapes.large,
                             enabled = !isProcessing && canSubmit
                         ) {
@@ -479,12 +482,12 @@ fun LoginContent(
                         }
 
                         if (canCancelAddAccount) {
-                            Spacer(modifier = Modifier.height(12.dp))
+                            Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = onCancelAddAccount,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(50.dp),
+                                    .height(44.dp),
                                 shape = MaterialTheme.shapes.large
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -494,7 +497,7 @@ fun LoginContent(
                         }
 
                         // Where API ID / API Hash come from: at the very bottom
-                        TelegramApiSiteCard(modifier = Modifier.padding(top = 24.dp, bottom = 8.dp))
+                        TelegramApiSiteCard(modifier = Modifier.padding(top = 12.dp, bottom = 4.dp))
                     }
 
                     is LoginUiState.EnteringCode -> {
@@ -532,12 +535,12 @@ fun LoginContent(
                             }
                         }
                         if (canCancelAddAccount) {
-                            Spacer(modifier = Modifier.height(12.dp))
+                            Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = onCancelAddAccount,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(50.dp),
+                                    .height(44.dp),
                                 shape = MaterialTheme.shapes.large
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -548,7 +551,7 @@ fun LoginContent(
                     }
 
                     is LoginUiState.EnteringPassword -> {
-                        TwoStepPasswordInfo(hint = uiState.hint, modifier = Modifier.padding(bottom = 18.dp))
+                        TwoStepPasswordInfo(modifier = Modifier.padding(bottom = 12.dp))
                         OutlinedTextField(
                             value = password,
                             onValueChange = {
@@ -572,12 +575,12 @@ fun LoginContent(
                             },
                             shape = MaterialTheme.shapes.medium
                         )
-                        Spacer(modifier = Modifier.height(24.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
                         Button(
                             onClick = { onPasswordSubmit(password) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(54.dp),
+                                .height(50.dp),
                             shape = MaterialTheme.shapes.large,
                             enabled = password.isNotBlank() && !isProcessing
                         ) {
@@ -593,12 +596,12 @@ fun LoginContent(
                         }
                         TwoStepForgotNote(modifier = Modifier.padding(top = 14.dp))
                         if (canCancelAddAccount) {
-                            Spacer(modifier = Modifier.height(12.dp))
+                            Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = onCancelAddAccount,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(50.dp),
+                                    .height(44.dp),
                                 shape = MaterialTheme.shapes.large
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))

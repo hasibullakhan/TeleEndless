@@ -76,12 +76,13 @@
     <string name="api_site_title">API ID und API Hash nötig?</string>
     <string name="api_site_desc">Hol sie dir kostenlos auf der offiziellen Telegram-Website my.telegram.org: mit deiner Telefonnummer einloggen, \"API development tools\" öffnen und eine App erstellen. Dann beide Codes in die Felder oben kopieren.</string>
     <string name="api_site_button">my.telegram.org öffnen</string>
-    <string name="two_step_info_title">Das ist dein Telegram-Passwort</string>
-    <string name="two_step_info_not_new">Es ist kein neues Passwort für TeleNest. Es ist das Passwort der zweistufigen Bestätigung, das du früher in Telegram festgelegt hast (Einstellungen › Privatsphäre und Sicherheit › Zweistufige Bestätigung).</string>
+    <string name="two_step_info_title">Das ist kein neues Passwort</string>
+    <string name="two_step_info_not_new">Es ist das Passwort, das du schon in Telegram festgelegt hast (Einstellungen › Privatsphäre und Sicherheit › Zweistufige Bestätigung).</string>
     <string name="two_step_info_why">Telegram fragt nur bei Konten danach, bei denen dieses Passwort aktiv ist. Konten ohne Passwort überspringen diesen Schritt.</string>
     <string name="two_step_info_private">TeleNest sendet es nur an Telegram, um den Login abzuschließen, und speichert es nie.</string>
-    <string name="two_step_hint">Dein Hinweis: %1$s</string>
-    <string name="two_step_forgot">Vergessen? Öffne in der Telegram-App Einstellungen › Privatsphäre und Sicherheit › Zweistufige Bestätigung und tippe auf \"Passwort vergessen?\". TeleNest kann es weder sehen noch zurücksetzen.</string>
+    <string name="two_step_forgot">Öffne in der Telegram-App Einstellungen › Privatsphäre und Sicherheit › Zweistufige Bestätigung und tippe auf \"Passwort vergessen?\". TeleNest kann es weder sehen noch zurücksetzen.</string>
     <string name="telegram_password_label">Telegram-Passwort</string>
     <string name="no_browser_found">Kein Browser zum Öffnen des Links gefunden.</string>
+    <string name="two_step_page_title">Gib dein Telegram-Passwort ein</string>
+    <string name="two_step_forgot_title">Passwort vergessen?</string>
 </resources>

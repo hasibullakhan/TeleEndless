@@ -76,12 +76,13 @@
     <string name="api_site_title">تحتاج إلى API ID وAPI Hash؟</string>
     <string name="api_site_desc">احصل عليهما مجانًا من موقع Telegram الرسمي my.telegram.org: سجّل الدخول برقم هاتفك، وافتح \"API development tools\" وأنشئ تطبيقًا. ثم انسخ الرمزين في الحقول أعلاه.</string>
     <string name="api_site_button">فتح my.telegram.org</string>
-    <string name="two_step_info_title">هذه كلمة مرور Telegram الخاصة بك</string>
-    <string name="two_step_info_not_new">ليست كلمة مرور جديدة لـ TeleNest. إنها كلمة مرور التحقق بخطوتين التي عيّنتها سابقًا في Telegram (الإعدادات › الخصوصية والأمان › التحقق بخطوتين).</string>
+    <string name="two_step_info_title">هذه ليست كلمة مرور جديدة</string>
+    <string name="two_step_info_not_new">إنها كلمة المرور التي عيّنتها سابقًا في Telegram (الإعدادات › الخصوصية والأمان › التحقق بخطوتين).</string>
     <string name="two_step_info_why">يطلبها Telegram فقط في الحسابات التي فعّلت كلمة المرور هذه. الحسابات التي لا تملكها تتخطى هذه الخطوة.</string>
     <string name="two_step_info_private">يرسلها TeleNest إلى Telegram فقط لإكمال تسجيل الدخول ولا يحفظها أبدًا.</string>
-    <string name="two_step_hint">تلميحك: %1$s</string>
-    <string name="two_step_forgot">نسيتها؟ في تطبيق Telegram افتح الإعدادات › الخصوصية والأمان › التحقق بخطوتين واضغط \"نسيت كلمة المرور؟\". لا يستطيع TeleNest رؤيتها أو إعادة تعيينها.</string>
+    <string name="two_step_forgot">في تطبيق Telegram افتح الإعدادات › الخصوصية والأمان › التحقق بخطوتين واضغط \"نسيت كلمة المرور؟\". لا يستطيع TeleNest رؤيتها أو إعادة تعيينها.</string>
     <string name="telegram_password_label">كلمة مرور Telegram</string>
     <string name="no_browser_found">لم يتم العثور على متصفح لفتح الرابط.</string>
+    <string name="two_step_page_title">أدخل كلمة مرور Telegram الخاصة بك</string>
+    <string name="two_step_forgot_title">نسيت كلمة المرور؟</string>
 </resources>

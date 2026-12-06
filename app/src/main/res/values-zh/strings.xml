@@ -82,12 +82,13 @@
     <string name="api_site_title">需要 API ID 和 API Hash？</string>
     <string name="api_site_desc">在 Telegram 官方网站 my.telegram.org 免费获取：用手机号登录，打开 \"API development tools\" 并创建一个应用，然后把两个代码复制到上面的输入框。</string>
     <string name="api_site_button">打开 my.telegram.org</string>
-    <string name="two_step_info_title">这是你的 Telegram 密码</string>
-    <string name="two_step_info_not_new">这不是 TeleNest 的新密码，而是你之前在 Telegram 中设置的两步验证密码（设置 › 隐私与安全 › 两步验证）。</string>
+    <string name="two_step_info_title">这不是新密码</string>
+    <string name="two_step_info_not_new">就是你之前在 Telegram 中设置的密码（设置 › 隐私与安全 › 两步验证）。</string>
     <string name="two_step_info_why">只有开启了此密码的账号，Telegram 才会要求输入。没有设置的账号会跳过这一步。</string>
     <string name="two_step_info_private">TeleNest 只把它发送给 Telegram 来完成登录，绝不会保存。</string>
-    <string name="two_step_hint">你的提示：%1$s</string>
-    <string name="two_step_forgot">忘记了？在 Telegram 应用中打开 设置 › 隐私与安全 › 两步验证，点击 \"忘记密码？\"。TeleNest 无法查看或重置它。</string>
+    <string name="two_step_forgot">在 Telegram 应用中打开 设置 › 隐私与安全 › 两步验证，点击 \"忘记密码？\"。TeleNest 无法查看或重置它。</string>
     <string name="telegram_password_label">Telegram 密码</string>
     <string name="no_browser_found">未找到可打开链接的浏览器。</string>
+    <string name="two_step_page_title">输入你的 Telegram 密码</string>
+    <string name="two_step_forgot_title">忘记密码？</string>
 </resources>
