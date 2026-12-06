@@ -3241,10 +3241,10 @@ class DriveRepository @Inject constructor(
     }
 
     fun saveToPublicStorage(file: DriveItem.File) {
-        val source = file.localPath?.let { java.io.File(it) } ?: return
-        if (!source.exists()) return
+        val source = file.localPath?.let { java.io.File(it) }
         scope.launch(Dispatchers.IO) {
             try {
+                require(source != null && source.isFile)
                 val temp = if (file.isEncrypted) File.createTempFile("export-", ".tmp", context.cacheDir) else null
                 try {
                     if (temp != null) driveKeyRing.decryptFile(source, temp)
@@ -3570,15 +3570,17 @@ class DriveRepository @Inject constructor(
     }
 
     fun emptyTrash() {
+        val slot = accountDatabaseManager.activeSlotId.value
         scope.launch {
-            val trashedEntities = driveDao.getTrashedItemsSync()
+            val trashedEntities = accountDatabaseManager.getDatabase(slot).driveDao().getTrashedItemsSync()
             if (trashedEntities.isEmpty()) return@launch
             val items = trashedEntities.map { mapEntityToDriveItem(it, emptyList(), emptyList()) }
-            permanentlyDeleteItems(items)
+            permanentlyDeleteItems(items, slot)
         }
     }
 
     suspend fun purgeExpiredTrashItems() {
+        val slot = accountDatabaseManager.activeSlotId.value
         try {
             // Never before the cloud manifest was read in this run: another phone may have restored
             // the item, and a local copy that failed to load must not delete anything.
@@ -3587,13 +3589,13 @@ class DriveRepository @Inject constructor(
             val items = currentItems()
             // Only what a user put in the trash with this version (with its own time) is deleted
             // automatically. Entries taken over from older versions stay until the user deletes them.
-            val expiredEntities = driveDao.getExpiredTrashedItemsSync(cutoff).filter { e ->
+            val expiredEntities = accountDatabaseManager.getDatabase(slot).driveDao().getExpiredTrashedItemsSync(cutoff).filter { e ->
                 val key = entityMarkKey(e) ?: return@filter false
                 ItemMarksLogic.autoDeleteDue(items[key], cutoff)
             }
             if (expiredEntities.isNotEmpty()) {
                 val items = expiredEntities.map { mapEntityToDriveItem(it, emptyList(), emptyList()) }
-                permanentlyDeleteItems(items)
+                permanentlyDeleteItems(items, slot)
             }
         } catch (e: Exception) {
             Log.e("DriveRepo", "Error purging expired trash items: ${e.message}")
@@ -3685,8 +3687,7 @@ class DriveRepository @Inject constructor(
      * after Telegram confirmed the delete. Whatever Telegram refused or did not answer stays in the
      * trash, so the app never shows something as gone that is still in the cloud.
      */
-    fun permanentlyDeleteItems(items: List<DriveItem>) {
-        val slot = accountDatabaseManager.activeSlotId.value
+    fun permanentlyDeleteItems(items: List<DriveItem>, slot: String = accountDatabaseManager.activeSlotId.value) {
         scope.launch(Dispatchers.Main.immediate) {
             val driveDao = accountDatabaseManager.getDatabase(slot).driveDao()
             if (accountDatabaseManager.activeSlotId.value != slot) return@launch
@@ -3694,26 +3695,25 @@ class DriveRepository @Inject constructor(
             val deletedFiles = mutableListOf<DeletedFile>()
             val selected = items.filterIsInstance<DriveItem.File>()
             val rows = if (selected.any { it.splitGroupId != null }) driveDao.getTrashedItemsSync() else emptyList()
-            val processed = mutableSetOf<Pair<Long, String>>()
-            for (file in selected) {
-                val chatId = file.parentChatId
-                val group = file.splitGroupId
-                val ids = if (group == null) listOf(file.id) else {
-                    if (!processed.add(chatId to group)) continue
-                    val parts = rows.filter { it.parentChatId == chatId && it.splitGroupId == group }
-                    val master = currentManifest.splitFileMasters[group]
-                    val known = (parts.map { it.id } + master?.partMessageIds.orEmpty()).distinct()
-                    if (known.size != file.totalParts || file.id !in known || known.size > 100) {
-                        failed++
-                        continue
-                    }
-                    known
+            selected.groupBy { it.parentChatId }.forEach { (chat, files) ->
+                val singles = files.filter { it.splitGroupId == null }
+                val gone = deleteMessagesConfirmed(slot, chat, singles.map { it.id })
+                singles.forEach { f ->
+                    if (f.id in gone) {
+                        f.offlinePath?.let { File(it).delete() }
+                        deletedFiles += DeletedFile(f.id, chat, null)
+                    } else failed++
                 }
-                if (accountDatabaseManager.activeSlotId.value != slot) return@launch
-                val gone = deleteMessagesConfirmed(slot, chatId, ids)
-                if (gone.size != ids.size) { failed++; continue }
-                file.offlinePath?.let { File(it).delete() }
-                ids.forEach { deletedFiles += DeletedFile(it, chatId, group) }
+                for ((group, members) in files.filter { it.splitGroupId != null }.groupBy { it.splitGroupId!! }) {
+                    if (accountDatabaseManager.activeSlotId.value != slot) return@launch
+                    val parts = rows.filter { it.parentChatId == chat && it.splitGroupId == group }
+                    val head = parts.firstOrNull { it.partIndex == 0 }
+                    val ids = (parts.map { it.id } + currentManifest.splitFileMasters[group]?.partMessageIds.orEmpty()).distinct()
+                    if (head != null && ids.size == head.totalParts && deleteSplitMessages(slot, chat, head.id, ids)) {
+                        members.forEach { it.offlinePath?.let { path -> File(path).delete() } }
+                        ids.forEach { deletedFiles += DeletedFile(it, chat, group) }
+                    } else failed++
+                }
             }
             if (accountDatabaseManager.activeSlotId.value != slot) return@launch
             if (deletedFiles.isNotEmpty()) forgetDeletedFiles(slot, deletedFiles)
@@ -3759,6 +3759,14 @@ class DriveRepository @Inject constructor(
                 }
             }
         }
+    }
+
+    private suspend fun deleteSplitMessages(slot: String, chatId: Long, head: Long, ids: List<Long>): Boolean {
+        if (head !in ids) return false
+        if (ids.size <= 100) return deleteMessagesConfirmed(slot, chatId, ids).size == ids.size
+        val parts = ids.filter { it != head }
+        return deleteMessagesConfirmed(slot, chatId, parts).size == parts.size &&
+            head in deleteMessagesConfirmed(slot, chatId, listOf(head))
     }
 
     private data class DeletedFile(val id: Long, val chatId: Long, val splitGroupId: String?)
@@ -3835,7 +3843,13 @@ class DriveRepository @Inject constructor(
         val childFiles = children.filter { !it.isFolder }
         val deleted = mutableListOf<DeletedFile>()
         childFiles.groupBy { it.parentChatId }.forEach { (chatId, entities) ->
-            val gone = deleteMessagesConfirmed(slot, chatId, entities.map { it.id })
+            if (accountDatabaseManager.activeSlotId.value != slot) return false
+            val gone = deleteMessagesConfirmed(slot, chatId, entities.filter { it.splitGroupId == null }.map { it.id }).toMutableSet()
+            for ((group, parts) in entities.filter { it.splitGroupId != null }.groupBy { it.splitGroupId!! }) {
+                val head = parts.firstOrNull { it.partIndex == 0 } ?: continue
+                val ids = (parts.map { it.id } + currentManifest.splitFileMasters[group]?.partMessageIds.orEmpty()).distinct()
+                if (ids.size == head.totalParts && deleteSplitMessages(slot, chatId, head.id, ids)) gone += ids
+            }
             entities.forEach { e ->
                 if (e.id in gone) deleted += DeletedFile(e.id, chatId, e.splitGroupId) else allGone = false
             }
@@ -3929,7 +3943,7 @@ class DriveRepository @Inject constructor(
                     val messages = page.messages.filter { it.id != cursor }
                     if (messages.isEmpty()) break
                     for (message in messages) {
-                        val item = driveDao.getItemById(message.id, folder.telegramChatId) ?: continue
+                        val item = mapMessageToEntity(folder.telegramChatId, message) ?: continue
                         if (accountDatabaseManager.activeSlotId.value != slot) return@launch
                         if (!item.isFolder) downloadFile(message.id, folder.telegramChatId, item.name)
                     }

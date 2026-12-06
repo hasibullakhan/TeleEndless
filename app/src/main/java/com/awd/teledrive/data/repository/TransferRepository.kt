@@ -198,16 +198,16 @@ class TransferRepository @Inject constructor(
                         idMigrated = true
                     }
 
-                        if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
-                            val driveItem = try {
-                                if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
-                            } catch (_: Exception) {
-                                null
-                            }
-                            if (!saveToPublicDownloads(localPath, entity.fileName, driveItem?.createdAt ?: 0L)) {
-                                status = Status.FAILED
-                            }
+                    if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
+                        val driveItem = try {
+                            if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
+                        } catch (_: Exception) {
+                            null
                         }
+                        if (!saveToPublicDownloads(localPath, entity.fileName, driveItem?.createdAt ?: 0L)) {
+                            status = Status.FAILED
+                        }
+                    }
 
                     val isTerminal = status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED
                     val now = System.currentTimeMillis()
