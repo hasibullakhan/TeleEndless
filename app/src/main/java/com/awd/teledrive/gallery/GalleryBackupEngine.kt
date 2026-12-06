@@ -715,10 +715,12 @@ class GalleryBackupEngine @Inject constructor(
             var deleted = 0
             for ((chatId, ids) in plan.messages.groupBy({ it.first }, { it.second })) {
                 for (chunk in ids.chunked(100)) {
-                    chunk.forEach { id -> dao.getRemote(chatId, id)?.let { r -> r.sha256?.let { shas += it to r.byteLength } } }
-                    telegram.deleteMessages(s, chatId, chunk)
-                    lock(indexLocks, s).withLock { dao.deleteRemote(chatId, chunk) }
-                    deleted += chunk.size
+                    // Only copies Telegram confirmed as deleted leave the index and are counted.
+                    val gone = telegram.deleteMessages(s, chatId, chunk).toList()
+                    if (gone.isEmpty()) continue
+                    gone.forEach { id -> dao.getRemote(chatId, id)?.let { r -> r.sha256?.let { shas += it to r.byteLength } } }
+                    lock(indexLocks, s).withLock { dao.deleteRemote(chatId, gone) }
+                    deleted += gone.size
                 }
             }
             // Items recorded as backed up by a copy that was just removed now point at the one that stays.

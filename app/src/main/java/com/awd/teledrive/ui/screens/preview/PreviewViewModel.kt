@@ -30,6 +30,7 @@ import javax.inject.Inject
 class PreviewViewModel @Inject constructor(
     private val driveRepository: DriveRepository,
     private val encryptionManager: EncryptionManager,
+    private val driveKeyRing: com.awd.teledrive.data.secure.DriveKeyRing,
     private val masterPasswordService: MasterPasswordService,
     private val secureSessionManager: SecureSessionManager,
     private val transferRepository: TransferRepository,
@@ -156,8 +157,9 @@ class PreviewViewModel @Inject constructor(
     }
 
     private fun decryptForPreview(file: DriveItem.File) {
-        val password = secureSessionManager.decryptedPassword.value
-            ?: masterPasswordService.getOrCreateDefaultPassword().also { secureSessionManager.setSessionPassword(it) }
+        if (secureSessionManager.decryptedPassword.value == null) {
+            secureSessionManager.setSessionPassword(masterPasswordService.getOrCreateDefaultPassword())
+        }
         val localPath = file.localPath ?: return
         if (_isDecrypting.value[file.id] == true) return
 
@@ -178,7 +180,8 @@ class PreviewViewModel @Inject constructor(
                         status = context.getString(R.string.decrypting)
                     )
 
-                    encryptionManager.decryptFile(encryptedFile, decryptedFile, password) { progress ->
+                    // Account key (3.12.0+) or the old password, whichever made the file.
+                    driveKeyRing.decryptFile(encryptedFile, decryptedFile) { progress ->
                         transferRepository.updateTransferManual(
                             file.remoteUniqueId, 
                             progress, 

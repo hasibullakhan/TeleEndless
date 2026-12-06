@@ -179,6 +179,7 @@ flowchart TB
         fm["Folder data messages"]
         g1["Gallery backups<br/>document, caption tag GB"]
         gs["Gallery state<br/>tn_gallery_state_*.json<br/>caption #TNGALLERY_STATE"]
+        dk["Drive key file<br/>caption #TNDRIVEKEY1"]
         v1["Vault files and folders<br/>TNVF1 and TNVD1 captions"]
         vk["Vault key file<br/>TNVKEY1"]
     end
@@ -194,9 +195,10 @@ flowchart TB
 | Drive manifest | Text (up to 4096 chars) or a JSON file | Prefix `#TELEDRIVE_MANIFEST`; newest wins; older manifest files are deleted on load |
 | Gallery backup | Document with caption tag `[GB:v=1;sha=..;len=..;mt=..;ds=..;...]` | `GalleryTag`; the cloud index is rebuilt from these captions |
 | Gallery state | JSON file `tn_gallery_state_<ms>.json` | Caption `#TNGALLERY_STATE` |
+| Drive key (3.12.0+) | JSON file with the account's random key for encrypted Drive files | Caption `#TNDRIVEKEY1 id=<key id>`; never deleted by the app |
 | Vault | Documents with sealed (encrypted) captions | `TNVF1:` file, `TNVD1:` folder, `TNVP1:` extra part, `TNVKEY1` key file |
 
-Each feature ignores the others' messages (`isManifestFileMessage`, `isGalleryBackupMessage`, `isStateMessage`, `VaultTag.isVaultText`), so Drive never shows Gallery or Vault files. Other Telegram chats and files are never listed and never deleted.
+Each feature ignores the others' messages (`isManifestFileMessage`, `isGalleryBackupMessage`, `isStateMessage`, `DriveKeyRing.isKeyMessage`, `VaultTag.isVaultText`), so Drive never shows Gallery or Vault files. Other Telegram chats and files are never listed and never deleted.
 
 ### 5.2 On the phone (per account slot)
 
@@ -558,7 +560,7 @@ There are no ads, no analytics and no tracking SDKs.
 |:--|:--|:--|
 | Vault files and names | End-to-end: AES-256-GCM, key locked by password and recovery code (Argon2id) | A Telegram account takeover plus a weak password allows offline guessing (slowed by Argon2id). Recovery sheet files on the phone can be copied by backup apps. |
 | Drive and Gallery files | Telegram's own encryption and account security | Not end-to-end: anyone in the Telegram account can see them |
-| Drive optional encryption, old Secure Storage | AES-256-GCM | The default key is the same in every install: "hidden from the Telegram app", not strong protection |
+| Drive optional encryption, old Secure Storage | AES-256-GCM, file names its key | Since 3.12.0 a random key per account (`DriveKeyRing`, key file `#TNDRIVEKEY1` in Saved Messages). Anyone in the Telegram account can use it; files from before 3.12.0 keep the old shared key |
 | Telegram session | Stays on the phone; Android backup and device transfer are off | |
 | Local databases | Private app storage | Room cache is not encrypted |
 | Feedback | Anon key can only insert (row-level security) | Content is read by the developer |

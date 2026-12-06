@@ -58,6 +58,7 @@ class AuthRepository @Inject constructor(
     private val gallerySettingsStore: com.awd.teledrive.gallery.GallerySettingsStore,
     private val vaultLocalStore: com.awd.teledrive.vault.VaultLocalStore,
     private val galleryCloudState: dagger.Lazy<com.awd.teledrive.gallery.GalleryCloudState>,
+    private val driveKeyRing: dagger.Lazy<com.awd.teledrive.data.secure.DriveKeyRing>,
     @param:ApplicationContext private val context: Context,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -578,6 +579,8 @@ class AuthRepository @Inject constructor(
         try { vaultLocalStore.deleteAll(clean) } catch (_: Exception) {}
         // This phone's copy of the account's Gallery trash/favourites (the cloud copy stays).
         try { galleryCloudState.get().forget(clean) } catch (_: Exception) {}
+        // This phone's copy of the account's Drive key (the key document in Saved Messages stays).
+        try { driveKeyRing.get().forget(clean) } catch (_: Exception) {}
         clearSharedPreviewCaches()
     }
 

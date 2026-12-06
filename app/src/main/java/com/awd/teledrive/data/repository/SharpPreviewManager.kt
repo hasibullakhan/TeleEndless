@@ -39,6 +39,7 @@ class SharpPreviewManager @Inject constructor(
     private val telegramClient: TelegramClient,
     private val driveRepository: DriveRepository,
     private val encryptionManager: com.awd.teledrive.data.secure.EncryptionManager,
+    private val driveKeyRing: com.awd.teledrive.data.secure.DriveKeyRing,
     private val secureSessionManager: com.awd.teledrive.data.secure.SecureSessionManager,
     private val masterPasswordService: com.awd.teledrive.data.secure.MasterPasswordService
 ) {
@@ -219,10 +220,11 @@ class SharpPreviewManager @Inject constructor(
         val tempDir = File(context.cacheDir, "enc_preview_tmp").apply { mkdirs() }
         val plain = File(tempDir, keyOf(file))
         try {
-            val password = secureSessionManager.decryptedPassword.value
-                ?: masterPasswordService.getOrCreateDefaultPassword().also { secureSessionManager.setSessionPassword(it) }
+            if (secureSessionManager.decryptedPassword.value == null) {
+                secureSessionManager.setSessionPassword(masterPasswordService.getOrCreateDefaultPassword())
+            }
             val decrypted = try {
-                encryptionManager.decryptFile(File(sourcePath), plain, password)
+                driveKeyRing.decryptFile(File(sourcePath), plain)
                 true
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e

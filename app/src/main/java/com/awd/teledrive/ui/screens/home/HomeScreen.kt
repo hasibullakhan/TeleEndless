@@ -397,7 +397,7 @@ fun HomeContent(
     onCreateCloudBackup: () -> Unit = {},
     onGetInviteLink: (Long, (String?) -> Unit) -> Unit,
     onGetMembers: (Long, (List<TdApi.User>) -> Unit) -> Unit,
-    onShareFile: (String, Long, (Boolean, String?) -> Unit) -> Unit,
+    onShareFile: (String, DriveItem.File, (Boolean, String?) -> Unit) -> Unit,
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
@@ -412,7 +412,8 @@ fun HomeContent(
     val isOffline = connectivityStatus == ConnectivityObserver.Status.Unavailable || 
                     connectivityStatus == ConnectivityObserver.Status.Lost
 
-    var selectedItems by remember { mutableStateOf(setOf<Long>()) }
+    // Keys are DriveItem.uniqueKey (chat + message): message ids repeat across chats.
+    var selectedItems by remember { mutableStateOf(setOf<String>()) }
     val isSelectionMode = selectedItems.isNotEmpty()
     var showFolderDialog by remember { mutableStateOf(false) }
     var showMoveDialog by remember { mutableStateOf(false) }
@@ -1277,13 +1278,13 @@ fun HomeContent(
             },
             onMoveClick = {
                 activeMenuDriveItem = null
-                selectedItems = setOf(menuItem.id)
+                selectedItems = setOf(menuItem.uniqueKey)
                 isCopyOperation = false
                 showMoveDialog = true
             },
             onCopyClick = {
                 activeMenuDriveItem = null
-                selectedItems = setOf(menuItem.id)
+                selectedItems = setOf(menuItem.uniqueKey)
                 isCopyOperation = true
                 showMoveDialog = true
             },
@@ -1458,7 +1459,7 @@ fun HomeContent(
 
     if (showMoveDialog) {
         val availableFolders = if (allFolders.isNotEmpty()) allFolders else items.filterIsInstance<DriveItem.Folder>()
-        val targetFiles = items.filter { it.id in selectedItems }
+        val targetFiles = items.filter { it.uniqueKey in selectedItems }
         MoveCopyFolderDialog(
             isCopy = isCopyOperation,
             folders = availableFolders,
@@ -1894,7 +1895,7 @@ fun HomeContent(
                                         if (selectedItems.size >= selectable.size && selectable.isNotEmpty()) {
                                             selectedItems = emptySet()
                                         } else {
-                                            selectedItems = selectable.map { it.id }.toSet()
+                                            selectedItems = selectable.map { it.uniqueKey }.toSet()
                                         }
                                     }
                                 ) {
@@ -1909,7 +1910,7 @@ fun HomeContent(
                                     // Restore Selected Items from Trash
                                     IconButton(
                                         onClick = {
-                                            val toRestore = items.filter { it.id in selectedItems }
+                                            val toRestore = items.filter { it.uniqueKey in selectedItems }
                                             if (toRestore.isNotEmpty()) {
                                                 onRestoreItems(toRestore)
                                                 Toast.makeText(context, "Restored ${toRestore.size} item(s)", Toast.LENGTH_SHORT).show()
@@ -1922,7 +1923,7 @@ fun HomeContent(
                                     // Permanently Delete Selected Items
                                     IconButton(
                                         onClick = {
-                                            val toDelete = items.filter { it.id in selectedItems }
+                                            val toDelete = items.filter { it.uniqueKey in selectedItems }
                                             if (toDelete.isNotEmpty()) {
                                                 showPermanentDeleteConfirm = toDelete
                                             }
@@ -1935,7 +1936,7 @@ fun HomeContent(
                                         )
                                     }
                                 } else {
-                                    val selectedList = items.filter { it.id in selectedItems }
+                                    val selectedList = items.filter { it.uniqueKey in selectedItems }
                                     val allSelectedOffline = selectedList.isNotEmpty() && selectedList.all { it.isOffline }
                                     val allSelectedStarred = selectedList.isNotEmpty() && selectedList.all { it.isStarred }
                                     // Star / unstar all selected items (kept in the cloud, so it survives a reinstall).
@@ -1960,7 +1961,7 @@ fun HomeContent(
                                             tint = if (allSelectedStarred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                         )
                                     }
-                                    val selectedContainsFolder = items.filter { it.id in selectedItems }.any { it is DriveItem.Folder }
+                                    val selectedContainsFolder = items.filter { it.uniqueKey in selectedItems }.any { it is DriveItem.Folder }
                                     if (!selectedContainsFolder) {
                                         IconButton(
                                             onClick = {
@@ -1989,7 +1990,7 @@ fun HomeContent(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val itemsToDelete = items.filter { it.id in selectedItems }
+                                            val itemsToDelete = items.filter { it.uniqueKey in selectedItems }
                                             showDeleteConfirm = itemsToDelete
                                         }
                                     ) {
@@ -2608,17 +2609,17 @@ fun HomeContent(
                         val fileItems = remember(items) { items.filterIsInstance<DriveItem.File>() }
 
                         val handleItemClick: (DriveItem) -> Unit = { item ->
-                            val isSelected = selectedItems.contains(item.id)
+                            val isSelected = selectedItems.contains(item.uniqueKey)
                             if (isSelectionMode) {
                                 if (!isTrashSection) {
-                                    val hasFiles = items.any { it.id in selectedItems && it is DriveItem.File }
+                                    val hasFiles = items.any { it.uniqueKey in selectedItems && it is DriveItem.File }
                                     if (hasFiles && item is DriveItem.Folder) {
                                         Toast.makeText(context, context.getString(R.string.selection_folder_error), Toast.LENGTH_SHORT).show()
                                     } else {
-                                        selectedItems = if (isSelected) selectedItems - item.id else selectedItems + item.id
+                                        selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
                                     }
                                 } else {
-                                    selectedItems = if (isSelected) selectedItems - item.id else selectedItems + item.id
+                                    selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
                                 }
                             } else if (isTrashSection) {
                                 activeMenuDriveItem = item
@@ -2655,13 +2656,13 @@ fun HomeContent(
                                         key = { it.uniqueKey },
                                         contentType = { "folder_grid" }
                                     ) { item ->
-                                        val isSelected = selectedItems.contains(item.id)
+                                        val isSelected = selectedItems.contains(item.uniqueKey)
                                         DriveGridItem(
                                             item = item,
                                             isSelected = isSelected,
                                             isTrashMode = isTrashSection,
                                             onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.id) },
+                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
                                             onStarClick = { onToggleStarred(item) },
                                             onShareClick = { shareItem = item },
                                             onDownloadClick = { folderToDownload = item },
@@ -2689,13 +2690,13 @@ fun HomeContent(
                                         key = { it.uniqueKey },
                                         contentType = { "file_grid" }
                                     ) { item ->
-                                        val isSelected = selectedItems.contains(item.id)
+                                        val isSelected = selectedItems.contains(item.uniqueKey)
                                         DriveGridItem(
                                             item = item,
                                             isSelected = isSelected,
                                             isTrashMode = isTrashSection,
                                             onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.id) },
+                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
                                             onStarClick = { onToggleStarred(item) },
                                             onShareClick = { shareItem = item },
                                             onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
@@ -2729,13 +2730,13 @@ fun HomeContent(
                                         key = { it.uniqueKey },
                                         contentType = { "folder_list" }
                                     ) { item ->
-                                        val isSelected = selectedItems.contains(item.id)
+                                        val isSelected = selectedItems.contains(item.uniqueKey)
                                         DriveListItem(
                                             item = item,
                                             isSelected = isSelected,
                                             isTrashMode = isTrashSection,
                                             onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.id) },
+                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
                                             onStarClick = { onToggleStarred(item) },
                                             onShareClick = { shareItem = item },
                                             onDownloadClick = { folderToDownload = item },
@@ -2763,13 +2764,13 @@ fun HomeContent(
                                         key = { it.uniqueKey },
                                         contentType = { "file_list" }
                                     ) { item ->
-                                        val isSelected = selectedItems.contains(item.id)
+                                        val isSelected = selectedItems.contains(item.uniqueKey)
                                         DriveListItem(
                                             item = item,
                                             isSelected = isSelected,
                                             isTrashMode = isTrashSection,
                                             onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.id) },
+                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
                                             onStarClick = { onToggleStarred(item) },
                                             onShareClick = { shareItem = item },
                                             onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
@@ -4889,7 +4890,7 @@ fun ShareDialog(
     onDismiss: () -> Unit,
     onGetInviteLink: (Long, (String?) -> Unit) -> Unit,
     onGetMembers: (Long, (List<TdApi.User>) -> Unit) -> Unit,
-    onShareFile: (String, Long, (Boolean, String?) -> Unit) -> Unit
+    onShareFile: (String, DriveItem.File, (Boolean, String?) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     var inviteLink by remember { mutableStateOf<String?>(null) }
@@ -4999,7 +5000,7 @@ fun ShareDialog(
                     onClick = {
                         if (shareToPhone.isNotBlank()) {
                             isSharingFile = true
-                            onShareFile(shareToPhone, item.id) { success, error ->
+                            onShareFile(shareToPhone, item) { success, error ->
                                 isSharingFile = false
                                 if (success) {
                                     Toast.makeText(context, context.getString(R.string.share_success), Toast.LENGTH_SHORT).show()

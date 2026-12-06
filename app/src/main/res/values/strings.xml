@@ -622,4 +622,6 @@
     <string name="gallery_types_videos">Videos only</string>
     <string name="gallery_types_videos_desc">Photos are left out</string>
     <string name="gallery_what_title">What to back up</string>
+    <string name="delete_not_confirmed">Telegram did not confirm the delete of %1$d item(s). They stay in Trash. Try again later.</string>
+    <string name="drive_key_unavailable">Encryption key not ready. Check the internet connection and try again.</string>
 </resources>

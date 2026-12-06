@@ -377,4 +377,6 @@
     <string name="gallery_types_videos">শুধু ভিডিও</string>
     <string name="gallery_types_videos_desc">ছবি বাদ যাবে</string>
     <string name="gallery_what_title">কী কী ব্যাকআপ হবে</string>
+    <string name="delete_not_confirmed">Telegram %1$dটি আইটেম মুছে ফেলা নিশ্চিত করেনি। এগুলো Trash-এ থাকল। পরে আবার চেষ্টা করুন।</string>
+    <string name="drive_key_unavailable">এনক্রিপশন কী তৈরি হয়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।</string>
 </resources>

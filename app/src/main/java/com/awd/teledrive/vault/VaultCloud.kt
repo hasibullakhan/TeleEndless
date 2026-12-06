@@ -167,9 +167,9 @@ class VaultCloud @Inject constructor(
         return res is TdApi.Message
     }
 
-    suspend fun delete(slot: String, chatId: Long, messageIds: List<Long>) {
+    /** Returns the message ids Telegram confirmed as deleted. */
+    suspend fun delete(slot: String, chatId: Long, messageIds: List<Long>): Set<Long> =
         telegram.deleteMessages(slot, chatId, messageIds)
-    }
 
     /** Downloads the encrypted bytes of a message and returns the local path, or null. */
     suspend fun download(slot: String, chatId: Long, messageId: Long, sizeHint: Long): DownloadedCipher? {
