@@ -3,6 +3,28 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.12.2 (2026-12-06)
+
+Includes everything from 3.12.1-beta and 3.12.2-beta.
+
+**Safer deleting**
+- Deleting a folder or a split file (over 2 GB) from the trash removes all its parts; a file with a lost part can still be deleted.
+- A delete started in one account never touches another account, even if you switch accounts meanwhile.
+- Vault: deleting a folder checks the cloud again first and keeps the folder until every file inside is gone.
+
+**Downloads and saving**
+- Saving a file never overwrites an existing one (a second copy gets "(1)").
+- A download that cannot be saved now shows as failed instead of "Completed".
+- If the chosen download folder can no longer be used, files go to Downloads and the app says so.
+- Folder download now gets every file, not only the first 100.
+
+**Other fixes**
+- Gallery shows scan problems, and no longer shows a false error when two scans run at the same time.
+- App updates check the downloaded APK (size and SHA-256 checksum) before installing.
+- Large text files open page by page (with the page number) instead of freezing the app.
+- Tapping a folder in Starred opens it.
+- All Bengali texts are translated.
+
 ## 3.12.2-beta (2026-12-06)
 
 - Gallery no longer shows "something went wrong" when two scans of the phone run at the same time.
