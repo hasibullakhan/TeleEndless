@@ -258,6 +258,13 @@ fun NavGraph(navController: NavHostController) {
             }
             composable(Screen.Starred.route) {
                 StarredScreen(
+                    onOpenFolder = { folder ->
+                        com.awd.teledrive.MainActivity.openStarredFolder(folder)
+                        navController.navigate(Screen.Home.route) {
+                            popUpTo(Screen.Home.route)
+                            launchSingleTop = true
+                        }
+                    },
                     onBack = { navController.popBackStack() },
                     onNavigateToPreview = { file -> 
                         navController.navigate(Screen.Preview.createRoute(file.parentChatId, file.id, virtualParentId = file.virtualParentId ?: "0"))

@@ -723,17 +723,35 @@ class VaultManager @Inject constructor(
     suspend fun deleteForever(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
         val slot = slot()
         val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
-        val all = _entries.value
+        val local = _entries.value
+        val all = if (local.any { it is VaultEntry.File && !it.partsComplete }) {
+            val keys = session.currentKeys() ?: return@withContext false
+            cloud.scan(slot, chat, keys) ?: return@withContext false
+        } else local
         val doomed = LinkedHashMap<String, VaultEntry>()
         for (e in items) {
-            doomed[e.id] = e
+            doomed[e.id] = all.firstOrNull { it.id == e.id } ?: return@withContext false
             if (e is VaultEntry.Folder) VaultTree.descendants(all, e.id).forEach { doomed[it.id] = it }
         }
-        fun messagesOf(e: VaultEntry) = if (e is VaultEntry.File) e.allMessageIds else listOf(e.messageId)
-        val gone = cloud.delete(slot, chat, doomed.values.flatMap { messagesOf(it) })
-        // Only entries whose every message Telegram confirmed leave the list. The rest stay in the
-        // trash (the cloud is the truth: they would come back at the next scan anyway).
-        val removed = doomed.values.filter { e -> messagesOf(e).all { it in gone } }.map { it.id }.toSet()
+        val removed = mutableSetOf<String>()
+        val files = doomed.values.filterIsInstance<VaultEntry.File>()
+        val partIds = files.flatMap { it.partIds }
+        val deletedParts = cloud.delete(slot, chat, partIds)
+        val ready = files.filter { file -> file.partIds.all { it in deletedParts } &&
+            (file.partsComplete || all !== local) }
+        val deletedHeads = cloud.delete(slot, chat, ready.map { it.messageId })
+        ready.filter { it.messageId in deletedHeads }.forEach { removed += it.id }
+
+        val folders = doomed.values.filterIsInstance<VaultEntry.Folder>()
+        while (true) {
+            val leaves = folders.filter { f -> f.id !in removed &&
+                all.none { child -> child.parentId == f.id && child.id !in removed } }
+            if (leaves.isEmpty()) break
+            val gone = cloud.delete(slot, chat, leaves.map { it.messageId })
+            if (gone.isEmpty()) break
+            leaves.filter { it.messageId in gone }.forEach { removed += it.id }
+        }
+        if (slot != slot()) return@withContext false
         removed.forEach { id ->
             store.deleteThumb(slot, id)
             recentAdds.remove(id)

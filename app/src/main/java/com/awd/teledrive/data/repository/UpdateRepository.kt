@@ -192,7 +192,12 @@ class UpdateRepository @Inject constructor(
                 }
 
                 if (targetApk.exists()) targetApk.delete()
-                tempApk.renameTo(targetApk)
+                if (downloadedBytes == 0L || (expectedSize > 0 && downloadedBytes != expectedSize) ||
+                    (totalBytes > 0 && downloadedBytes != totalBytes)) {
+                    tempApk.delete()
+                    throw java.io.IOException("Incomplete APK download")
+                }
+                if (!tempApk.renameTo(targetApk)) throw java.io.IOException("Could not save downloaded APK")
 
                 _updateState.value = UpdateState.Idle
                 withContext(Dispatchers.Main) {

@@ -53,7 +53,19 @@ fun TextViewerScreen(
         try {
             val file = File(filePath)
             if (file.exists()) {
-                content = file.readText()
+                content = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    file.bufferedReader().use { reader ->
+                        val buffer = CharArray(128 * 1024)
+                        val preview = StringBuilder()
+                        while (preview.length < buffer.size) {
+                            val count = reader.read(buffer, 0, buffer.size - preview.length)
+                            if (count < 0) break
+                            preview.append(buffer, 0, count)
+                        }
+                        if (reader.read() >= 0) preview.append("\n…")
+                        preview.toString()
+                    }
+                }
             }
         } catch (e: Exception) {
             content = context.getString(R.string.err_read_file, e.message ?: "")

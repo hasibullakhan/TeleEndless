@@ -100,6 +100,12 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_SHORTCUT_FOLDER_NAME = "extra_shortcut_folder_name"
 
         private val _pendingShortcutFolder = MutableStateFlow<ShortcutFolderTarget?>(null)
+        fun openStarredFolder(folder: com.awd.teledrive.domain.model.DriveItem.Folder) {
+            _pendingShortcutFolder.value = ShortcutFolderTarget(folder.isVirtual,
+                if (folder.isVirtual) folder.parentChatId else folder.telegramChatId,
+                folder.virtualId ?: "0", folder.name)
+        }
+
         val pendingShortcutFolder = _pendingShortcutFolder.asStateFlow()
 
         private val _pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())

@@ -55,6 +55,7 @@ import org.drinkless.tdlib.TdApi
 @Composable
 fun StarredScreen(
     onBack: () -> Unit,
+    onOpenFolder: (DriveItem.Folder) -> Unit = {},
     onNavigateToPreview: (DriveItem.File) -> Unit,
     viewModel: StarredViewModel = hiltViewModel()
 ) {
@@ -70,6 +71,7 @@ fun StarredScreen(
         onSelectionChange = { selectedItems = it },
         onToggleViewMode = viewModel::toggleViewMode,
         onBack = onBack,
+        onOpenFolder = onOpenFolder,
         onNavigateToPreview = onNavigateToPreview,
         onToggleStarred = viewModel::toggleStarred,
         onDeleteItems = viewModel::deleteItems,
@@ -96,6 +98,7 @@ fun StarredContent(
     onSelectionChange: (Set<String>) -> Unit,
     onToggleViewMode: () -> Unit,
     onBack: () -> Unit,
+    onOpenFolder: (DriveItem.Folder) -> Unit = {},
     onNavigateToPreview: (DriveItem.File) -> Unit,
     onToggleStarred: (DriveItem) -> Unit,
     onDeleteItems: (List<DriveItem>) -> Unit = {},
@@ -229,7 +232,7 @@ fun StarredContent(
                                 if (isSelectionMode) {
                                     onSelectionChange(if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey)
                                 } else {
-                                    if (item is DriveItem.File) onNavigateToPreview(item)
+                                    if (item is DriveItem.File) onNavigateToPreview(item) else if (item is DriveItem.Folder) onOpenFolder(item)
                                 }
                             },
                             onLongClick = {
@@ -260,7 +263,7 @@ fun StarredContent(
                                 if (isSelectionMode) {
                                     onSelectionChange(if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey)
                                 } else {
-                                    if (item is DriveItem.File) onNavigateToPreview(item)
+                                    if (item is DriveItem.File) onNavigateToPreview(item) else if (item is DriveItem.Folder) onOpenFolder(item)
                                 }
                             },
                             onLongClick = {

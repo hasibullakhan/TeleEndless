@@ -266,7 +266,7 @@ class GalleryBackupEngine @Inject constructor(
         }
 
         setPhase(GalleryPhase.SCANNING)
-        scan(slot, force = false)
+        val scanComplete = scan(slot, force = false)
         applyFilters(slot)
         reconcileUploading(slot)
 
@@ -283,7 +283,7 @@ class GalleryBackupEngine @Inject constructor(
                     else dao.nextBatchSelected(settings.selectedBuckets.toList(), now, GalleryPolicy.MAX_AUTOMATIC_ATTEMPTS, BATCH)
                 }
             }
-            if (batch.isEmpty()) return GalleryStopReason.NONE
+            if (batch.isEmpty()) return if (scanComplete) GalleryStopReason.NONE else GalleryStopReason.ERROR
             conditionStop(settings)?.let { return it }
             beforeUpload()
             setPhase(GalleryPhase.UPLOADING)
@@ -1051,7 +1051,7 @@ class GalleryBackupEngine @Inject constructor(
             }
             if (okVolumes.size == volumes.size) settingsStore.putLong(s, K_SCAN_SINCE_SEC, now / 1000 - 10)
             applyFilters(s)
-            true
+            okVolumes.size == volumes.size
         } finally {
             _state.update { if (it.slot == s) it.copy(scanning = false) else it }
             mutex.unlock()
