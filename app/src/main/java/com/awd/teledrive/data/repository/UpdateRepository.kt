@@ -110,6 +110,8 @@ class UpdateRepository @Inject constructor(
         _updateState.value = UpdateState.Idle
     }
 
+    private val downloading = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun downloadAndInstallUpdate(release: GitHubRelease) {
         val apkAsset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
         val apkUrl = apkAsset?.browser_download_url?.takeIf { it.isNotBlank() }
@@ -124,6 +126,7 @@ class UpdateRepository @Inject constructor(
             return
         }
 
+        if (!downloading.compareAndSet(false, true)) return
         scope.launch {
             try {
                 val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -191,7 +194,6 @@ class UpdateRepository @Inject constructor(
                     }
                 }
 
-                if (targetApk.exists()) targetApk.delete()
                 if (downloadedBytes == 0L || (expectedSize > 0 && downloadedBytes != expectedSize) ||
                     (totalBytes > 0 && downloadedBytes != totalBytes)) {
                     tempApk.delete()
@@ -206,6 +208,8 @@ class UpdateRepository @Inject constructor(
             } catch (e: Exception) {
                 Log.e("UpdateRepository", "Failed to download APK update", e)
                 _updateState.value = UpdateState.Error(e.message ?: "Download failed")
+            } finally {
+                downloading.set(false)
             }
         }
     }

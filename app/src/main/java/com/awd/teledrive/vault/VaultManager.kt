@@ -724,7 +724,7 @@ class VaultManager @Inject constructor(
         val slot = slot()
         val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
         val local = _entries.value
-        val refreshed = local.any { it is VaultEntry.File && !it.partsComplete }
+        val refreshed = items.any { it is VaultEntry.Folder || (it is VaultEntry.File && it.partCount > 1) }
         val all = if (refreshed) {
             val keys = session.currentKeys() ?: return@withContext false
             cloud.scan(slot, chat, keys) ?: return@withContext false
