@@ -67,10 +67,23 @@ class LoginViewModel @Inject constructor(
         }
     }
 
-    val uiState: StateFlow<LoginUiState> = authRepository.authState
-        .map { state ->
+    /**
+     * True a few seconds after the app started. Until then a signed-in account's start-up states
+     * (Telegram waiting for its settings) show the splash, never the login form: the form used to
+     * flash for a moment at every cold start. If Telegram is still not ready after that, the form
+     * shows, so nobody is ever stuck on the splash.
+     */
+    private val startupGraceOver = kotlinx.coroutines.flow.flow {
+        emit(false)
+        kotlinx.coroutines.delay(STARTUP_GRACE_MS)
+        emit(true)
+    }
+
+    val uiState: StateFlow<LoginUiState> = kotlinx.coroutines.flow.combine(authRepository.authState, startupGraceOver) { state, graceOver -> state to graceOver }
+        .map { (state, graceOver) ->
             when (state) {
-                is TdApi.AuthorizationStateWaitTdlibParameters,
+                is TdApi.AuthorizationStateWaitTdlibParameters ->
+                    if (authRepository.isApiConfigured() && !graceOver) LoginUiState.Loading else LoginUiState.InitialSetup
                 is TdApi.AuthorizationStateWaitPhoneNumber -> LoginUiState.InitialSetup
                 is TdApi.AuthorizationStateWaitCode -> LoginUiState.EnteringCode
                 is TdApi.AuthorizationStateWaitPassword -> LoginUiState.EnteringPassword
@@ -206,5 +219,9 @@ class LoginViewModel @Inject constructor(
         if (password.isEmpty()) return
         _isProcessing.value = true
         authRepository.checkPassword(password)
+    }
+
+    private companion object {
+        const val STARTUP_GRACE_MS = 8_000L
     }
 }

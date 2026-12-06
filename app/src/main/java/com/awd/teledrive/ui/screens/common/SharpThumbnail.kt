@@ -45,7 +45,13 @@ fun rememberThumbnailRequest(file: DriveItem.File?, cachePrefix: String): ImageR
         file.localPath
     ) {
         if (value == null && manager.isEligible(file)) {
-            value = manager.loadPreview(file)
+            // A failed try (no network yet, Telegram still starting) is repeated while the picture
+            // stays on screen, so it turns sharp as soon as the network allows.
+            var tries = 0
+            while (value == null && tries++ < 30) {
+                value = manager.loadPreview(file)
+                if (value == null) kotlinx.coroutines.delay(if (tries < 4) 3_000L else 10_000L)
+            }
         }
     }
 
@@ -66,3 +72,17 @@ fun rememberThumbnailRequest(file: DriveItem.File?, cachePrefix: String): ImageR
 private fun sharpPreviewManager(context: Context): SharpPreviewManager =
     EntryPointAccessors.fromApplication(context.applicationContext, SharpPreviewEntryPoint::class.java)
         .sharpPreviewManager()
+
+/**
+ * Starts making sharp previews for the first files of the open folder in the background, so they
+ * are ready before the user scrolls to them.
+ */
+@Composable
+fun PrefetchSharpPreviews(files: List<DriveItem.File>) {
+    val context = LocalContext.current
+    val manager = remember { sharpPreviewManager(context) }
+    val ids = remember(files) { files.map { it.remoteUniqueId } }
+    androidx.compose.runtime.LaunchedEffect(ids) {
+        manager.prefetch(files)
+    }
+}

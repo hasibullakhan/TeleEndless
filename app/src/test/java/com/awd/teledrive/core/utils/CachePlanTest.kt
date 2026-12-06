@@ -52,4 +52,27 @@ class CachePlanTest {
         val r = CachePlan.plan(listOf(e("a", 1, 1), e("b", 1, 2)), budget = 0)
         assertEquals(2, r.remove.size)
     }
+
+    @Test
+    fun previewsStayLongerThanBigFiles() {
+        val files = listOf(
+            CachePlan.Entry("a", 10, 1, "thumb-old", preview = true),
+            CachePlan.Entry("a", 500, 5, "video-new"),
+            CachePlan.Entry("a", 10, 2, "thumb-newer", preview = true)
+        )
+        val r = CachePlan.plan(files, budget = 100)
+        assertEquals(listOf("video-new"), r.remove.map { it.path })
+        assertEquals(20L, r.keptBytes)
+    }
+
+    @Test
+    fun previewsGoOnlyWhenTheyAloneAreTooMuch() {
+        val files = listOf(
+            CachePlan.Entry("a", 60, 1, "p1", preview = true),
+            CachePlan.Entry("a", 60, 2, "p2", preview = true),
+            CachePlan.Entry("a", 5, 3, "doc")
+        )
+        val r = CachePlan.plan(files, budget = 100)
+        assertEquals(listOf("p1"), r.remove.map { it.path })
+    }
 }

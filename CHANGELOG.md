@@ -3,6 +3,28 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.13.0 (2026-12-06)
+
+Includes everything from 3.12.3-beta to 3.12.6-beta (new login pages, cache limit, settings clean-up, feedback without a screenshot count).
+
+**Sharp previews**
+- Photos, videos and PDF files show a clear preview in Home, Starred, recent files and the Gallery, not Telegram's small blurry thumbnail.
+- Videos need only the few MB that hold their first picture, never the whole video. PDF files show their first page.
+- Up to 6 previews are made at the same time, and the next files of an open folder are prepared in the background, so a folder turns sharp almost at once.
+- A preview that failed (no network yet) is tried again automatically while it is on screen.
+- New uploads get their sharp preview right away from the file on the phone, without any download.
+- Phone photos taken sideways now show the right way up in previews.
+
+**Cache**
+- When the cache limit is full, big cached files (opened videos, photos, documents) are removed first and previews last, so grids stay sharp.
+
+**Speed**
+- Opening and leaving folders is much faster: the whole-drive index is shared and only rebuilt when something changes.
+
+**Start-up**
+- The login page no longer flashes for a moment when the app starts while signed in.
+- A clean start-up screen with the TeleNest logo shows until Home is ready (at most a few seconds).
+
 ## 3.12.6-beta (2026-12-06)
 
 **Cache**

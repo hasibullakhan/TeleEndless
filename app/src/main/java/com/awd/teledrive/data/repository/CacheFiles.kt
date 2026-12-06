@@ -34,6 +34,9 @@ object CacheFiles {
         "video_notes", "stickers", "profile_photos", "wallpapers", "secret_thumbnails", "secret"
     )
 
+    /** Telegram's folders with small preview pictures (kept longer than big cached files). */
+    val TDLIB_PREVIEW_DIRS = setOf("thumbnails", "profile_photos", "stickers", "secret_thumbnails")
+
     /** Temporary working copies in cacheDir (uploads, encryption, splitting, previews of encrypted files). */
     private val TEMP_PREFIXES = listOf("stage_", "exact_", "enc_", "split_", "export-", "prev_dec_")
     private val TEMP_DIRS = setOf("manifest_upload", "gallery_to_drive", "gallery_state_upload", "enc_preview_tmp")
@@ -85,16 +88,16 @@ object CacheFiles {
     fun trimmableEntries(context: Context): List<CachePlan.Entry> {
         val out = ArrayList<CachePlan.Entry>()
         tdlibDirs(context).forEach { (slot, dir) ->
-            TDLIB_CACHE_DIRS.forEach { sub -> collect(File(dir, sub), slot, out) }
+            TDLIB_CACHE_DIRS.forEach { sub -> collect(File(dir, sub), slot, sub in TDLIB_PREVIEW_DIRS, out) }
         }
-        collect(File(context.cacheDir, SHARP_DIR), "app", out)
+        collect(File(context.cacheDir, SHARP_DIR), "app", true, out)
         return out
     }
 
-    private fun collect(dir: File, owner: String, out: MutableList<CachePlan.Entry>) {
+    private fun collect(dir: File, owner: String, preview: Boolean, out: MutableList<CachePlan.Entry>) {
         dir.listFiles()?.forEach { f ->
-            if (f.isDirectory) collect(f, owner, out)
-            else if (!f.name.endsWith(".tmp")) out += CachePlan.Entry(owner, f.length(), f.lastModified(), f.absolutePath)
+            if (f.isDirectory) collect(f, owner, preview, out)
+            else if (!f.name.endsWith(".tmp")) out += CachePlan.Entry(owner, f.length(), f.lastModified(), f.absolutePath, preview)
         }
     }
 

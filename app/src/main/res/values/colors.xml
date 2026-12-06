@@ -7,4 +7,6 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <!-- Start-up screen (system splash and the first frame): white, dark in dark mode. -->
+    <color name="startup_background">#FFFFFFFF</color>
 </resources>

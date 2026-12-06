@@ -98,16 +98,26 @@ class CacheJanitor @Inject constructor(
             val protectAfter = System.currentTimeMillis() - PROTECT_NEW_MS
             val plan = CachePlan.plan(entries, budget, protectAfter)
             if (plan.remove.isNotEmpty()) {
-                val removeByOwner = plan.remove.groupBy { it.owner }
-                removeByOwner.forEach { (owner, files) ->
+                plan.remove.groupBy { it.owner }.forEach { (owner, files) ->
                     if (owner != "app" && owner in live) {
                         // A running Telegram client deletes its own files (it skips files in use, e.g. a
-                        // video playing now) and forgets them properly. The oldest go first.
-                        val keep = plan.keptBytesByOwner[owner] ?: 0L
-                        telegramClient.sendToSlot(owner, TdApi.OptimizeStorage(
-                            keep, NO_AGE_LIMIT_SECONDS, Int.MAX_VALUE, PROTECT_NEW_SECONDS,
-                            null, null, null, false, 0
-                        )) { }
+                        // video playing now) and forgets them properly. Big cached files and previews are
+                        // trimmed separately, so previews are only touched when they alone are too much.
+                        val ownerKept = entries.filter { it.owner == owner } - files.toSet()
+                        val bulkGoes = files.any { !it.preview }
+                        val previewsGo = files.any { it.preview }
+                        if (bulkGoes) {
+                            telegramClient.sendToSlot(owner, TdApi.OptimizeStorage(
+                                ownerKept.filter { !it.preview }.sumOf { it.size }, NO_AGE_LIMIT_SECONDS, Int.MAX_VALUE,
+                                PROTECT_NEW_SECONDS, bulkTypes(), null, null, false, 0
+                            )) { }
+                        }
+                        if (previewsGo) {
+                            telegramClient.sendToSlot(owner, TdApi.OptimizeStorage(
+                                ownerKept.filter { it.preview }.sumOf { it.size }, NO_AGE_LIMIT_SECONDS, Int.MAX_VALUE,
+                                PROTECT_NEW_SECONDS, previewTypes(), null, null, false, 0
+                            )) { }
+                        }
                     } else {
                         // App previews, and accounts whose Telegram client is not running: delete directly.
                         // Telegram notices missing files and downloads them again when needed.
@@ -116,9 +126,10 @@ class CacheJanitor @Inject constructor(
                 }
                 Log.i(TAG, "Over the limit: ${plan.remove.size} old files (${plan.remove.sumOf { it.size } / 1024} KB) removed")
             }
-            // Telegram's own size check in between our runs, set to what this account may keep.
+            // Telegram's own size check in between our runs: a little above what this account may keep,
+            // so it never runs before us and never picks previews on its own.
             live.forEach { slot ->
-                val keep = (plan.keptBytesByOwner[slot] ?: 0L).coerceAtLeast(MIN_TDLIB_BYTES)
+                val keep = ((plan.keptBytesByOwner[slot] ?: 0L) + TDLIB_SLACK_BYTES).coerceAtLeast(MIN_TDLIB_BYTES)
                 telegramClient.sendToSlot(slot, TdApi.SetOption("storage_max_files_size", TdApi.OptionValueInteger(keep)))
                 telegramClient.sendToSlot(slot, TdApi.SetOption("storage_max_time_from_last_access", TdApi.OptionValueInteger(NO_AGE_LIMIT_SECONDS.toLong())))
             }
@@ -136,9 +147,7 @@ class CacheJanitor @Inject constructor(
         val entries = CacheFiles.trimmableEntries(context)
         var thumbs = 0L
         var media = 0L
-        val thumbRoots = listOf("${File.separator}thumbnails${File.separator}", "${File.separator}profile_photos${File.separator}",
-            "${File.separator}stickers${File.separator}", "${File.separator}secret_thumbnails${File.separator}", "${File.separator}${CacheFiles.SHARP_DIR}${File.separator}")
-        entries.forEach { e -> if (thumbRoots.any { e.path.contains(it) }) thumbs += e.size else media += e.size }
+        entries.forEach { e -> if (e.preview) thumbs += e.size else media += e.size }
         val fixed = CacheFiles.fixedCacheBytes(context)
         val temp = CacheFiles.tempBytes(context)
         val offline = CacheFiles.offlineBytes(context)
@@ -167,5 +176,16 @@ class CacheJanitor @Inject constructor(
         private const val PROTECT_NEW_MS = PROTECT_NEW_SECONDS * 1000L
         private const val NO_AGE_LIMIT_SECONDS = 10 * 365 * 24 * 60 * 60
         private const val MIN_TDLIB_BYTES = 20L * 1024 * 1024
+        private const val TDLIB_SLACK_BYTES = 64L * 1024 * 1024
+
+        private fun previewTypes(): Array<TdApi.FileType> = arrayOf(
+            TdApi.FileTypeThumbnail(), TdApi.FileTypeProfilePhoto(), TdApi.FileTypeSticker(), TdApi.FileTypeSecretThumbnail()
+        )
+
+        private fun bulkTypes(): Array<TdApi.FileType> = arrayOf(
+            TdApi.FileTypePhoto(), TdApi.FileTypeVideo(), TdApi.FileTypeDocument(), TdApi.FileTypeAudio(),
+            TdApi.FileTypeVoiceNote(), TdApi.FileTypeAnimation(), TdApi.FileTypeVideoNote(), TdApi.FileTypeWallpaper(),
+            TdApi.FileTypeSecret(), TdApi.FileTypeNone()
+        )
     }
 }
