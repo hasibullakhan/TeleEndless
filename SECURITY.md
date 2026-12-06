@@ -17,7 +17,7 @@ Please include the TeleNest version, your Android version, what you did, and wha
 
 - TeleNest talks directly to Telegram (TDLib). There is no TeleNest server. Your files live in your own Telegram account, so they are only as safe as that account. Turn on Telegram's 2-step verification.
 - The **Vault** is end-to-end encrypted on your phone (AES-256-GCM, key locked by your password and a recovery code). Drive and Gallery files are normal Telegram files and are not end-to-end encrypted.
-- Drive's optional encryption and the old hidden "Secure Storage" use a key that is the same in every install. Treat them as "hidden from the Telegram app", not as strong protection.
+- Drive's optional encryption and the old hidden "Secure Storage" use, since 3.12.0, a random key per Telegram account, stored in that account's Saved Messages. Anyone with access to the Telegram account can use it, and files encrypted before 3.12.0 keep the old key that was the same in every install. Treat them as "hidden from the Telegram app", not as strong protection.
 - The cache databases on the phone are not encrypted.
 
 The full list is in the [README](README.md), section "Honest limitations".

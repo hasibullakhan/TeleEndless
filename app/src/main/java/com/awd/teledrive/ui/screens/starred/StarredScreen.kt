@@ -61,7 +61,7 @@ fun StarredScreen(
     val items by viewModel.starredItems.collectAsState()
     val isGridView by viewModel.isGridView.collectAsState()
     
-    var selectedItems by remember { mutableStateOf(setOf<Long>()) }
+    var selectedItems by remember { mutableStateOf(setOf<String>()) }
 
     StarredContent(
         items = items,
@@ -75,8 +75,8 @@ fun StarredScreen(
         onDeleteItems = viewModel::deleteItems,
         onDownloadClick = { id, chatId, name -> viewModel.downloadFile(id, chatId, name) },
         onBulkDownload = {
-            val selectedFiles = items.filter { it.id in selectedItems }.filterIsInstance<DriveItem.File>()
-            val selectedFolders = items.filter { it.id in selectedItems }.filterIsInstance<DriveItem.Folder>()
+            val selectedFiles = items.filter { it.uniqueKey in selectedItems }.filterIsInstance<DriveItem.File>()
+            val selectedFolders = items.filter { it.uniqueKey in selectedItems }.filterIsInstance<DriveItem.Folder>()
             selectedFiles.forEach { viewModel.downloadFile(it.id, it.parentChatId, it.name) }
             selectedFolders.forEach { viewModel.downloadFolderContents(it) }
             selectedItems = emptySet()
@@ -92,8 +92,8 @@ fun StarredScreen(
 fun StarredContent(
     items: List<DriveItem>,
     isGridView: Boolean,
-    selectedItems: Set<Long>,
-    onSelectionChange: (Set<Long>) -> Unit,
+    selectedItems: Set<String>,
+    onSelectionChange: (Set<String>) -> Unit,
     onToggleViewMode: () -> Unit,
     onBack: () -> Unit,
     onNavigateToPreview: (DriveItem.File) -> Unit,
@@ -103,7 +103,7 @@ fun StarredContent(
     onBulkDownload: () -> Unit,
     onGetInviteLink: (Long, (String?) -> Unit) -> Unit,
     onGetMembers: (Long, (List<TdApi.User>) -> Unit) -> Unit,
-    onShareFile: (String, Long, (Boolean, String?) -> Unit) -> Unit
+    onShareFile: (String, DriveItem.File, (Boolean, String?) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val isSelectionMode = selectedItems.isNotEmpty()
@@ -168,7 +168,7 @@ fun StarredContent(
                                 if (selectedItems.size >= items.size && items.isNotEmpty()) {
                                     onSelectionChange(emptySet())
                                 } else {
-                                    onSelectionChange(items.map { it.id }.toSet())
+                                    onSelectionChange(items.map { it.uniqueKey }.toSet())
                                 }
                             }
                         ) {
@@ -181,7 +181,7 @@ fun StarredContent(
                             Icon(Icons.Default.Download, contentDescription = stringResource(R.string.download))
                         }
                         IconButton(onClick = {
-                            val selected = items.filter { it.id in selectedItems }
+                            val selected = items.filter { it.uniqueKey in selectedItems }
                             if (selected.isNotEmpty()) {
                                 showDeleteConfirm = selected
                             }
@@ -221,19 +221,19 @@ fun StarredContent(
                         key = { it.uniqueKey },
                         contentType = { if (it is DriveItem.Folder) "folder_grid" else "file_grid" }
                     ) { item ->
-                        val isSelected = selectedItems.contains(item.id)
+                        val isSelected = selectedItems.contains(item.uniqueKey)
                         DriveGridItem(
                             item = item,
                             isSelected = isSelected,
                             onClick = {
                                 if (isSelectionMode) {
-                                    onSelectionChange(if (isSelected) selectedItems - item.id else selectedItems + item.id)
+                                    onSelectionChange(if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey)
                                 } else {
                                     if (item is DriveItem.File) onNavigateToPreview(item)
                                 }
                             },
                             onLongClick = {
-                                onSelectionChange(if (isSelected) selectedItems - item.id else selectedItems + item.id)
+                                onSelectionChange(if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey)
                             },
                             onStarClick = { onToggleStarred(item) },
                             onShareClick = { shareItem = item },
@@ -252,19 +252,19 @@ fun StarredContent(
                         key = { it.uniqueKey },
                         contentType = { if (it is DriveItem.Folder) "folder_list" else "file_list" }
                     ) { item ->
-                        val isSelected = selectedItems.contains(item.id)
+                        val isSelected = selectedItems.contains(item.uniqueKey)
                         DriveListItem(
                             item = item,
                             isSelected = isSelected,
                             onClick = {
                                 if (isSelectionMode) {
-                                    onSelectionChange(if (isSelected) selectedItems - item.id else selectedItems + item.id)
+                                    onSelectionChange(if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey)
                                 } else {
                                     if (item is DriveItem.File) onNavigateToPreview(item)
                                 }
                             },
                             onLongClick = {
-                                onSelectionChange(if (isSelected) selectedItems - item.id else selectedItems + item.id)
+                                onSelectionChange(if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey)
                             },
                             onStarClick = { onToggleStarred(item) },
                             onShareClick = { shareItem = item },

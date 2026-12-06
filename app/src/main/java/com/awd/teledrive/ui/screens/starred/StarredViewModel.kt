@@ -78,12 +78,10 @@ class StarredViewModel @Inject constructor(
         shareRepository.getChatMembers(chatId, callback)
     }
 
-    fun shareFileToPhone(phoneNumber: String, messageId: Long, onResult: (Boolean, String?) -> Unit) {
-        val item = starredItems.value.find { it.id == messageId } as? DriveItem.File
-        if (item != null) {
-            shareRepository.shareFileToPhone(phoneNumber, messageId, item.parentChatId, onResult)
-        } else {
-            onResult(false, "Item not found or not a file")
-        }
+    /** Forwards exactly the file that was tapped, from its own chat (message ids repeat across chats). */
+    fun shareFileToPhone(phoneNumber: String, file: DriveItem.File, onResult: (Boolean, String?) -> Unit) {
+        val chatId = file.parentChatId.takeIf { it != 0L } ?: driveRepository.getSavedMessagesChatId()
+        if (chatId == 0L) { onResult(false, "Chat not found"); return }
+        shareRepository.shareFileToPhone(phoneNumber, file.id, chatId, onResult)
     }
 }

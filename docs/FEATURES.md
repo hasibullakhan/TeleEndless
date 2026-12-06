@@ -100,7 +100,7 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 | Locking | 1 minute in the background, and whenever you leave the Vault. Screenshots are blocked while it is open. |
 | Files | Folders, sort and filter, encrypted thumbnails, full-screen viewer, 3 parallel uploads with progress, 30-day vault trash, files up to 8 GB. |
 
-**Security note:** the Vault is the only truly end-to-end protected part. Drive's optional encryption and the older hidden "Secure Storage" use a key that is the same in every TeleNest install (unless you had set your own password in an older version), so treat them as "hidden from the Telegram app", not as strong protection.
+**Security note:** the Vault is the only truly end-to-end protected part. Drive's optional encryption and the older hidden "Secure Storage" use, since 3.12.0, a random key of the user's own Telegram account (a small key file in Saved Messages, found by every phone of that account). Other TeleNest users cannot open these files, but anyone in the Telegram account can, and files encrypted before 3.12.0 keep the old key that was the same in every install. Treat them as "hidden from the Telegram app", not as strong protection.
 
 ## 5. Viewers and players
 

@@ -602,9 +602,11 @@ class HomeViewModel @Inject constructor(
         shareRepository.getChatMembers(chatId, onResult)
     }
 
-    fun shareFileToPhone(phoneNumber: String, messageId: Long, onResult: (Boolean, String?) -> Unit) {
-        val chatId = _currentFolderId.value ?: driveRepository.getSavedMessagesChatId()
-        shareRepository.shareFileToPhone(phoneNumber, messageId, chatId, onResult)
+    /** Forwards [file] from its own chat (never the open folder: Recent, Offline and search mix chats). */
+    fun shareFileToPhone(phoneNumber: String, file: DriveItem.File, onResult: (Boolean, String?) -> Unit) {
+        val chatId = file.parentChatId.takeIf { it != 0L } ?: driveRepository.getSavedMessagesChatId()
+        if (chatId == 0L) { onResult(false, "Chat not found"); return }
+        shareRepository.shareFileToPhone(phoneNumber, file.id, chatId, onResult)
     }
 }
 

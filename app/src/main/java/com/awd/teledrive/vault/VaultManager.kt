@@ -729,13 +729,23 @@ class VaultManager @Inject constructor(
             doomed[e.id] = e
             if (e is VaultEntry.Folder) VaultTree.descendants(all, e.id).forEach { doomed[it.id] = it }
         }
-        cloud.delete(slot, chat, doomed.values.flatMap { if (it is VaultEntry.File) it.allMessageIds else listOf(it.messageId) })
-        doomed.keys.forEach { id ->
+        fun messagesOf(e: VaultEntry) = if (e is VaultEntry.File) e.allMessageIds else listOf(e.messageId)
+        val gone = cloud.delete(slot, chat, doomed.values.flatMap { messagesOf(it) })
+        // Only entries whose every message Telegram confirmed leave the list. The rest stay in the
+        // trash (the cloud is the truth: they would come back at the next scan anyway).
+        val removed = doomed.values.filter { e -> messagesOf(e).all { it in gone } }.map { it.id }.toSet()
+        removed.forEach { id ->
             store.deleteThumb(slot, id)
             recentAdds.remove(id)
         }
-        _entries.update { list -> list.filter { it.id !in doomed.keys } }
-        persistIndex()
+        if (removed.isNotEmpty()) {
+            _entries.update { list -> list.filter { it.id !in removed } }
+            persistIndex()
+        }
+        if (removed.size < doomed.size) {
+            emit(VaultNotice.ACTION_FAILED)
+            return@withContext false
+        }
         true
     }
 

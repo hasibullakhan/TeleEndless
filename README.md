@@ -153,7 +153,7 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 We prefer you know these before you rely on TeleNest:
 
 - **Your data is as safe as your Telegram account.** Anyone who gets into your Telegram account can see Drive and Gallery files (only the Vault is end-to-end encrypted). Turn on Telegram's 2-step verification.
-- **Drive's optional encryption and the old hidden "Secure Storage" use a key that is the same in every TeleNest install** (unless you set your own password in an older version). Treat them as "hidden from the Telegram app", not as strong protection. Use the **Vault** for anything truly private.
+- **Drive's optional encryption and the old hidden "Secure Storage":** since 3.12.0 new files are encrypted with a random key of your own Telegram account (kept as a small file in your Saved Messages), so other TeleNest users cannot open them. Anyone who gets into your Telegram account can still use that key, and files encrypted before 3.12.0 keep the old key that was the same in every install. Treat this as "hidden from the Telegram app"; use the **Vault** (password + recovery code) for anything truly private.
 - The local cache databases on the phone are not encrypted.
 - TeleNest keeps small state files in your Saved Messages (Drive manifest, Gallery state). They are visible in the Telegram app; deleting them there loses the trash, stars, favourites and folder places they hold.
 - The Vault recovery sheet (PDF and picture) is a normal file on the phone: Google Photos, Google Drive or other backup apps may copy it. Anyone with that code and your Telegram account can open the Vault.

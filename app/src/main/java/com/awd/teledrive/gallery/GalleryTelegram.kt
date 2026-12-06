@@ -252,11 +252,14 @@ class GalleryTelegram @Inject constructor(
         return out
     }
 
-    suspend fun deleteMessages(slot: String, chatId: Long, ids: List<Long>) {
-        if (ids.isEmpty()) return
-        ids.chunked(100).forEach { chunk ->
-            send(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true))
+    /** Deletes messages in chunks of 100. Returns the ids Telegram confirmed (answer Ok). */
+    suspend fun deleteMessages(slot: String, chatId: Long, ids: List<Long>): Set<Long> {
+        if (ids.isEmpty()) return emptySet()
+        val gone = HashSet<Long>()
+        ids.distinct().chunked(100).forEach { chunk ->
+            if (send(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) is TdApi.Ok) gone += chunk
         }
+        return gone
     }
 
     // ---- upload --------------------------------------------------------------------------------

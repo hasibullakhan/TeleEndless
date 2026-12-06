@@ -3,6 +3,17 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.12.0 (2026-12-06)
+
+**Safety fixes**
+- Sharing a file to a phone number now always sends exactly the file you picked. Before, from Starred, Recent, Offline or search, a different file with the same message number in another folder could be sent.
+- Selecting items in Home, Trash and Starred no longer selects a second file from another folder by mistake (downloads, moves and deletes act only on what you ticked).
+- "Delete forever" (Drive trash, Vault trash, Gallery "Remove duplicate backups") removes an item from the app only after Telegram confirmed the delete. Anything Telegram did not confirm stays in the trash, and you get a message.
+
+**Encrypted Drive files: your own key**
+- New encrypted Drive files (and the hidden Secure Storage) use a random key that belongs to your Telegram account, instead of the same built-in key in every install. The key is kept as a small file in your Saved Messages, so all your phones open the files automatically. Do not delete that file in Telegram.
+- Files encrypted before 3.12.0 still open as before. Older app versions cannot open files encrypted by 3.12.0.
+
 ## 3.11.0 (2026-12-05)
 
 **Everything comes back after a reinstall, a data clear, an update or on a new phone.**

@@ -44,9 +44,19 @@ class MasterPasswordService @Inject constructor(
     fun getOrCreateDefaultPassword(): String {
         val existing = secureSettings.getString(rawKey)
         if (!existing.isNullOrEmpty()) return existing
-        val defaultPass = "TeleDrive_Default_Master_Key_2026"
+        val defaultPass = LEGACY_DEFAULT_PASSWORD
         setPassword(defaultPass)
         return defaultPass
+    }
+
+    /**
+     * The built-in password every install used before 3.12.0. New Drive files use the account's own
+     * key ([DriveKeyRing]); this one is only kept so older files still open.
+     */
+    fun legacyDefaultPassword(): String = LEGACY_DEFAULT_PASSWORD
+
+    private companion object {
+        const val LEGACY_DEFAULT_PASSWORD = "TeleDrive_Default_Master_Key_2026"
     }
 
     fun verifyPassword(password: String): Boolean {

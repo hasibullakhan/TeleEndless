@@ -101,4 +101,66 @@ class EncryptionManagerTest {
 
         assertTrue(plainBytes.contentEquals(dec.readBytes()))
     }
+
+    @Test
+    fun keyedFormat_roundTripAndCarriesKeyId() = runBlocking {
+        val plainBytes = sampleBytes(150_000)
+        val plain = tmp.newFile("k.bin").apply { writeBytes(plainBytes) }
+        val enc = tmp.newFile("k.enc")
+        val dec = tmp.newFile("k.dec")
+        val key = "a".repeat(64)
+        manager.encryptFileWithKey(plain, enc, key)
+        assertTrue(manager.keyIdOf(key).contentEquals(manager.readKeyId(enc)))
+        // The right key is picked from the list, wherever it stands.
+        manager.decryptFileWithAny(enc, dec, listOf("old-default", "b".repeat(64), key))
+        assertTrue(plainBytes.contentEquals(dec.readBytes()))
+        // Plain decryptFile with the key works too.
+        val dec2 = tmp.newFile("k2.dec")
+        manager.decryptFile(enc, dec2, key)
+        assertTrue(plainBytes.contentEquals(dec2.readBytes()))
+    }
+
+    @Test
+    fun keyedFormat_missingKeyIsReported() = runBlocking {
+        val plain = tmp.newFile("m.bin").apply { writeBytes(sampleBytes(4000)) }
+        val enc = tmp.newFile("m.enc")
+        val dec = tmp.newFile("m.dec").apply { writeText("keep") }
+        manager.encryptFileWithKey(plain, enc, "c".repeat(64))
+        try {
+            manager.decryptFileWithAny(enc, dec, listOf("x", "y"))
+            fail("Expected KeyNotFoundException")
+        } catch (e: EncryptionManager.KeyNotFoundException) {
+            // expected
+        }
+        assertEquals("keep", dec.readText())
+    }
+
+    @Test
+    fun keyedFormat_tamperedKeyIdIsRejected() = runBlocking {
+        val plain = tmp.newFile("t.bin").apply { writeBytes(sampleBytes(4000)) }
+        val enc = tmp.newFile("t.enc")
+        val dec = tmp.newFile("t.dec")
+        val key = "d".repeat(64)
+        manager.encryptFileWithKey(plain, enc, key)
+        val bytes = enc.readBytes()
+        bytes[13] = (bytes[13].toInt() xor 0x01).toByte() // first key id byte (authenticated)
+        enc.writeBytes(bytes)
+        try {
+            manager.decryptFile(enc, dec, key)
+            fail("Expected tampered key id to be rejected")
+        } catch (e: Exception) {
+            // expected
+        }
+    }
+
+    @Test
+    fun olderFormats_triedWithEachPassword() = runBlocking {
+        val plainBytes = sampleBytes(20_000)
+        val plain = tmp.newFile("o.bin").apply { writeBytes(plainBytes) }
+        val enc = tmp.newFile("o.enc")
+        val dec = tmp.newFile("o.dec")
+        manager.encryptFile(plain, enc, "the-old-default")
+        manager.decryptFileWithAny(enc, dec, listOf("e".repeat(64), "custom", "the-old-default"))
+        assertTrue(plainBytes.contentEquals(dec.readBytes()))
+    }
 }
