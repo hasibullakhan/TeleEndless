@@ -492,7 +492,14 @@
     <string name="category_database">ডেটাবেস ও সিস্টেম</string>
     <string name="category_database_desc">অ্যাপ চালানো ও ফাইলের তথ্য রাখার জন্য প্রয়োজনীয় ফাইল।</string>
     <string name="category_media_files">মিডিয়া ও ফাইল</string>
-    <string name="category_media_files_desc">অফলাইনে ব্যবহারের জন্য ফোনে রাখা ছবি, ভিডিও ও ডকুমেন্ট।</string>
+    <string name="category_media_files_desc">অ্যাপে খোলা বা ডাউনলোড করা ফাইল। ক্যাশ সীমায় গোনা হয়; সবচেয়ে পুরনোগুলো আগে মোছা হয়।</string>
+    <string name="cache_used_of_limit">%2$s-এর মধ্যে %1$s ব্যবহার হয়েছে</string>
+    <string name="cache_used_no_limit">%1$s ব্যবহার হয়েছে · কোনো সীমা নেই</string>
+    <string name="cache_auto_trim_note">সীমা পূর্ণ হলে সবচেয়ে পুরনো ক্যাশ ফাইল নিজে থেকেই মুছে যায়, নতুনগুলো থেকে যায়। অফলাইন ফাইল আর আপলোড কখনো মোছা হয় না।</string>
+    <string name="category_temp_uploads">চলমান আপলোড</string>
+    <string name="category_temp_uploads_desc">আপলোড হচ্ছে এমন ফাইলের অস্থায়ী কপি। আপলোড শেষ হলেই মুছে যায়। সীমায় গোনা হয় না।</string>
+    <string name="category_offline">অফলাইন ফাইল</string>
+    <string name="category_offline_desc">যেসব ফাইল আপনি অফলাইনে রেখেছেন। ক্যাশ সীমায় গোনা হয় না, নিজে থেকে কখনো মোছা হয় না।</string>
     <string name="cloud_analysis">ক্লাউড স্টোরেজ বিশ্লেষণ</string>
     <string name="cloud_analysis_desc">Telegram-এ রাখা ফাইলের বিস্তারিত হিসাব।</string>
     <string name="category_images">ছবি</string>

@@ -3,6 +3,16 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.12.6-beta (2026-12-06)
+
+**Cache**
+- Uploading no longer fills the cache. The temporary copy made for an upload is deleted as soon as the upload ends (also when it fails or is split into parts). Copies left behind when the app was closed are removed at the next start.
+- The cache keeps itself inside the limit: about every 3 minutes (and when the limit changes) the oldest cached files are deleted and the newest stay. One limit covers all signed-in accounts and the app's own previews. Files written in the last 2 minutes are never removed.
+- The "cache limit reached" popup is gone.
+- Storage Details shows what really counts: "X of LIMIT used", Thumbnails & Previews, Media & Files, Uploads in progress, Offline files (not counted, never deleted) and Database & System.
+- Clearing the cache no longer breaks uploads that are running and now clears every signed-in account.
+- A file whose cached copy was removed is no longer shown as available offline.
+
 ## 3.12.5-beta (2026-12-06)
 
 **Login**

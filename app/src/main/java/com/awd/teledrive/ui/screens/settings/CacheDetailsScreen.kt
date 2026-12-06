@@ -13,7 +13,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.VideoFile
@@ -58,14 +60,18 @@ fun CacheDetailsScreen(
     onBack: () -> Unit,
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
-    val stats by viewModel.cacheStatistics.collectAsState()
+    val usage by viewModel.cacheUsage.collectAsState()
     var showConfirmDialog by remember { mutableStateOf<TdApi.FileType?>(null) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
     var isClearing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        viewModel.refreshCacheStatistics()
+        // Recount every few seconds while the screen is open (uploads end, the limit trims ...).
+        while (true) {
+            viewModel.refreshCacheUsage()
+            delay(4000)
+        }
     }
 
     if (showConfirmDialog != null || showClearAllConfirm) {
@@ -145,57 +151,95 @@ fun CacheDetailsScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = stringResource(R.string.total_cache_size),
+                    text = stringResource(R.string.temporary_files),
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = formatSize(stats.totalSize),
+                    text = formatSize(usage.countedBytes),
                     style = MaterialTheme.typography.displayMedium,
                     color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (usage.limitBytes > 0L) stringResource(R.string.cache_used_of_limit, formatSize(usage.countedBytes), formatSize(usage.limitBytes))
+                        else stringResource(R.string.cache_used_no_limit, formatSize(usage.countedBytes)),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (usage.limitBytes > 0L) {
+                    Spacer(Modifier.height(10.dp))
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = { (usage.countedBytes.toFloat() / usage.limitBytes.toFloat()).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(6.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = stringResource(R.string.cache_auto_trim_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
             }
 
             HorizontalDivider()
-            
-            Text(
-                text = stringResource(R.string.temporary_files),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(16.dp)
-            )
 
             CacheCategoryItem(
                 icon = Icons.Default.PhotoLibrary,
                 label = stringResource(R.string.category_thumbnails),
                 subtitle = stringResource(R.string.category_thumbnails_desc),
-                size = stats.thumbnails,
+                size = usage.thumbnailBytes,
                 onClear = { showConfirmDialog = TdApi.FileTypeThumbnail() }
             )
-            
+
             CacheCategoryItem(
                 icon = Icons.Default.VideoFile,
                 label = stringResource(R.string.category_media_files),
                 subtitle = stringResource(R.string.category_media_files_desc),
-                size = stats.mediaAndFiles,
+                size = usage.mediaBytes,
                 onClear = { showConfirmDialog = TdApi.FileTypeNone() } // None + logic flag = media & files
             )
 
             HorizontalDivider(modifier = Modifier.padding(top = 16.dp))
-            
+
             Text(
                 text = stringResource(R.string.data_apps),
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(16.dp)
             )
-            
+
+            if (usage.tempBytes > 0L) {
+                CacheCategoryItem(
+                    icon = Icons.Default.CloudUpload,
+                    label = stringResource(R.string.category_temp_uploads),
+                    subtitle = stringResource(R.string.category_temp_uploads_desc),
+                    size = usage.tempBytes,
+                    onClear = null
+                )
+            }
+
+            CacheCategoryItem(
+                icon = Icons.Default.OfflinePin,
+                label = stringResource(R.string.category_offline),
+                subtitle = stringResource(R.string.category_offline_desc),
+                size = usage.offlineBytes,
+                onClear = null
+            )
+
             CacheCategoryItem(
                 icon = Icons.Default.Storage,
                 label = stringResource(R.string.category_database),
                 subtitle = stringResource(R.string.category_database_desc),
-                size = stats.database,
+                size = usage.systemBytes,
                 onClear = null
+            )
+
+            Text(
+                text = stringResource(R.string.total_cache_size) + ": " + formatSize(usage.totalBytes),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
             )
 
             Spacer(modifier = Modifier.height(24.dp))

@@ -33,8 +33,17 @@ class SettingsViewModel @Inject constructor(
     private val updateRepository: UpdateRepository,
     private val secureSettings: SecureSettings,
     @param:ApplicationContext private val context: Context,
-    cloudUsageRepository: com.awd.teledrive.data.repository.CloudUsageRepository
+    cloudUsageRepository: com.awd.teledrive.data.repository.CloudUsageRepository,
+    private val cacheJanitor: com.awd.teledrive.data.repository.CacheJanitor
 ) : ViewModel() {
+
+    /** What the Storage Details screen shows (cache used of the limit, offline files, uploads ...). */
+    val cacheUsage = cacheJanitor.usage
+
+    fun refreshCacheUsage() {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) { cacheJanitor.refreshUsage() }
+    }
+
 
     private val _cloudBackups = MutableStateFlow<List<CloudBackup>>(emptyList())
     val cloudBackups = _cloudBackups.asStateFlow()
@@ -112,7 +121,9 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun checkCacheLimit() {
-        _showCacheWarning.value = settingsRepository.checkCacheLimit()
+        // No popup: the limit is applied automatically, the oldest cached files go first.
+        _showCacheWarning.value = false
+        cacheJanitor.requestRun()
     }
 
     fun dismissCacheWarning() {
@@ -192,6 +203,7 @@ class SettingsViewModel @Inject constructor(
             else if (isAll) driveRepository.clearDatabaseLocalPaths()
             
             _cacheStatistics.value = stats
+            refreshCacheUsage()
             driveRepository.fetchFiles()
         }
     }
@@ -200,6 +212,7 @@ class SettingsViewModel @Inject constructor(
         settingsRepository.clearCacheByType(null, isMediaAndFiles = true) { stats ->
             driveRepository.clearDatabaseLocalPaths(onlyFiles = true)
             _cacheStatistics.value = stats
+            refreshCacheUsage()
             driveRepository.fetchFiles()
         }
     }

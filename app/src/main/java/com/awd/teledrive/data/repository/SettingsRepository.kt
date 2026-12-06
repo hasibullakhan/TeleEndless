@@ -63,57 +63,12 @@ class SettingsRepository @Inject constructor(
         _isAutoBackupEnabled.value = enabled
     }
 
-    /**
-     * Applies cache settings to TDLib and checks if a cleanup is suggested.
-     * Returns true if the current usage exceeds the limit.
-     */
-    fun checkCacheLimit(): Boolean {
-        val totalLimit = _cacheSizeLimit.value
-        if (totalLimit == 0L) return false
+    /** The limit is enforced automatically by [CacheJanitor]; there is no "cache full" popup any more. */
+    fun checkCacheLimit(): Boolean = false
 
-        // Files the user made "available offline" are separate and never count against the limit.
-        var currentUsage = 0L
-        currentUsage += (calculateDirectorySize(context.filesDir) - calculateDirectorySize(File(context.filesDir, OFFLINE_DIR))).coerceAtLeast(0L)
-        currentUsage += calculateDirectorySize(context.cacheDir)
-        context.externalCacheDir?.let { currentUsage += calculateDirectorySize(it) }
-
-        return currentUsage > totalLimit
-    }
-
-    /**
-     * Size limit only, like a CCTV recorder: when the cache is over the limit the files that were
-     * used longest ago are deleted first, the newest stay. There is no age limit any more.
-     * Offline files live outside Telegram's cache folder, so this never touches them.
-     */
+    /** Asks [CacheJanitor] to apply the limit now (Telegram options + trimming the oldest files). */
     fun applyCacheSettings() {
-        val totalLimit = _cacheSizeLimit.value
-
-        // No time based cleaning: the age limit is set so far away that it never fires.
-        telegramClient.send(TdApi.SetOption("storage_max_time_from_last_access", TdApi.OptionValueInteger(NO_AGE_LIMIT_SECONDS)))
-
-        if (totalLimit == 0L) {
-            telegramClient.send(TdApi.SetOption("storage_max_files_size", TdApi.OptionValueInteger(0)))
-        } else {
-            var otherUsage = 0L
-            otherUsage += calculateDirectorySize(context.cacheDir)
-            context.externalCacheDir?.let { otherUsage += calculateDirectorySize(it) }
-
-            val tdlibLimit = (totalLimit - otherUsage).coerceAtLeast(50 * 1024 * 1024L)
-            telegramClient.send(TdApi.SetOption("storage_max_files_size", TdApi.OptionValueInteger(tdlibLimit)))
-            // Do not wait for Telegram's own timer: trim the oldest files right now, and on every start.
-            // Newly created files keep Telegram's default protection time (-1), so a running download is safe.
-            telegramClient.send(TdApi.OptimizeStorage(
-                tdlibLimit,
-                NO_AGE_LIMIT_SECONDS.toInt(),
-                Int.MAX_VALUE,
-                -1,
-                null,
-                null,
-                null,
-                false,
-                0
-            )) { }
-        }
+        _cacheLimitEvent.tryEmit(Unit)
     }
 
     fun triggerCacheCheck() {
@@ -208,15 +163,34 @@ class SettingsRepository @Inject constructor(
             null
         }
         
-        // If thumbnails or "all" (null) are selected, manually clear Android cache dirs too
+        // Thumbnails or "all": also the app's own preview caches. Copies of uploads that are running now
+        // are never deleted (clearing all of cacheDir used to break them).
         if (fileType == null || fileType is TdApi.FileTypeThumbnail || (fileType is TdApi.FileTypeNone && !isMediaAndFiles)) {
             try {
-                context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
-                context.externalCacheDir?.listFiles()?.forEach { it.deleteRecursively() }
-                Log.d("SettingsRepo", "Android cache contents cleared manually")
+                CacheFiles.clearAppPreviewCaches(context)
             } catch (e: Exception) {
-                Log.e("SettingsRepo", "Failed to clear Android cache contents", e)
+                Log.e("SettingsRepo", "Failed to clear the app's preview caches", e)
             }
+        }
+
+        // Every signed-in account's cache counts (Storage Details shows them together), so clearing
+        // empties all of them: the active one answers with its statistics, the others are cleared quietly.
+        val active = telegramClient.liveSlotIds()
+        val thumbDirs = setOf("thumbnails", "profile_photos", "stickers", "secret_thumbnails")
+        val dirsToClear = when {
+            isMediaAndFiles -> CacheFiles.TDLIB_CACHE_DIRS.filter { it !in thumbDirs }
+            fileType is TdApi.FileTypeThumbnail -> thumbDirs.toList()
+            fileType == null || fileType is TdApi.FileTypeNone -> CacheFiles.TDLIB_CACHE_DIRS
+            else -> emptyList()
+        }
+        CacheFiles.tdlibDirs(context).forEach { (slot, dir) ->
+            if (slot !in active) {
+                dirsToClear.forEach { sub -> runCatching { java.io.File(dir, sub).listFiles()?.forEach { it.deleteRecursively() } } }
+            }
+        }
+        val current = telegramClient.activeSlotId.value
+        active.filter { it != current }.forEach { slot ->
+            telegramClient.sendToSlot(slot, TdApi.OptimizeStorage(0, 0, 0, 0, fileTypes, null, null, false, 0)) { }
         }
 
         telegramClient.send(TdApi.OptimizeStorage(
@@ -233,7 +207,6 @@ class SettingsRepository @Inject constructor(
     companion object {
         const val KEY_CACHE_SIZE_LIMIT = "cache_size_limit"
         const val OFFLINE_DIR = "offline_files"
-        private const val NO_AGE_LIMIT_SECONDS = 10L * 365 * 24 * 60 * 60
         const val KEY_THUMBNAIL_AUTO_DOWNLOAD = "thumbnail_auto_download"
         const val KEY_BACKUP_WIFI_ONLY = "backup_wifi_only"
         const val KEY_AUTO_BACKUP = "auto_backup_enabled"

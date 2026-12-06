@@ -154,6 +154,9 @@ class MainActivity : AppCompatActivity() {
     @Inject
     lateinit var vaultManager: com.awd.teledrive.vault.VaultManager
 
+    @Inject
+    lateinit var cacheJanitor: com.awd.teledrive.data.repository.CacheJanitor
+
     private val securityViewModel: SecurityViewModel by viewModels()
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -432,6 +435,8 @@ class MainActivity : AppCompatActivity() {
 
         // Folder Sync was removed (3.9.7-beta): stop its old background jobs on updated phones.
         try { workerManager.cancelRemovedFolderSyncWork() } catch (_: Exception) {}
+        // Keeps the cache inside its limit by itself (oldest go first, no popup).
+        try { cacheJanitor.start() } catch (_: Exception) {}
 
         lifecycle.addObserver(
             LifecycleEventObserver { _, event ->

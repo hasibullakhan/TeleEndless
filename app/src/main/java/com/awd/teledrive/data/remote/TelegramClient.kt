@@ -153,6 +153,9 @@ class TelegramClient @Inject constructor() {
         }
     }
 
+    /** Accounts whose TDLib client is running in this process. */
+    fun liveSlotIds(): Set<String> = clients.keys.toSet()
+
     fun send(
         function: TdApi.Function<out TdApi.Object>,
         resultHandler: Client.ResultHandler = Client.ResultHandler { }

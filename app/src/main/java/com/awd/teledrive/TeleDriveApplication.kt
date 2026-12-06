@@ -12,8 +12,29 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 
 @HiltAndroidApp
 class TeleDriveApplication : Application(), ImageLoaderFactory {
+    @javax.inject.Inject
+    lateinit var secureSettings: com.awd.teledrive.data.secure.SecureSettings
+
     override fun onCreate() {
         super.onCreate()
+    }
+
+    /**
+     * Coil's picture cache counts against the cache limit, so it may use at most a fifth of the
+     * limit (50-250 MB). Coil asks for its loader after onCreate, so Hilt has injected the settings.
+     */
+    private fun coilDiskBytes(): Long {
+        val max = 250L * 1024L * 1024L
+        val min = 50L * 1024L * 1024L
+        val limit = runCatching {
+            com.awd.teledrive.data.repository.SettingsRepository.snapToOption(
+                secureSettings.getLong(
+                    com.awd.teledrive.data.repository.SettingsRepository.KEY_CACHE_SIZE_LIMIT,
+                    com.awd.teledrive.data.repository.SettingsRepository.DEFAULT_CACHE_SIZE
+                )
+            )
+        }.getOrNull() ?: return max
+        return if (limit <= 0L) max else (limit / 5).coerceIn(min, max)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -32,7 +53,7 @@ class TeleDriveApplication : Application(), ImageLoaderFactory {
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("telenest_image_cache"))
-                    .maxSizeBytes(250L * 1024L * 1024L) // 250 MB disk cache
+                    .maxSizeBytes(coilDiskBytes())
                     .build()
             }
             .decoderDispatcher(decodeDispatcher)
