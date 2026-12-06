@@ -70,7 +70,17 @@ fun TextViewerScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(fileName, maxLines = 1) },
+                title = {
+                    Column {
+                        Text(fileName, maxLines = 1)
+                        if (page > 0 || hasNext) {
+                            Text(
+                                stringResource(R.string.text_page_number, page + 1),
+                                style = androidx.compose.material3.MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))

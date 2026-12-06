@@ -621,4 +621,6 @@
     <string name="total_size_label">মোট আকার: %s</string>
     <string name="moved_items_toast">%1$dটি আইটেম %2$s-এ সরানো হয়েছে</string>
     <string name="copied_items_toast">%1$dটি আইটেম %2$s-এ কপি হয়েছে</string>
+    <string name="download_folder_lost">বেছে নেওয়া ডাউনলোড ফোল্ডারটা আর ব্যবহার করা যাচ্ছে না। ফাইল এখন Downloads-এ যাবে। Settings থেকে আবার ফোল্ডার বেছে নিতে পারবেন।</string>
+    <string name="text_page_number">পাতা %1$d (Copy শুধু এই পাতা কপি করে)</string>
 </resources>

@@ -3707,9 +3707,9 @@ class DriveRepository @Inject constructor(
                 for ((group, members) in files.filter { it.splitGroupId != null }.groupBy { it.splitGroupId!! }) {
                     if (accountDatabaseManager.activeSlotId.value != slot) return@launch
                     val parts = rows.filter { it.parentChatId == chat && it.splitGroupId == group }
-                    val head = parts.firstOrNull { it.partIndex == 0 }
-                    val ids = (parts.map { it.id } + currentManifest.splitFileMasters[group]?.partMessageIds.orEmpty()).distinct()
-                    if (head != null && ids.size == head.totalParts && deleteSplitMessages(slot, chat, head.id, ids)) {
+                    val found = splitMessageIds(slot, chat, group, parts)
+                    if (found != null && deleteSplitMessages(slot, chat, found.first, found.second)) {
+                        val ids = found.second
                         members.forEach { it.offlinePath?.let { path -> File(path).delete() } }
                         ids.forEach { deletedFiles += DeletedFile(it, chat, group) }
                     } else failed++
@@ -3761,9 +3761,50 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    private suspend fun deleteSplitMessages(slot: String, chatId: Long, head: Long, ids: List<Long>): Boolean {
-        if (head !in ids) return false
-        if (ids.size <= 100) return deleteMessagesConfirmed(slot, chatId, ids).size == ids.size
+    /**
+     * Every message of a split file in [chatId] (head id, all ids): database rows and the manifest,
+     * plus a Telegram search for the group id when some parts are unknown on this phone. A file
+     * whose missing parts Telegram no longer has is broken; what is left of it may then be deleted
+     * (before, such a file stayed in the trash for ever). Null when Telegram did not answer.
+     */
+    private suspend fun splitMessageIds(slot: String, chatId: Long, group: String, rows: List<DriveItemEntity>): Pair<Long?, List<Long>>? {
+        val total = rows.maxOfOrNull { it.totalParts } ?: 0
+        var head = rows.firstOrNull { it.partIndex == 0 }?.id
+        val ids = LinkedHashSet<Long>()
+        rows.forEach { ids += it.id }
+        currentManifest.splitFileMasters[group]?.partMessageIds?.let { ids += it }
+        if (head != null && total > 0 && ids.size >= total) return head to ids.toList()
+        val marker = "[TD_SPLIT|ID:$group|"
+        var from = 0L
+        for (page in 0 until 5) {
+            val req = TdApi.SearchChatMessages()
+            req.chatId = chatId
+            req.query = group
+            req.fromMessageId = from
+            req.limit = 100
+            val (msgs, next) = searchResultMessages(withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) { sendForAccount(slot, req) }) ?: return null
+            for (m in msgs) {
+                val caption = when (val c = m.content) {
+                    is TdApi.MessageDocument -> c.caption?.text
+                    is TdApi.MessageVideo -> c.caption?.text
+                    is TdApi.MessagePhoto -> c.caption?.text
+                    is TdApi.MessageAudio -> c.caption?.text
+                    else -> null
+                } ?: continue
+                if (m.chatId != chatId || !caption.contains(marker)) continue
+                ids += m.id
+                if (parseSplitMetadata(caption)?.partIndex == 0) head = m.id
+            }
+            if (msgs.isEmpty() || next == 0L || next == from) break
+            from = next
+        }
+        return if (ids.isEmpty()) null else head to ids.toList()
+    }
+
+    /** Deletes the parts of a split file first and its head last, so a half-done delete stays visible. */
+    private suspend fun deleteSplitMessages(slot: String, chatId: Long, head: Long?, ids: List<Long>): Boolean {
+        if (ids.isEmpty()) return false
+        if (head == null || head !in ids || ids.size <= 100) return deleteMessagesConfirmed(slot, chatId, ids).size == ids.size
         val parts = ids.filter { it != head }
         return deleteMessagesConfirmed(slot, chatId, parts).size == parts.size &&
             head in deleteMessagesConfirmed(slot, chatId, listOf(head))
@@ -3846,9 +3887,8 @@ class DriveRepository @Inject constructor(
             if (accountDatabaseManager.activeSlotId.value != slot) return false
             val gone = deleteMessagesConfirmed(slot, chatId, entities.filter { it.splitGroupId == null }.map { it.id }).toMutableSet()
             for ((group, parts) in entities.filter { it.splitGroupId != null }.groupBy { it.splitGroupId!! }) {
-                val head = parts.firstOrNull { it.partIndex == 0 } ?: continue
-                val ids = (parts.map { it.id } + currentManifest.splitFileMasters[group]?.partMessageIds.orEmpty()).distinct()
-                if (ids.size == head.totalParts && deleteSplitMessages(slot, chatId, head.id, ids)) gone += ids
+                val found = splitMessageIds(slot, chatId, group, parts) ?: continue
+                if (deleteSplitMessages(slot, chatId, found.first, found.second)) gone += found.second
             }
             entities.forEach { e ->
                 if (e.id in gone) deleted += DeletedFile(e.id, chatId, e.splitGroupId) else allGone = false

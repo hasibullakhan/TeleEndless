@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
+import com.awd.teledrive.R
 import com.awd.teledrive.data.local.DriveDao
 import com.awd.teledrive.data.local.TransferDao
 import com.awd.teledrive.data.local.TransferEntity
@@ -319,7 +320,20 @@ class TransferRepository @Inject constructor(
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                 ?: "application/octet-stream"
             val timestamp = originalTimestampMillis.takeIf { it > 0 } ?: com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(source)
-            val custom = secureSettings.getDownloadUri()
+            var custom = secureSettings.getDownloadUri()
+            if (!custom.isNullOrEmpty()) {
+                val tree = runCatching { DocumentFile.fromTreeUri(context, android.net.Uri.parse(custom)) }.getOrNull()
+                if (tree == null || !tree.canWrite()) {
+                    // The chosen folder is gone or its permission was taken away: go back to
+                    // Downloads (as before 3.12.1) and tell the user once.
+                    Log.w("TransferRepo", "Chosen download folder not writable, using Downloads")
+                    secureSettings.saveDownloadUri("")
+                    custom = null
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        android.widget.Toast.makeText(context, R.string.download_folder_lost, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
             val resolver = context.contentResolver
             if (custom.isNullOrEmpty() && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
