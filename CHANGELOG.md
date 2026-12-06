@@ -3,6 +3,13 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.12.1-beta
+
+- Keep folders and multipart files recoverable across partial deletions.
+- Improve account isolation, gallery scan reporting, folder downloads and saving to device.
+- Check APK download completion, limit text preview memory and open starred folders.
+- Complete Bengali string translations.
+
 ## 3.12.0 (2026-12-06)
 
 **Safety fixes**

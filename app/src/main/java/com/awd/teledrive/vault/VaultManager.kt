@@ -724,7 +724,8 @@ class VaultManager @Inject constructor(
         val slot = slot()
         val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
         val local = _entries.value
-        val all = if (local.any { it is VaultEntry.File && !it.partsComplete }) {
+        val refreshed = local.any { it is VaultEntry.File && !it.partsComplete }
+        val all = if (refreshed) {
             val keys = session.currentKeys() ?: return@withContext false
             cloud.scan(slot, chat, keys) ?: return@withContext false
         } else local
@@ -738,14 +739,13 @@ class VaultManager @Inject constructor(
         val partIds = files.flatMap { it.partIds }
         val deletedParts = cloud.delete(slot, chat, partIds)
         val ready = files.filter { file -> file.partIds.all { it in deletedParts } &&
-            (file.partsComplete || all !== local) }
+            (file.partsComplete || refreshed) }
         val deletedHeads = cloud.delete(slot, chat, ready.map { it.messageId })
         ready.filter { it.messageId in deletedHeads }.forEach { removed += it.id }
 
         val folders = doomed.values.filterIsInstance<VaultEntry.Folder>()
         while (true) {
-            val leaves = folders.filter { f -> f.id !in removed &&
-                all.none { child -> child.parentId == f.id && child.id !in removed } }
+            val leaves = VaultTree.deletableFolders(folders, all, removed)
             if (leaves.isEmpty()) break
             val gone = cloud.delete(slot, chat, leaves.map { it.messageId })
             if (gone.isEmpty()) break

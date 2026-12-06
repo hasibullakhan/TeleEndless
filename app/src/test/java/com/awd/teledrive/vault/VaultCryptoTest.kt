@@ -208,6 +208,13 @@ class VaultPolicyTest {
 }
 
 class VaultTreeTest {
+    @Test fun failedChildKeepsFolderInTrash() {
+        val parent = folder("p", t = 10)
+        val entries = listOf(parent, file("a", "p"), file("b", "p"))
+        assertTrue(VaultTree.deletableFolders(listOf(parent), entries, setOf("a")).isEmpty())
+        assertEquals(listOf(parent), VaultTree.deletableFolders(listOf(parent), entries, setOf("a", "b")))
+    }
+
     private fun folder(id: String, parent: String = "0", t: Long = 0) = VaultEntry.Folder(1, id, id, parent, 1, t)
     private fun file(id: String, parent: String = "0", t: Long = 0) = VaultEntry.File(2, id, id, "text/plain", 1, parent, 1, t)
 

@@ -2835,7 +2835,7 @@ class DriveRepository @Inject constructor(
                     if (e is kotlinx.coroutines.CancellationException) throw e
                     Log.e("DriveRepo", "Encryption failed", e)
                     val reason = if (e is com.awd.teledrive.data.secure.DriveKeyRing.KeyUnavailableException) context.getString(R.string.drive_key_unavailable) else "Encryption failed"
-                    transferRepository.updateTransferManual(tempId, 0f, context.getString(R.string.failed_with_error, reason))
+                    transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + (reason))
                     try { tempEncFile?.parentFile?.deleteRecursively() } catch (_: Exception) {}
                     return@enqueueTransfer 
                 }
@@ -2960,7 +2960,7 @@ class DriveRepository @Inject constructor(
                         sendAck.complete(Pair(tempId, messageSendDeferred))
                     }
                 } else {
-                    transferRepository.updateTransferManual(tempId, 0f, context.getString(R.string.failed_with_error, "SendMessage failed"))
+                    transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + ("SendMessage failed"))
                     sendAck.complete(Pair(tempId, null))
                 }
             }
@@ -2970,7 +2970,7 @@ class DriveRepository @Inject constructor(
             val ack = kotlinx.coroutines.withTimeoutOrNull(SEND_ANSWER_TIMEOUT_MS) { sendAck.await() }
                 ?: Pair(tempId, null).also {
                     sendAck.complete(it)
-                    transferRepository.updateTransferManual(tempId, 0f, context.getString(R.string.failed_with_error, "No answer from Telegram"))
+                    transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + ("No answer from Telegram"))
                 }
             val (activeUniqueId, messageSendDeferred) = ack
             if (messageSendDeferred != null) {
@@ -3182,9 +3182,9 @@ class DriveRepository @Inject constructor(
                     if (tdFile.local.isDownloadingCompleted && existingLocalPath.isNotEmpty() && java.io.File(existingLocalPath).exists()) {
                         scope.launch {
                             driveDao.updateLocalPathByUniqueId(remoteUniqueId, existingLocalPath)
-                            transferRepository.saveToPublicDownloads(existingLocalPath, fileName)
+                            val saved = transferRepository.saveToPublicDownloads(existingLocalPath, fileName)
                             kotlinx.coroutines.withContext(Dispatchers.Main) {
-                                Toast.makeText(context, context.getString(R.string.save_success), Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, if (saved) R.string.save_success else R.string.save_file_error, Toast.LENGTH_SHORT).show()
                             }
                         }
                         return@send

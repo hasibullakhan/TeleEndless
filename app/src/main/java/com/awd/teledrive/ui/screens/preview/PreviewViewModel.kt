@@ -203,7 +203,7 @@ class PreviewViewModel @Inject constructor(
                     transferRepository.updateTransferManual(
                         file.remoteUniqueId,
                         0f,
-                        context.getString(R.string.failed_with_error, e.message ?: "Decryption failed")
+                        TransferRepository.Status.FAILED + ": " + (e.message ?: "Decryption failed")
                     )
                 } finally {
                     _isDecrypting.value = _isDecrypting.value - file.id

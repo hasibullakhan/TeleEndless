@@ -163,6 +163,7 @@ class TransferRepository @Inject constructor(
                         ?: return@withLock
 
                     val isDownload = entity.isDownload
+                    if (isDownload && isTerminalStatus(entity.status)) return@withLock
                     val isCompleted = if (isDownload) file.local.isDownloadingCompleted else file.remote.isUploadingCompleted
                     val totalSize = when {
                         entity.totalSize > 0L -> entity.totalSize
@@ -177,7 +178,7 @@ class TransferRepository @Inject constructor(
                     val progress = if (isEffectivelyCompleted) 1.0f else maxOf(entity.progress, rawProgress).coerceAtMost(0.99f)
                     val effectiveDownloadedSize = if (isEffectivelyCompleted) totalSize else maxOf(currentSize, (progress * totalSize).toLong())
 
-                    val status = when {
+                    var status = when {
                         isEffectivelyCompleted -> Status.COMPLETED
                         isDownload && file.local.isDownloadingActive -> Status.DOWNLOADING
                         !isDownload && (file.remote.isUploadingActive || file.remote.uploadedSize > 0L) -> Status.UPLOADING
@@ -197,6 +198,17 @@ class TransferRepository @Inject constructor(
                         idMigrated = true
                     }
 
+                        if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
+                            val driveItem = try {
+                                if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (!saveToPublicDownloads(localPath, entity.fileName, driveItem?.createdAt ?: 0L)) {
+                                status = Status.FAILED
+                            }
+                        }
+
                     val isTerminal = status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED
                     val now = System.currentTimeMillis()
                     val lastTime = lastUpdateMap[targetUniqueId] ?: 0L
@@ -215,16 +227,6 @@ class TransferRepository @Inject constructor(
                     if (isTerminal) {
                         lastUpdateMap.remove(targetUniqueId)
                         lastProgressMap.remove(targetUniqueId)
-                        if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
-                            val driveItem = try {
-                                if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
-                            } catch (_: Exception) {
-                                null
-                            }
-                            if (!saveToPublicDownloads(localPath, entity.fileName, driveItem?.createdAt ?: 0L)) {
-                                transferDao.updateProgress(targetUniqueId, progress, Status.FAILED, effectiveDownloadedSize)
-                            }
-                        }
 
                         synchronized(queue) {
                             if (uniqueId.isNotEmpty()) {
