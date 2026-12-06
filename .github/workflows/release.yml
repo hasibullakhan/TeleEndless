@@ -51,24 +51,38 @@ jobs:
         if: steps.check.outputs.exists == 'false'
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: Restore release keystore from secret
+      - name: Decrypt release keystore
         if: steps.check.outputs.exists == 'false'
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSPHRASE: ${{ secrets.KEYSTORE_PASSPHRASE }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::KEYSTORE_BASE64 secret is missing. Add it in Settings -> Secrets and variables -> Actions."
+          if [ -z "$KEYSTORE_PASSPHRASE" ]; then
+            echo "::error::KEYSTORE_PASSPHRASE secret is missing. Add it in Settings -> Secrets and variables -> Actions."
             exit 1
           fi
-          echo "$KEYSTORE_BASE64" | base64 -di > "$RUNNER_TEMP/release.jks"
+          openssl enc -d -aes-256-cbc -salt -pbkdf2 -iter 100000 -in keystore-v2.enc -out "$RUNNER_TEMP/release.jks" -pass "pass:$KEYSTORE_PASSPHRASE"
 
       - name: Build signed release APK
         if: steps.check.outputs.exists == 'false'
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # PKCS12 keystore: the private key uses the store password.
+          KEY_PASSWORD: ${{ secrets.STORE_PASSWORD }}
         run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK is signed with the v2 release key
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          EXPECTED="d2d2ca1a8a7a655bb34c57c59ceb4e2ece02f3ce0693ee13bc8b2420d27d7ec6"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          if ! grep -qi "SHA-256 digest: $EXPECTED" "$RUNNER_TEMP/certs.txt"; then
+            echo "::error::APK is NOT signed with the expected v2 release key."
+            exit 1
+          fi
+          echo "Signer OK: v2 release key"
 
       - name: Publish GitHub Release
         if: steps.check.outputs.exists == 'false'
