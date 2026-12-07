@@ -41,7 +41,7 @@ import com.awd.teledrive.R
 /** Links shown on the login screens. Pure so it can be unit tested. */
 object LoginLinks {
     const val TELEGRAM_API_SITE = "https://my.telegram.org"
-    private const val TUTORIAL_BASE = "https://tutorial.hasibulla.live/"
+    private const val TUTORIAL_BASE = "https://tutorial.telenest.cloud/"
 
     /** Languages the tutorial site offers (same set as the app's translations). */
     val TUTORIAL_LANGUAGES = setOf("en", "bn", "hi", "es", "fr", "ar", "pt", "ru", "ur", "de", "zh")

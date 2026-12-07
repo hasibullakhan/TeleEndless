@@ -13,7 +13,9 @@
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose%20M3-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
+[**Website**](https://telenest.cloud) •
 [**Download**](https://github.com/hasibullakhan/TeleNest/releases/latest) •
+[**Login guide**](https://tutorial.telenest.cloud) •
 [**Features**](#-features) •
 [**Handbook**](docs/FEATURES.md) •
 [**Architecture**](docs/ARCHITECTURE.md) •
@@ -77,9 +79,9 @@ Full list for every version: [CHANGELOG.md](CHANGELOG.md).
 
 ## ⬇️ Install
 
-1. Open the [latest release](https://github.com/hasibullakhan/TeleNest/releases/latest) and download `TeleNest-vX.Y.Z.apk`.
+1. Open [telenest.cloud](https://telenest.cloud) or the [latest release](https://github.com/hasibullakhan/TeleNest/releases/latest) and download `TeleNest-vX.Y.Z.apk`.
 2. Open the file on your phone and allow "Install unknown apps" for your browser or file manager when Android asks.
-3. Sign in with your phone number and the code Telegram sends you (2-step verification passwords are supported). Telegram requires every app to use its own free **API ID and API Hash**, which you create once at [my.telegram.org](https://my.telegram.org). The [login guide](https://tutorial.hasibulla.live/) shows every step with pictures.
+3. Sign in with your phone number and the code Telegram sends you (2-step verification passwords are supported). Telegram requires every app to use its own free **API ID and API Hash**, which you create once at [my.telegram.org](https://my.telegram.org). The [login guide](https://tutorial.telenest.cloud/) shows every step with pictures.
 
 **Updates:** TeleNest checks GitHub for a newer release when it starts and offers **Update Now**. Updates install over the existing app; your sign-in and files stay.
 

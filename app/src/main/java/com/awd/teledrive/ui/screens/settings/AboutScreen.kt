@@ -224,9 +224,9 @@ fun AboutScreen(
             SettingsClickableRow(
                 icon = Icons.Default.Public,
                 title = stringResource(R.string.official_website),
-                subtitle = "telenest.hasibulla.live",
+                subtitle = "telenest.cloud",
                 onClick = {
-                    val intent = Intent(Intent.ACTION_VIEW, "https://telenest.hasibulla.live/".toUri())
+                    val intent = Intent(Intent.ACTION_VIEW, "https://telenest.cloud/".toUri())
                     context.startActivity(intent)
                 }
             )
@@ -234,7 +234,7 @@ fun AboutScreen(
             SettingsClickableRow(
                 icon = Icons.AutoMirrored.Filled.MenuBook,
                 title = stringResource(R.string.login_tutorial_row),
-                subtitle = "tutorial.hasibulla.live",
+                subtitle = "tutorial.telenest.cloud",
                 accent = SettingsAccent.Violet,
                 onClick = {
                     com.awd.teledrive.ui.screens.auth.openWebPage(

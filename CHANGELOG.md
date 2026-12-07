@@ -3,6 +3,13 @@
 What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.13.1 (2026-12-07)
+
+**New website address**
+- The TeleNest website moved to **telenest.cloud** and the login guide to **tutorial.telenest.cloud**. The old hasibulla.live addresses no longer work.
+- Updated links: the "Login tutorial" card on the login and "Add another account" pages, Settings › About (Official website, Login tutorial) and the license text.
+- No other changes.
+
 ## 3.13.0 (2026-12-06)
 
 Includes everything from 3.12.3-beta to 3.12.6-beta (new login pages, cache limit, settings clean-up, feedback without a screenshot count).
