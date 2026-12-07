@@ -1,6 +1,6 @@
-# TeleNest: Feature Handbook
+# TeleEndless: Feature Handbook
 
-This handbook describes what TeleNest does today (version 3.10.0) and how it works under the hood. It is written to be accurate: where something has a limit, the limit is stated. For a short overview see the [README](../README.md).
+This handbook describes what TeleEndless does today (version 3.10.0) and how it works under the hood. It is written to be accurate: where something has a limit, the limit is stated. For a short overview see the [README](../README.md).
 
 ## Table of contents
 
@@ -24,17 +24,17 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 
 ## 1. Connection and storage
 
-- **TDLib:** TeleNest uses Telegram's official TDLib (`tdlibx` 1.8.56) and connects straight to Telegram over MTProto. There is no TeleNest server in between.
-- **Storage:** files live in your own Telegram account: Saved Messages and private channels that TeleNest creates. Telegram does not charge for cloud storage.
+- **TDLib:** TeleEndless uses Telegram's official TDLib (`tdlibx` 1.8.56) and connects straight to Telegram over MTProto. There is no TeleEndless server in between.
+- **Storage:** files live in your own Telegram account: Saved Messages and private channels that TeleEndless creates. Telegram does not charge for cloud storage.
 - **Large files:** Telegram allows 2 GB per file. Bigger Drive, Gallery and Vault files are split into parts on upload and joined in order on download. Splitting works for every account (no Premium needed).
 - **Session:** each account's TDLib session is kept in the app's private storage. Android backup and device transfer are switched off for it, so a new phone needs a new sign-in.
-- **File identity:** TDLib's numeric file ids are only valid for one app run. TeleNest identifies files by their message (chat + message id) or Telegram's permanent unique id and asks TDLib for the current file each time (since 3.9.9).
+- **File identity:** TDLib's numeric file ids are only valid for one app run. TeleEndless identifies files by their message (chat + message id) or Telegram's permanent unique id and asks TDLib for the current file each time (since 3.9.9).
 
 ## 2. Drive (file manager)
 
 | Feature | Details |
 |:--|:--|
-| Folders | Unlimited nesting. *Virtual folders* are kept in a small cloud manifest in Saved Messages; *channel folders* are private channels marked as TeleNest folders. Both behave the same in the app. |
+| Folders | Unlimited nesting. *Virtual folders* are kept in a small cloud manifest in Saved Messages; *channel folders* are private channels marked as TeleEndless folders. Both behave the same in the app. |
 | Upload | Every file is sent as a document, so photos and videos keep their original bytes and metadata. Camera button takes a full-size photo. |
 | Views | Grid and list, folder colours, type icons, thumbnails, path chips, section headers. The scroll position is kept per folder. |
 | Search, filter, sort | Live search; filters All, Photos, Videos, Audio, Documents, APKs; sort by name, date or size in both directions. |
@@ -44,12 +44,12 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 | Reinstall / new phone | Folders, which folder each file is in, trash, stars and secure folders are kept in the cloud manifest in Saved Messages (a small file when large) with the time of each change. Two phones' changes are merged item by item (the later change wins), so every phone and every reinstall shows the same Drive. Nothing is moved to the trash or deleted before the manifest was read. |
 | Shortcuts | Pin a folder to the phone's home screen. |
 | Sharing | *Share to Telegram number* sends a file to a contact by phone number. A channel folder can create a private invite link and lists the people who have access. |
-| Receive from other apps | TeleNest appears in Android's *Share* menu: pictures, videos and files shared from any app (one or many) are uploaded to your Drive. |
+| Receive from other apps | TeleEndless appears in Android's *Share* menu: pictures, videos and files shared from any app (one or many) are uploaded to your Drive. |
 | Metadata backups | The folder structure can be exported or imported as JSON, saved as a manual revision to Telegram, and restored from *Cloud backups* (earlier versions of your folder structure). |
 | Secure Storage (hidden) | A long press on the Home tab opens the older Secure Storage, kept for existing users. For anything truly private use the Vault. |
-| Only TeleNest files | Drive shows only files uploaded by TeleNest (caption is the file name or a TeleNest tag, or recorded in the manifest) and only TeleNest channels. Other Telegram chats and files are hidden from the app and never deleted. Gallery and Vault messages never appear in Drive. |
-| Optional encryption | A file can be encrypted (AES-256-GCM) before upload; such files show a lock badge and open, with a preview, only inside TeleNest. See the security note in §4. |
-| Sharp thumbnails | For pictures whose Telegram thumbnail is small, TeleNest downloads the picture once (≤ 15 MB), keeps a ~540 px copy in its cache (80 MB cap) and removes the original unless you asked for it. |
+| Only TeleEndless files | Drive shows only files uploaded by TeleEndless (caption is the file name or a TeleEndless tag, or recorded in the manifest) and only TeleEndless channels. Other Telegram chats and files are hidden from the app and never deleted. Gallery and Vault messages never appear in Drive. |
+| Optional encryption | A file can be encrypted (AES-256-GCM) before upload; such files show a lock badge and open, with a preview, only inside TeleEndless. See the security note in §4. |
+| Sharp thumbnails | For pictures whose Telegram thumbnail is small, TeleEndless downloads the picture once (≤ 15 MB), keeps a ~540 px copy in its cache (80 MB cap) and removes the original unless you asked for it. |
 
 ## 3. Gallery backup
 
@@ -61,9 +61,9 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 - The folder with Vault recovery-code pictures is always skipped.
 
 ### 3.2 How
-- **Original bytes:** the app reads the unmodified file (Android's "require original" access, including location data in the file); GPS is never read by TeleNest itself.
-- **Integrity:** SHA-256 and size are computed on the phone and written into the caption tag `[GB:v=1;sha=…;len=…;…]`. The cloud index is rebuilt from these tags, so only TeleNest Gallery uploads ever appear in the Gallery; other photos in Saved Messages are ignored.
-- **Destination:** Saved Messages (default) or a private "TeleNest Gallery" channel. Changing it moves nothing; both places are always read and duplicates are matched by SHA-256.
+- **Original bytes:** the app reads the unmodified file (Android's "require original" access, including location data in the file); GPS is never read by TeleEndless itself.
+- **Integrity:** SHA-256 and size are computed on the phone and written into the caption tag `[GB:v=1;sha=…;len=…;…]`. The cloud index is rebuilt from these tags, so only TeleEndless Gallery uploads ever appear in the Gallery; other photos in Saved Messages are ignored.
+- **Destination:** Saved Messages (default) or a private "TeleEndless Gallery" channel (made before 3.14.0: "TeleNest Gallery"). Changing it moves nothing; both places are always read and duplicates are matched by SHA-256.
 - **Large videos:** files over 2 GB are uploaded in parts; a restore joins them and checks the SHA-256.
 - **When:** in the background with WorkManager and a progress notification, plus right away when you tap *Back up now*. Rules: Wi-Fi + mobile, Wi-Fi only or mobile only (the real network type is checked, and an upload stops when the rule breaks); optionally only while charging. Failed items retry automatically (1 min up to 12 h).
 - **Status:** phase, speed, time left, last result and a *Status details* section that explains waits and errors.
@@ -72,18 +72,18 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 - One timeline sorted by capture date (EXIF / video date, else the file date) mixing cloud backups and phone items that are not backed up yet (badge).
 - Phone items use the phone's own thumbnails; cloud-only items use Telegram's thumbnail or a sharp preview.
 - Full-screen viewer with swipe, zoom, inline video and an Info panel (date taken, camera, source phone, folder).
-- Selection mode: delete, star, copy to a Drive folder, save to phone (`Download/TeleNest`, original date restored).
+- Selection mode: delete, star, copy to a Drive folder, save to phone (`Download/TeleEndless`, original date restored).
 - **Favourites:** the star button in the top bar shows only starred items; star or unstar in the viewer or for several selected items. A star belongs to the file's bytes (SHA-256), so every copy and every phone shows it.
 
 ### 3.4 Deleting, trash and "Backup stopped"
-- **Delete in TeleNest** = Gallery trash. The item is hidden at once. After **30 days** every cloud copy (all parts) is deleted from Telegram; *Delete now* and *Empty trash* do it immediately; *Restore* brings it back.
+- **Delete in TeleEndless** = Gallery trash. The item is hidden at once. After **30 days** every cloud copy (all parts) is deleted from Telegram; *Delete now* and *Empty trash* do it immediately; *Restore* brings it back.
 - **Kept in the cloud:** the Gallery trash, items deleted for good, *Back up again* and favourites are stored in a small state file in Saved Messages (`tn_gallery_state_….json`, caption `#TNGALLERY_STATE`) with the time of each change. A reinstall or another phone shows the same trash and favourites, and bytes that were deleted for good are never uploaded again.
-- Phone files are **never** deleted by TeleNest.
-- Items deleted in TeleNest are not uploaded again. They are listed under *Gallery backup settings › Backup stopped*, where *Back up again* turns them back on.
-- **Deleted on the phone:** the cloud backup stays and keeps showing. TeleNest notices within seconds while the app is running (media observer), otherwise at the next Gallery open or backup pass.
+- Phone files are **never** deleted by TeleEndless.
+- Items deleted in TeleEndless are not uploaded again. They are listed under *Gallery backup settings › Backup stopped*, where *Back up again* turns them back on.
+- **Deleted on the phone:** the cloud backup stays and keeps showing. TeleEndless notices within seconds while the app is running (media observer), otherwise at the next Gallery open or backup pass.
 - **Reinstall / new phone:** uploads wait until the Gallery state file and all existing backups were read; before each upload Telegram is also searched for the file's SHA-256, so nothing already backed up is uploaded again.
 - **Remove duplicate backups** (Gallery backup settings) deletes extra cloud copies of the same file and keeps the oldest one.
-- **Deleted in the Telegram app:** after the next complete read TeleNest uploads that item again if the phone still has it.
+- **Deleted in the Telegram app:** after the next complete read TeleEndless uploads that item again if the phone still has it.
 
 ## 4. Vault
 
@@ -93,14 +93,14 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 |:--|:--|
 | Encryption | Random 256-bit vault key. Files: AES-256-GCM in 1 MiB chunks (tampering and truncation detected). Names, folders and metadata are sealed in encrypted captions. |
 | Keys | The vault key is wrapped by your password and by a 25-character recovery code (Argon2id, PBKDF2 fallback) in a key blob kept in Saved Messages, on the phone and in an exportable key file. Neither password nor code is stored. |
-| Recovery sheet | Finishing the recovery-code page (setup or *New recovery code*) saves a one-page A4 PDF in `Download/TeleNest Recovery` and a picture with the same design in `Pictures/TeleNest Recovery`: the code, where it comes from, that it is the only way back in when the password is forgotten, and that the password and the code are the only keys. *Save PDF and picture* saves it again. Gallery backup skips that picture folder; other backup apps may not. A sheet saved during a setup that was left before finishing is deleted again. |
+| Recovery sheet | Finishing the recovery-code page (setup or *New recovery code*) saves a one-page A4 PDF in `Download/TeleEndless Recovery` and a picture with the same design in `Pictures/TeleEndless Recovery`: the code, where it comes from, that it is the only way back in when the password is forgotten, and that the password and the code are the only keys. *Save PDF and picture* saves it again. Gallery backup skips that picture folder; other backup apps may not. A sheet saved during a setup that was left before finishing is deleted again. |
 | Password | At least 8 characters with a letter, a digit and a symbol. |
 | Unlock | Password, fingerprint (Keystore key, per phone) or recovery code. Wrong tries: 4 free, then a 30 s delay that doubles up to 1 h. |
 | Intruder alert | Front-camera photo after every 3 wrong tries, stored encrypted. |
 | Locking | 1 minute in the background, and whenever you leave the Vault. Screenshots are blocked while it is open. |
 | Files | Folders, sort and filter, encrypted thumbnails, full-screen viewer, 3 parallel uploads with progress, 30-day vault trash, files up to 8 GB. |
 
-**Security note:** the Vault is the only truly end-to-end protected part. Drive's optional encryption and the older hidden "Secure Storage" use, since 3.12.0, a random key of the user's own Telegram account (a small key file in Saved Messages, found by every phone of that account). Other TeleNest users cannot open these files, but anyone in the Telegram account can, and files encrypted before 3.12.0 keep the old key that was the same in every install. Treat them as "hidden from the Telegram app", not as strong protection.
+**Security note:** the Vault is the only truly end-to-end protected part. Drive's optional encryption and the older hidden "Secure Storage" use, since 3.12.0, a random key of the user's own Telegram account (a small key file in Saved Messages, found by every phone of that account). Other TeleEndless users cannot open these files, but anyone in the Telegram account can, and files encrypted before 3.12.0 keep the old key that was the same in every install. Treat them as "hidden from the Telegram app", not as strong protection.
 
 ## 5. Viewers and players
 
@@ -121,7 +121,7 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 
 ## 8. App lock
 
-- Uses the phone's own screen lock (fingerprint, face, PIN, pattern, password). There is no separate TeleNest PIN.
+- Uses the phone's own screen lock (fingerprint, face, PIN, pattern, password). There is no separate TeleEndless PIN.
 - Re-locks after 30 s, 1, 2, 5 or 10 minutes in the background. Off by default.
 
 ## 9. Storage, cache and offline files
@@ -140,7 +140,7 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 
 ## 11. Updates
 
-- At start TeleNest reads the latest GitHub release and offers *Update Now* when it is newer. The APK installs over the existing app (same signing key, higher version code).
+- At start TeleEndless reads the latest GitHub release and offers *Update Now* when it is newer. The APK installs over the existing app (same signing key, higher version code).
 - Versions ending in `-beta` are pre-releases for testers and are not offered in the app.
 
 ## 12. Feedback
@@ -166,6 +166,6 @@ This handbook describes what TeleNest does today (version 3.10.0) and how it wor
 | State | Folders, places, trash, stars, favourites and deleted-for-good survive reinstall and are the same on every phone |
 | Transfers | One-at-a-time Drive queue, foreground notification, 3 parallel Vault uploads, flood-wait handling |
 | Accounts | Several Telegram accounts with separate data |
-| Security | App lock with the phone's screen lock, FLAG_SECURE in the Vault, no TeleNest server, no ads, no analytics |
+| Security | App lock with the phone's screen lock, FLAG_SECURE in the Vault, no TeleEndless server, no ads, no analytics |
 | Look | Material 3, light/dark/system, accent colours, 11 languages |
 | Updates | In-app update from GitHub Releases |

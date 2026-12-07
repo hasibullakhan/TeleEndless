@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">Bienvenue sur TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">Bienvenue sur TeleEndless</string>
     <string name="auto_backup">Sauvegarde automatique</string>
     <string name="backup_settings">Paramètres de sauvegarde</string>
     <string name="backup_now">Sauvegarder maintenant</string>
-    <string name="search_placeholder">Rechercher dans TeleNest...</string>
-    <string name="search_teledrive">Rechercher dans TeleNest</string>
-    <string name="search_telenest">Rechercher dans TeleNest</string>
+    <string name="search_placeholder">Rechercher dans TeleEndless...</string>
+    <string name="search_teledrive">Rechercher dans TeleEndless</string>
+    <string name="search_telenest">Rechercher dans TeleEndless</string>
     <string name="drive_empty">Le Drive est vide</string>
     <string name="no_results">Aucun résultat trouvé</string>
     <string name="new_folder">Nouveau dossier</string>
@@ -79,8 +79,8 @@
     <string name="two_step_info_title">Ce n\'est pas un nouveau mot de passe</string>
     <string name="two_step_info_not_new">C\'est le mot de passe que vous avez déjà défini dans Telegram (Paramètres › Confidentialité et sécurité › Validation en deux étapes).</string>
     <string name="two_step_info_why">Telegram ne le demande que pour les comptes où il est activé. Les comptes sans ce mot de passe passent cette étape.</string>
-    <string name="two_step_info_private">TeleNest l\'envoie uniquement à Telegram pour terminer la connexion et ne l\'enregistre jamais.</string>
-    <string name="two_step_forgot">Dans l\'app Telegram, ouvrez Paramètres › Confidentialité et sécurité › Validation en deux étapes et touchez \"Mot de passe oublié ?\". TeleNest ne peut ni le voir ni le réinitialiser.</string>
+    <string name="two_step_info_private">TeleEndless l\'envoie uniquement à Telegram pour terminer la connexion et ne l\'enregistre jamais.</string>
+    <string name="two_step_forgot">Dans l\'app Telegram, ouvrez Paramètres › Confidentialité et sécurité › Validation en deux étapes et touchez \"Mot de passe oublié ?\". TeleEndless ne peut ni le voir ni le réinitialiser.</string>
     <string name="telegram_password_label">Mot de passe Telegram</string>
     <string name="no_browser_found">Aucun navigateur trouvé pour ouvrir le lien.</string>
     <string name="two_step_page_title">Saisissez votre mot de passe Telegram</string>

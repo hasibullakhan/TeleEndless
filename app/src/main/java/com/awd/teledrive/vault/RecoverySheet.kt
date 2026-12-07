@@ -28,8 +28,8 @@ import kotlin.concurrent.thread
 
 /**
  * The recovery sheet: one A4 page with the recovery code, where it comes from and what it is for.
- * It is saved twice with the same design: as a PDF in Download/TeleNest Recovery and as a picture in
- * Pictures/TeleNest Recovery. Gallery Backup skips that picture folder; other backup apps (for
+ * It is saved twice with the same design: as a PDF in Download/TeleEndless Recovery and as a picture in
+ * Pictures/TeleEndless Recovery. Gallery Backup skips that picture folder; other backup apps (for
  * example Google Photos) are not under our control, which is why the screen warns about it.
  *
  * During setup a sheet is saved before the Vault exists. If that setup is then abandoned (back to
@@ -37,7 +37,7 @@ import kotlin.concurrent.thread
  * deleted again ([discard]); [confirm] keeps them once the Vault was created.
  */
 object RecoverySheet {
-    const val FOLDER = "TeleNest Recovery"
+    const val FOLDER = "TeleEndless Recovery"
 
     // A4 in PDF points; the picture is drawn at twice that size.
     private const val PAGE_W = 595f
@@ -89,7 +89,7 @@ object RecoverySheet {
     fun saveAll(context: Context, code: String, texts: Texts, inUse: Boolean): Result {
         val app = context.applicationContext
         val key = fingerprint(code)
-        val base = "TeleNest-Vault-Recovery-" + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
+        val base = "TeleEndless-Vault-Recovery-" + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
         val files = ArrayList<SavedFile>()
 
         val pdf = try {
@@ -265,7 +265,7 @@ object RecoverySheet {
 
         // Header: where the code comes from.
         canvas.drawRect(0f, 0f, PAGE_W, 112f, Paint().apply { color = NAVY })
-        canvas.drawText("TeleNest Vault", MARGIN, 56f, textPaint(Color.WHITE, 30f, bold = true))
+        canvas.drawText("TeleEndless Vault", MARGIN, 56f, textPaint(Color.WHITE, 30f, bold = true))
         canvas.drawLayout(layout(t.subtitle, textPaint(0xFFC9D3F0.toInt(), 15f), width), MARGIN, 68f)
 
         // The code, in 5 groups of 5 on two lines.

@@ -3,7 +3,7 @@
     <!-- App lock timer -->
     <string name="app_lock_delay_title">Lock again after</string>
     <string name="app_lock_delay_subtitle">%1$s in the background</string>
-    <string name="app_lock_delay_hint">How long TeleNest can stay in the background before it asks for your fingerprint again.</string>
+    <string name="app_lock_delay_hint">How long TeleEndless can stay in the background before it asks for your fingerprint again.</string>
     <plurals name="app_lock_delay_seconds">
         <item quantity="one">%d second</item>
         <item quantity="other">%d seconds</item>

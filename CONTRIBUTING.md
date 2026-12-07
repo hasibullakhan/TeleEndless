@@ -1,10 +1,10 @@
-# Contributing to TeleNest
+# Contributing to TeleEndless
 
 Thank you for helping. Bug reports, ideas and pull requests are welcome.
 
 ## Reporting a bug
 
-Use [New issue](https://github.com/hasibullakhan/TeleNest/issues/new/choose) and fill in the form. The most useful details are the TeleNest version, your phone and Android version, the exact steps, and a screenshot. For Gallery backup problems, add a screenshot of *Gallery backup settings › Status details*.
+Use [New issue](https://github.com/hasibullakhan/TeleEndless/issues/new/choose) and fill in the form. The most useful details are the TeleEndless version, your phone and Android version, the exact steps, and a screenshot. For Gallery backup problems, add a screenshot of *Gallery backup settings › Status details*.
 
 Never put your phone number, Telegram login code, Vault password or Vault recovery code in an issue.
 

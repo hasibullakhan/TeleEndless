@@ -413,7 +413,7 @@ class GalleryViewModel @Inject constructor(
         }
     }
 
-    /** Saves cloud-only items to the phone (Download/TeleNest). Items already on this phone are left out. */
+    /** Saves cloud-only items to the phone (Download/TeleEndless). Items already on this phone are left out. */
     fun saveSelectedToPhone(items: List<GalleryItemUi>) {
         if (_batch.value is BatchUi.Running) return
         val rows = items.filterIsInstance<GalleryItemUi.Cloud>().filter { it.localUri == null }.map { it.row }

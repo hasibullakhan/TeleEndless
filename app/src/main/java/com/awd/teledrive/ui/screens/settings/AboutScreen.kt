@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
@@ -66,7 +67,7 @@ fun AboutScreen(
                 append("• 30-Day Recycle Bin (Trash): Soft-delete files & folders with instant 1-tap Restore to original folder or Delete Forever\n")
                 append("• Available Offline Vault: Save single or batch files for permanent offline viewing without internet (protected from cache clearing)\n")
                 append("• Recent Uploads Section: Quickly view all files uploaded in the last 7 days from the navigation drawer\n")
-                append("• External Share to TeleNest: Share 1 to 1,000+ files directly from any Android app into any TeleNest folder\n")
+                append("• External Share to TeleEndless: Share 1 to 1,000+ files directly from any Android app into any TeleEndless folder\n")
                 append("• Redesigned Upload Mode Selector: Distinct Original Lossless vs Encrypted (E2EE) cards with destination folder picker\n")
                 append("• Smart In-App APK Updater: Automatic startup update popup with direct in-app download & package installer\n")
                 append("• 3-Way Theme Mode: Switch seamlessly between Light, Dark, and Use System Default\n")
@@ -87,7 +88,7 @@ fun AboutScreen(
                     "• Built-in Media Player (ExoPlayer), PDF Viewer, APK Inspector, and Code/Text Previewer\n" +
                     "• Smart Search & Category Filters (Photos, Videos, Audio, Documents, APKs)",
                 "Version 2.0.0\n" +
-                    "• Complete Material You (Material 3) UI overhaul & TeleNest rebranding\n" +
+                    "• Complete Material You (Material 3) UI overhaul & new branding\n" +
                     "• Hybrid Cloud Architecture combining Telegram Channel Folders and Virtual Folders\n" +
                     "• Automated Cloud Metadata Backup & Restore via Saved Messages",
                 context.getString(R.string.changelog_v130),
@@ -224,9 +225,9 @@ fun AboutScreen(
             SettingsClickableRow(
                 icon = Icons.Default.Public,
                 title = stringResource(R.string.official_website),
-                subtitle = "telenest.cloud",
+                subtitle = "teleendless.com",
                 onClick = {
-                    val intent = Intent(Intent.ACTION_VIEW, "https://telenest.cloud/".toUri())
+                    val intent = Intent(Intent.ACTION_VIEW, "https://teleendless.com/".toUri())
                     context.startActivity(intent)
                 }
             )
@@ -234,7 +235,7 @@ fun AboutScreen(
             SettingsClickableRow(
                 icon = Icons.AutoMirrored.Filled.MenuBook,
                 title = stringResource(R.string.login_tutorial_row),
-                subtitle = "tutorial.telenest.cloud",
+                subtitle = "tutorial.teleendless.com",
                 accent = SettingsAccent.Violet,
                 onClick = {
                     com.awd.teledrive.ui.screens.auth.openWebPage(
@@ -247,12 +248,27 @@ fun AboutScreen(
             SettingsClickableRow(
                 icon = Icons.Default.Code,
                 title = stringResource(R.string.github_and_issues),
-                subtitle = "github.com/hasibullakhan/TeleNest",
+                subtitle = "github.com/hasibullakhan/TeleEndless",
                 onClick = {
-                    val intent = Intent(Intent.ACTION_VIEW, "https://github.com/hasibullakhan/TeleNest".toUri())
+                    val intent = Intent(Intent.ACTION_VIEW, "https://github.com/hasibullakhan/TeleEndless".toUri())
                     context.startActivity(intent)
                 },
                 accent = SettingsAccent.Slate
+            )
+
+            SettingsClickableRow(
+                icon = Icons.Default.Email,
+                title = stringResource(R.string.contact_email_row),
+                subtitle = "contact@teleendless.com",
+                accent = SettingsAccent.Teal,
+                onClick = {
+                    val intent = Intent(Intent.ACTION_SENDTO, "mailto:contact@teleendless.com".toUri())
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        android.widget.Toast.makeText(context, "contact@teleendless.com", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
             )
             }
 

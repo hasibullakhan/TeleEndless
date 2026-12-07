@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">TeleNest में आपका स्वागत है</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">TeleEndless में आपका स्वागत है</string>
     <string name="auto_backup">ऑटो बैकअप</string>
     <string name="backup_settings">बैकअप सेटिंग्स</string>
     <string name="backup_now">अभी बैकअप लें</string>
-    <string name="search_placeholder">TeleNest में खोजें...</string>
-    <string name="search_teledrive">TeleNest में खोजें</string>
-    <string name="search_telenest">TeleNest में खोजें</string>
+    <string name="search_placeholder">TeleEndless में खोजें...</string>
+    <string name="search_teledrive">TeleEndless में खोजें</string>
+    <string name="search_telenest">TeleEndless में खोजें</string>
     <string name="drive_empty">ड्राइव खाली है</string>
     <string name="no_results">कोई परिणाम नहीं मिला</string>
     <string name="new_folder">नया फ़ोल्डर</string>
@@ -79,8 +79,8 @@
     <string name="two_step_info_title">यह कोई नया पासवर्ड नहीं है</string>
     <string name="two_step_info_not_new">यह वही पासवर्ड है जो आपने पहले Telegram में सेट किया था (Settings › Privacy and Security › Two-Step Verification)।</string>
     <string name="two_step_info_why">Telegram इसे सिर्फ़ उन्हीं खातों में मांगता है जिनमें यह पासवर्ड चालू है। बिना पासवर्ड वाले खातों में यह कदम नहीं आता।</string>
-    <string name="two_step_info_private">TeleNest इसे सिर्फ़ लॉगिन पूरा करने के लिए Telegram को भेजता है और कभी सेव नहीं करता।</string>
-    <string name="two_step_forgot">Telegram ऐप में Settings › Privacy and Security › Two-Step Verification खोलें और \"Forgot password?\" दबाएं। TeleNest इसे न देख सकता है, न रीसेट कर सकता है।</string>
+    <string name="two_step_info_private">TeleEndless इसे सिर्फ़ लॉगिन पूरा करने के लिए Telegram को भेजता है और कभी सेव नहीं करता।</string>
+    <string name="two_step_forgot">Telegram ऐप में Settings › Privacy and Security › Two-Step Verification खोलें और \"Forgot password?\" दबाएं। TeleEndless इसे न देख सकता है, न रीसेट कर सकता है।</string>
     <string name="telegram_password_label">Telegram पासवर्ड</string>
     <string name="no_browser_found">लिंक खोलने के लिए कोई ब्राउज़र नहीं मिला।</string>
     <string name="two_step_page_title">अपना Telegram पासवर्ड दर्ज करें</string>

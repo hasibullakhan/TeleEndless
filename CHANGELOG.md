@@ -1,7 +1,16 @@
 # Changelog
 
-What changed in each TeleNest version. Newest first. The release page on GitHub shows the same text for each version.
+What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
+
+## 3.14.0 (2026-12-08)
+
+**TeleNest is now TeleEndless**
+- The app has a new name: **TeleEndless** (Telegram + endless storage). The app icon stays the same.
+- New addresses: website **teleendless.com**, login guide **tutorial.teleendless.com**, source code **github.com/hasibullakhan/TeleEndless**. The old telenest.cloud addresses forward to the new ones.
+- New contact address: **contact@teleendless.com** (Settings › About).
+- Nothing else changes. Your files, folders, Gallery backup, Vault and settings stay exactly as they are, and you do not need to log in again.
+- Channels, folders and files that TeleNest already made in Telegram or on your phone keep their old names (for example the "TeleNest Gallery" channel and Download/TeleNest). New ones use the new name.
 
 ## 3.13.1 (2026-12-07)
 

@@ -1,16 +1,16 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">TeleNest-এ স্বাগতম</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">TeleEndless-এ স্বাগতম</string>
     <string name="auto_backup">অটো ব্যাকআপ</string>
     <string name="backup_settings">ব্যাকআপ সেটিংস</string>
     <string name="backup_description">নতুন ছবি ও ভিডিও স্বয়ংক্রিয়ভাবে টেলিগ্রামে আপলোড করুন।</string>
     <string name="last_backup">সর্বশেষ ব্যাকআপ: %s</string>
     <string name="backup_now">এখনই ব্যাকআপ করুন</string>
-    <string name="biometric_login_title">TeleNest বায়োমেট্রিক লগইন</string>
-    <string name="search_placeholder">TeleNest-এ খুঁজুন...</string>
-    <string name="search_teledrive">TeleNest-এ খুঁজুন</string>
-    <string name="search_telenest">TeleNest-এ খুঁজুন</string>
+    <string name="biometric_login_title">TeleEndless বায়োমেট্রিক লগইন</string>
+    <string name="search_placeholder">TeleEndless-এ খুঁজুন...</string>
+    <string name="search_teledrive">TeleEndless-এ খুঁজুন</string>
+    <string name="search_telenest">TeleEndless-এ খুঁজুন</string>
     <string name="total_used">মোট ব্যবহৃত: %s</string>
     <string name="drive_empty">ড্রাইভ খালি</string>
     <string name="no_results">কোনো ফলাফল পাওয়া যায়নি</string>
@@ -90,6 +90,7 @@
     <string name="legal">আইনি তথ্য</string>
     <string name="official_website">অফিসিয়াল ওয়েবসাইট</string>
     <string name="github_and_issues">গিটহাব ও ইস্যু</string>
+    <string name="contact_email_row">ইমেইলে যোগাযোগ</string>
     <string name="creator">তৈরি করেছেন (Creator)</string>
     <string name="license">লাইসেন্স</string>
     <string name="mit_license">MIT লাইসেন্স</string>
@@ -149,7 +150,7 @@
     <string name="search_country_hint">দেশের নাম বা কোড খুঁজুন (A–Z)...</string>
     <string name="country_code_label">কোড</string>
     <string name="phone_local_placeholder">1712345678</string>
-    <string name="mit_license_text">TeleNest — Unlimited Cloud Drive Powered by Telegram\nতৈরি ও পরিচালনায়: Hasibulla Khan\nঅফিসিয়াল ওয়েবসাইট: https://telenest.cloud/\nগিটহাব রিপোজিটরি: https://github.com/hasibullakhan/TeleNest\n\nMIT License\nCopyright &#169; 2026 Hasibulla Khan\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</string>
+    <string name="mit_license_text">TeleEndless — Unlimited Cloud Drive Powered by Telegram\nতৈরি ও পরিচালনায়: Hasibulla Khan\nঅফিসিয়াল ওয়েবসাইট: https://teleendless.com/\nগিটহাব রিপোজিটরি: https://github.com/hasibullakhan/TeleEndless\nযোগাযোগ: contact@teleendless.com\n\nMIT License\nCopyright &#169; 2026 Hasibulla Khan\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\nMIT লাইসেন্স শুধু সোর্স কোডের জন্য। TeleEndless নাম, লোগো আর ডোমেইন এই লাইসেন্সের মধ্যে পড়ে না (রিপোজিটরির TRADEMARK.md দেখুন)।</string>
     <string name="upload_preparing_count">%2$dটি ফাইলের মধ্যে %1$dটি প্রস্তুত</string>
     <string name="upload_unreadable_files">বেছে নেওয়া %1$dটি ফাইল পড়া যায়নি।</string>
     <string name="transfer_uploads">আপলোড</string>
@@ -163,14 +164,14 @@
     <!-- App lock (phone screen lock) -->
     <string name="app_lock_title">অ্যাপ লক</string>
     <string name="app_lock_desc_on">চালু · ফোনের স্ক্রিন লক দিয়ে</string>
-    <string name="app_lock_desc_off">ফিঙ্গারপ্রিন্ট, ফেস, PIN বা প্যাটার্ন দিয়ে TeleNest লক করুন</string>
-    <string name="app_lock_footer">TeleNest আপনার ফোনের লকটাই ব্যবহার করে, তাই আলাদা কোনো পাসওয়ার্ড মনে রাখতে হবে না। \"আবার লক হবে\"-তে যে সময় বেছে নেবেন, ততক্ষণ বাইরে থাকলে আবার লক হয়ে যাবে। এনক্রিপ্টেড ফাইল TeleNest-এর ভেতরে আগের মতোই নিজে থেকে খুলবে।</string>
-    <string name="app_lock_prompt_title">TeleNest আনলক করুন</string>
+    <string name="app_lock_desc_off">ফিঙ্গারপ্রিন্ট, ফেস, PIN বা প্যাটার্ন দিয়ে TeleEndless লক করুন</string>
+    <string name="app_lock_footer">TeleEndless আপনার ফোনের লকটাই ব্যবহার করে, তাই আলাদা কোনো পাসওয়ার্ড মনে রাখতে হবে না। \"আবার লক হবে\"-তে যে সময় বেছে নেবেন, ততক্ষণ বাইরে থাকলে আবার লক হয়ে যাবে। এনক্রিপ্টেড ফাইল TeleEndless-এর ভেতরে আগের মতোই নিজে থেকে খুলবে।</string>
+    <string name="app_lock_prompt_title">TeleEndless আনলক করুন</string>
     <string name="app_lock_prompt_subtitle">ফোনের স্ক্রিন লক ব্যবহার করুন</string>
-    <string name="app_lock_locked_title">TeleNest লক করা আছে</string>
+    <string name="app_lock_locked_title">TeleEndless লক করা আছে</string>
     <string name="app_lock_locked_desc">ফোনে যে ফিঙ্গারপ্রিন্ট, ফেস, PIN, প্যাটার্ন বা পাসওয়ার্ড ব্যবহার করেন, সেটা দিয়ে আনলক করুন।</string>
     <string name="app_lock_unlock_button">আনলক</string>
-    <string name="app_lock_no_screen_lock">এই ফোনে কোনো স্ক্রিন লক নেই, তাই TeleNest লক ছাড়াই খুলেছে।</string>
+    <string name="app_lock_no_screen_lock">এই ফোনে কোনো স্ক্রিন লক নেই, তাই TeleEndless লক ছাড়াই খুলেছে।</string>
     <string name="app_lock_need_screen_lock_title">আগে ফোনে স্ক্রিন লক দিন</string>
     <string name="app_lock_need_screen_lock_msg">অ্যাপ লক ফোনের নিজের লক ব্যবহার করে। ফোনের সেটিংসে PIN, প্যাটার্ন, পাসওয়ার্ড বা ফিঙ্গারপ্রিন্ট সেট করে তারপর এটা চালু করুন।</string>
     <string name="app_lock_confirm_enable">অ্যাপ লক চালু করুন</string>
@@ -196,7 +197,7 @@
     <string name="feedback_screenshots_label">স্ক্রিনশট (%1$d)</string>
     <string name="feedback_add_screenshot">স্ক্রিনশট দিন</string>
     <string name="feedback_remove_screenshot">স্ক্রিনশট সরান</string>
-    <string name="feedback_privacy_note">এটা শুধু TeleNest-এর ডেভেলপার পড়তে পারবেন, অন্য কেউ দেখবে না। পাসওয়ার্ড লিখবেন না, আর স্ক্রিনশটে ব্যক্তিগত তথ্য থাকলে ঢেকে দিন।</string>
+    <string name="feedback_privacy_note">এটা শুধু TeleEndless-এর ডেভেলপার পড়তে পারবেন, অন্য কেউ দেখবে না। পাসওয়ার্ড লিখবেন না, আর স্ক্রিনশটে ব্যক্তিগত তথ্য থাকলে ঢেকে দিন।</string>
     <string name="feedback_send">মতামত পাঠান</string>
     <string name="feedback_sending">পাঠানো হচ্ছে…</string>
     <string name="feedback_sent_title">ধন্যবাদ!</string>
@@ -224,7 +225,7 @@
     <string name="gallery_allow_access">অনুমতি দিন</string>
     <string name="gallery_open_app_settings">অ্যাপ সেটিংস খুলুন</string>
     <string name="gallery_manage_access">অনুমতি ঠিক করুন</string>
-    <string name="gallery_original_access_explain">ছবির লোকেশনের অনুমতি দিন, তাহলে TeleNest ফাইলগুলো না বদলে পড়তে পারবে। অনুমতি না দিলে Android ছবি থেকে লোকেশন মুছে দেয়, তাই কিছুই আপলোড হবে না। TeleNest কখনো লোকেশন পড়ে না বা দেখায় না।</string>
+    <string name="gallery_original_access_explain">ছবির লোকেশনের অনুমতি দিন, তাহলে TeleEndless ফাইলগুলো না বদলে পড়তে পারবে। অনুমতি না দিলে Android ছবি থেকে লোকেশন মুছে দেয়, তাই কিছুই আপলোড হবে না। TeleEndless কখনো লোকেশন পড়ে না বা দেখায় না।</string>
     <string name="gallery_partial_access">শুধু কিছু ছবির অনুমতি দেওয়া আছে</string>
     <string name="gallery_partial_access_text">আপনি শুধু বাছাই করা ছবির অনুমতি দিয়েছেন, তাই শুধু ওগুলোই ব্যাকআপ হবে। বাছাই করা ফোল্ডারের সব ব্যাকআপ করতে সব ছবির অনুমতি দিন।</string>
     <string name="gallery_mode_selected">বাছাই করা ফোল্ডার</string>
@@ -259,7 +260,7 @@
     <string name="gallery_status_paused">ব্যাকআপ বন্ধ</string>
     <string name="gallery_status_paused_text">আগের ব্যাকআপগুলো এখানেই আছে।</string>
     <string name="gallery_status_no_permission">অনুমতি লাগবে</string>
-    <string name="gallery_status_no_permission_text">TeleNest আপনার ছবি আর ভিডিও দেখতে পাচ্ছে না। চালিয়ে যেতে অনুমতি দিন।</string>
+    <string name="gallery_status_no_permission_text">TeleEndless আপনার ছবি আর ভিডিও দেখতে পাচ্ছে না। চালিয়ে যেতে অনুমতি দিন।</string>
     <string name="gallery_status_original_access">আসল ফাইলের জন্য অনুমতি লাগবে</string>
     <string name="gallery_status_original_access_text">ছবির লোকেশনের অনুমতি দিন, তাহলে ফাইল না বদলে ব্যাকআপ হবে।</string>
     <string name="gallery_status_no_folders">কোনো ফোল্ডার বাছা হয়নি</string>
@@ -520,7 +521,7 @@
     <string name="changelog_v130">সংস্করণ ১.৩.০\n• AES-256 এনক্রিপশনসহ সুরক্ষিত ফোল্ডার\n• বায়োমেট্রিক ও মাস্টার পাসওয়ার্ড সুরক্ষা\n• পূর্ণ পর্দায় সুরক্ষিত স্টোরেজ\n• ফোল্ডারসহ ভেতরের আইটেম মোছা\n• ভার্চুয়াল ফোল্ডারে ফাইল সাজানো\n• অন্যদের সঙ্গে ফাইল ও ফোল্ডার শেয়ার</string>
     <string name="changelog_v120">সংস্করণ ১.২.০\n• ২ জিবির বড় ফাইল স্বয়ংক্রিয় ভাগ\n• অ্যাপ আবার চালু করলে ট্রান্সফার পুনরায় শুরু\n• মূল ডিরেক্টরিতে ফোল্ডার খোঁজার উন্নতি\n• সেটিংসে সংস্করণের ইতিহাস</string>
     <string name="changelog_v110">সংস্করণ ১.১.০\n• ক্লাউড স্টোরেজ বিশ্লেষণ\n• স্থানীয় ক্যাশ ব্যবস্থাপনা\n• আর্কাইভ করা Telegram চ্যানেলের সমর্থন\n• PDF প্রদর্শন ও স্থিতিশীলতার উন্নতি</string>
-    <string name="changelog_v100">সংস্করণ ১.০.০\n• TeleNest Android-এর প্রথম প্রকাশ\n• ফাইল আপলোড, ডাউনলোড ও ব্যবস্থাপনা\n• মিডিয়া ফোল্ডারের স্বয়ংক্রিয় ব্যাকগ্রাউন্ড ব্যাকআপ</string>
+    <string name="changelog_v100">সংস্করণ ১.০.০\n• TeleEndless Android-এর প্রথম প্রকাশ\n• ফাইল আপলোড, ডাউনলোড ও ব্যবস্থাপনা\n• মিডিয়া ফোল্ডারের স্বয়ংক্রিয় ব্যাকগ্রাউন্ড ব্যাকআপ</string>
     <string name="export_success">মেটাডেটা এক্সপোর্ট হয়েছে: %s</string>
     <string name="import_success">মেটাডেটা ইমপোর্ট হয়েছে</string>
     <string name="import_confirm_title">ইমপোর্ট নিশ্চিত করুন</string>
@@ -642,8 +643,8 @@
     <string name="two_step_info_title">এটা নতুন কোনো পাসওয়ার্ড না</string>
     <string name="two_step_info_not_new">এটা সেই পাসওয়ার্ড, যেটা আপনি আগে Telegram-এ সেট করেছিলেন (Settings › Privacy and Security › Two-Step Verification)।</string>
     <string name="two_step_info_why">যেসব অ্যাকাউন্টে এই পাসওয়ার্ড চালু আছে, শুধু সেগুলোতেই Telegram এটা চায়। পাসওয়ার্ড না থাকলে এই ধাপ আসে না।</string>
-    <string name="two_step_info_private">TeleNest এটা শুধু লগইন শেষ করতে Telegram-কে পাঠায়, কোথাও সেভ করে না।</string>
-    <string name="two_step_forgot">Telegram app-এ Settings › Privacy and Security › Two-Step Verification খুলে \"Forgot password?\" চাপুন। TeleNest এটা দেখতে বা রিসেট করতে পারে না।</string>
+    <string name="two_step_info_private">TeleEndless এটা শুধু লগইন শেষ করতে Telegram-কে পাঠায়, কোথাও সেভ করে না।</string>
+    <string name="two_step_forgot">Telegram app-এ Settings › Privacy and Security › Two-Step Verification খুলে \"Forgot password?\" চাপুন। TeleEndless এটা দেখতে বা রিসেট করতে পারে না।</string>
     <string name="telegram_password_label">Telegram পাসওয়ার্ড</string>
     <string name="no_browser_found">লিংক খোলার মতো কোনো ব্রাউজার পাওয়া যায়নি।</string>
     <string name="two_step_page_title">আপনার Telegram পাসওয়ার্ড দিন</string>

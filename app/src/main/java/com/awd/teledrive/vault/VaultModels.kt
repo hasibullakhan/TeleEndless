@@ -18,7 +18,7 @@ object VaultTag {
     /** Caption of the key file. Search for this word to find the key on a new phone. */
     const val KEY_MARKER = "TNVKEY1"
 
-    const val KEY_FILE_NAME = "TeleNest-Vault-Key.tnvkey"
+    const val KEY_FILE_NAME = "TeleEndless-Vault-Key.tnvkey"
 
     /** Telegram caption limit for normal accounts. */
     const val MAX_CAPTION = 1024
@@ -27,7 +27,7 @@ object VaultTag {
         text != null && (text.startsWith(FILE_PREFIX) || text.startsWith(FOLDER_PREFIX) || text.startsWith(PART_PREFIX) || text.startsWith(KEY_MARKER))
 
     fun keyCaption(vaultIdHex: String): String =
-        "$KEY_MARKER TeleNest Vault key. Do not delete this message. id:$vaultIdHex"
+        "$KEY_MARKER TeleEndless Vault key. Do not delete this message. id:$vaultIdHex"
 
     const val FILE_AAD = "tnv-file-meta"
     const val FOLDER_AAD = "tnv-folder-meta"

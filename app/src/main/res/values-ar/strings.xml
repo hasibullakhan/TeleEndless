@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">مرحباً بك في TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">مرحباً بك في TeleEndless</string>
     <string name="auto_backup">النسخ الاحتياطي التلقائي</string>
     <string name="backup_settings">إعدادات النسخ الاحتياطي</string>
     <string name="backup_now">نسخ احتياطي الآن</string>
-    <string name="search_placeholder">البحث في TeleNest...</string>
-    <string name="search_teledrive">البحث في TeleNest</string>
-    <string name="search_telenest">البحث في TeleNest</string>
+    <string name="search_placeholder">البحث في TeleEndless...</string>
+    <string name="search_teledrive">البحث في TeleEndless</string>
+    <string name="search_telenest">البحث في TeleEndless</string>
     <string name="drive_empty">التخزين السحابي فارغ</string>
     <string name="no_results">لم يتم العثور على نتائج</string>
     <string name="new_folder">مجلد جديد</string>
@@ -79,8 +79,8 @@
     <string name="two_step_info_title">هذه ليست كلمة مرور جديدة</string>
     <string name="two_step_info_not_new">إنها كلمة المرور التي عيّنتها سابقًا في Telegram (الإعدادات › الخصوصية والأمان › التحقق بخطوتين).</string>
     <string name="two_step_info_why">يطلبها Telegram فقط في الحسابات التي فعّلت كلمة المرور هذه. الحسابات التي لا تملكها تتخطى هذه الخطوة.</string>
-    <string name="two_step_info_private">يرسلها TeleNest إلى Telegram فقط لإكمال تسجيل الدخول ولا يحفظها أبدًا.</string>
-    <string name="two_step_forgot">في تطبيق Telegram افتح الإعدادات › الخصوصية والأمان › التحقق بخطوتين واضغط \"نسيت كلمة المرور؟\". لا يستطيع TeleNest رؤيتها أو إعادة تعيينها.</string>
+    <string name="two_step_info_private">يرسلها TeleEndless إلى Telegram فقط لإكمال تسجيل الدخول ولا يحفظها أبدًا.</string>
+    <string name="two_step_forgot">في تطبيق Telegram افتح الإعدادات › الخصوصية والأمان › التحقق بخطوتين واضغط \"نسيت كلمة المرور؟\". لا يستطيع TeleEndless رؤيتها أو إعادة تعيينها.</string>
     <string name="telegram_password_label">كلمة مرور Telegram</string>
     <string name="no_browser_found">لم يتم العثور على متصفح لفتح الرابط.</string>
     <string name="two_step_page_title">أدخل كلمة مرور Telegram الخاصة بك</string>

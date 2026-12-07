@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in TeleNest does not work
+description: Something in TeleEndless does not work
 labels: [bug]
 body:
   - type: markdown
@@ -9,7 +9,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: TeleNest version
+      label: TeleEndless version
       description: Settings › About. Example 3.11.0
     validations:
       required: true

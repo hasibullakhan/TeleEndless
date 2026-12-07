@@ -3,7 +3,7 @@
     <!-- App lock timer -->
     <string name="app_lock_delay_title">আবার লক হবে</string>
     <string name="app_lock_delay_subtitle">বাইরে %1$s থাকলে</string>
-    <string name="app_lock_delay_hint">TeleNest কতক্ষণ বন্ধ বা পেছনে থাকলে আবার আনলক করতে বলবে, সেটা বেছে নিন।</string>
+    <string name="app_lock_delay_hint">TeleEndless কতক্ষণ বন্ধ বা পেছনে থাকলে আবার আনলক করতে বলবে, সেটা বেছে নিন।</string>
     <plurals name="app_lock_delay_seconds">
         <item quantity="one">%d সেকেন্ড</item>
         <item quantity="other">%d সেকেন্ড</item>

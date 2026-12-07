@@ -11,7 +11,7 @@
     <string name="vault_continue">Continue</string>
     <string name="vault_retry">Try again</string>
     <string name="vault_needs_network">Internet needed</string>
-    <string name="vault_needs_network_hint">TeleNest must check your Saved Messages before opening the Vault. Connect to the internet and try again.</string>
+    <string name="vault_needs_network_hint">TeleEndless must check your Saved Messages before opening the Vault. Connect to the internet and try again.</string>
     <string name="vault_setup_title">Set up your Vault</string>
     <string name="vault_setup_intro">Everything in the Vault is locked on your phone before it goes to your Telegram Saved Messages. Nobody can read it, not even from Telegram. Choose a password you will remember.</string>
     <string name="vault_password">Password</string>
@@ -34,7 +34,7 @@
     <string name="vault_recovery_finish">I saved it, finish</string>
     <string name="vault_recovery_warn_paper">Best: write it on paper and keep the paper somewhere safe.</string>
     <string name="vault_recovery_warn_telegram">Do not send it to anyone and do not save it in Telegram.</string>
-    <string name="vault_recovery_warn_picture">The PDF and the picture can reach Google Photos, Google Drive or other backups. TeleNest Gallery backup skips them.</string>
+    <string name="vault_recovery_warn_picture">The PDF and the picture can reach Google Photos, Google Drive or other backups. TeleEndless Gallery backup skips them.</string>
     <string name="vault_setup_upload_failed">Could not save the Vault key to Telegram. Check the internet and try again.</string>
     <string name="vault_locked_title">Vault is locked</string>
     <string name="vault_locked_hint">Enter your Vault password</string>
@@ -96,7 +96,7 @@
     <string name="vault_opening">Opening…</string>
     <string name="vault_uploads">Uploads</string>
     <string name="vault_clear">Clear</string>
-    <string name="vault_keep_open">Keep TeleNest open until uploads finish</string>
+    <string name="vault_keep_open">Keep TeleEndless open until uploads finish</string>
     <string name="vault_phase_queued">Waiting</string>
     <string name="vault_phase_encrypting">Locking</string>
     <string name="vault_phase_uploading">Uploading</string>
@@ -139,19 +139,19 @@
     <string name="vault_uploads_summary">%1$d done • %2$d pending • %3$d failed</string>
     <string name="vault_no_uploads">No uploads yet</string>
     <string name="vault_recovery_save_sheet">Save PDF and picture</string>
-    <string name="vault_recovery_autosave">When you tap finish, a PDF and a picture of this code are saved on this phone (Download and Pictures, folder “TeleNest Recovery”).</string>
+    <string name="vault_recovery_autosave">When you tap finish, a PDF and a picture of this code are saved on this phone (Download and Pictures, folder “TeleEndless Recovery”).</string>
     <string name="vault_sheet_subtitle">Recovery code</string>
     <string name="vault_sheet_code_label">Your recovery code</string>
-    <string name="vault_sheet_created">Created %1$s in the TeleNest app (Vault)</string>
+    <string name="vault_sheet_created">Created %1$s in the TeleEndless app (Vault)</string>
     <string name="vault_sheet_keep_title">Keep this code safe</string>
     <string name="vault_sheet_keep_body">If you forget your Vault password, this code is the only way to get back into your Vault and your files.</string>
     <string name="vault_sheet_keys_title">Your password and this code are the keys</string>
-    <string name="vault_sheet_keys_body">Only your Vault password and this recovery code can unlock your files. If both are lost, the files can never be unlocked: not by you, not by TeleNest, not by anyone.</string>
+    <string name="vault_sheet_keys_body">Only your Vault password and this recovery code can unlock your files. If both are lost, the files can never be unlocked: not by you, not by TeleEndless, not by anyone.</string>
     <string name="vault_sheet_share_body">Do not share this code and do not save it in Telegram. Anyone who has this code and your Telegram account can open your Vault. Best: print it or write it on paper and keep it somewhere safe.</string>
-    <string name="vault_sheet_footer">TeleNest Vault · recovery sheet</string>
-    <string name="vault_sheet_saved_both">Saved: PDF in Download / TeleNest Recovery, picture in Pictures / TeleNest Recovery</string>
-    <string name="vault_sheet_saved_pdf">PDF saved in Download / TeleNest Recovery. The picture could not be saved.</string>
-    <string name="vault_sheet_saved_picture">Picture saved in Pictures / TeleNest Recovery. The PDF could not be saved.</string>
+    <string name="vault_sheet_footer">TeleEndless Vault · recovery sheet</string>
+    <string name="vault_sheet_saved_both">Saved: PDF in Download / TeleEndless Recovery, picture in Pictures / TeleEndless Recovery</string>
+    <string name="vault_sheet_saved_pdf">PDF saved in Download / TeleEndless Recovery. The picture could not be saved.</string>
+    <string name="vault_sheet_saved_picture">Picture saved in Pictures / TeleEndless Recovery. The PDF could not be saved.</string>
     <string name="vault_sheet_failed">Could not save the PDF or the picture.</string>
     <string name="vault_sheet_failed_finish">The PDF and the picture could not be saved. Write the code on paper, then tap finish again.</string>
 </resources>

@@ -11,7 +11,7 @@
     <string name="vault_continue">এগিয়ে যাও</string>
     <string name="vault_retry">আবার চেষ্টা কর</string>
     <string name="vault_needs_network">ইন্টারনেট লাগবে</string>
-    <string name="vault_needs_network_hint">ভল্ট খোলার আগে TeleNest-কে তোর Saved Messages চেক করতে হবে। ইন্টারনেট চালু করে আবার চেষ্টা কর।</string>
+    <string name="vault_needs_network_hint">ভল্ট খোলার আগে TeleEndless-কে তোর Saved Messages চেক করতে হবে। ইন্টারনেট চালু করে আবার চেষ্টা কর।</string>
     <string name="vault_setup_title">তোর ভল্ট বানা</string>
     <string name="vault_setup_intro">ভল্টের সবকিছু ফোনেই লক হয়ে তারপর তোর Telegram Saved Messages-এ যায়। কেউ পড়তে পারবে না, Telegram থেকেও না। এমন একটা password দে যেটা তোর মনে থাকবে।</string>
     <string name="vault_password">Password</string>
@@ -34,7 +34,7 @@
     <string name="vault_recovery_finish">সেভ করেছি, শেষ কর</string>
     <string name="vault_recovery_warn_paper">সবচেয়ে ভালো: কাগজে লিখে নিরাপদ জায়গায় রাখ।</string>
     <string name="vault_recovery_warn_telegram">কাউকে পাঠাস না, Telegram-এও রাখিস না।</string>
-    <string name="vault_recovery_warn_picture">PDF আর ছবি Google Photos, Google Drive বা অন্য backup-এ চলে যেতে পারে। TeleNest Gallery backup এগুলো নেয় না।</string>
+    <string name="vault_recovery_warn_picture">PDF আর ছবি Google Photos, Google Drive বা অন্য backup-এ চলে যেতে পারে। TeleEndless Gallery backup এগুলো নেয় না।</string>
     <string name="vault_setup_upload_failed">Vault key Telegram-এ সেভ করা গেল না। ইন্টারনেট চেক করে আবার চেষ্টা কর।</string>
     <string name="vault_locked_title">ভল্ট লক করা</string>
     <string name="vault_locked_hint">ভল্টের password লেখ</string>
@@ -96,7 +96,7 @@
     <string name="vault_opening">খোলা হচ্ছে…</string>
     <string name="vault_uploads">আপলোড</string>
     <string name="vault_clear">পরিষ্কার</string>
-    <string name="vault_keep_open">আপলোড শেষ না হওয়া পর্যন্ত TeleNest খোলা রাখ</string>
+    <string name="vault_keep_open">আপলোড শেষ না হওয়া পর্যন্ত TeleEndless খোলা রাখ</string>
     <string name="vault_phase_queued">অপেক্ষায়</string>
     <string name="vault_phase_encrypting">লক করা হচ্ছে</string>
     <string name="vault_phase_uploading">আপলোড হচ্ছে</string>
@@ -139,19 +139,19 @@
     <string name="vault_uploads_summary">%1$dটা শেষ • %2$dটা বাকি • %3$dটা ব্যর্থ</string>
     <string name="vault_no_uploads">এখনো কোনো আপলোড নেই</string>
     <string name="vault_recovery_save_sheet">PDF ও ছবি সেভ করুন</string>
-    <string name="vault_recovery_autosave">শেষ করার বাটনে চাপলে এই কোডের একটি PDF ও একটি ছবি এই ফোনে সেভ হবে (Download ও Pictures-এর “TeleNest Recovery” ফোল্ডারে)।</string>
+    <string name="vault_recovery_autosave">শেষ করার বাটনে চাপলে এই কোডের একটি PDF ও একটি ছবি এই ফোনে সেভ হবে (Download ও Pictures-এর “TeleEndless Recovery” ফোল্ডারে)।</string>
     <string name="vault_sheet_subtitle">রিকভারি কোড</string>
     <string name="vault_sheet_code_label">আপনার রিকভারি কোড</string>
-    <string name="vault_sheet_created">তৈরি: %1$s, TeleNest অ্যাপের Vault থেকে</string>
+    <string name="vault_sheet_created">তৈরি: %1$s, TeleEndless অ্যাপের Vault থেকে</string>
     <string name="vault_sheet_keep_title">এই কোডটি নিরাপদে রাখুন</string>
     <string name="vault_sheet_keep_body">Vault-এর password ভুলে গেলে Vault আর আপনার ফাইলগুলো ফেরত পাওয়ার একমাত্র উপায় এই কোড।</string>
     <string name="vault_sheet_keys_title">Password আর এই কোডই চাবি</string>
-    <string name="vault_sheet_keys_body">শুধু আপনার Vault password আর এই রিকভারি কোড দিয়েই ফাইলগুলো খোলা যায়। দুটোই হারিয়ে গেলে ফাইলগুলো আর কখনো খোলা যাবে না: আপনি, TeleNest বা অন্য কেউই পারবে না।</string>
+    <string name="vault_sheet_keys_body">শুধু আপনার Vault password আর এই রিকভারি কোড দিয়েই ফাইলগুলো খোলা যায়। দুটোই হারিয়ে গেলে ফাইলগুলো আর কখনো খোলা যাবে না: আপনি, TeleEndless বা অন্য কেউই পারবে না।</string>
     <string name="vault_sheet_share_body">কোডটি কাউকে দেবেন না, Telegram-এও রাখবেন না। এই কোড আর আপনার Telegram account যার হাতে থাকবে, সে আপনার Vault খুলতে পারবে। সবচেয়ে ভালো: প্রিন্ট করে বা কাগজে লিখে নিরাপদ জায়গায় রাখুন।</string>
-    <string name="vault_sheet_footer">TeleNest Vault · রিকভারি শিট</string>
-    <string name="vault_sheet_saved_both">সেভ হয়েছে: PDF আছে Download / TeleNest Recovery-তে, ছবি আছে Pictures / TeleNest Recovery-তে</string>
-    <string name="vault_sheet_saved_pdf">PDF সেভ হয়েছে Download / TeleNest Recovery-তে। ছবিটি সেভ করা যায়নি।</string>
-    <string name="vault_sheet_saved_picture">ছবি সেভ হয়েছে Pictures / TeleNest Recovery-তে। PDF সেভ করা যায়নি।</string>
+    <string name="vault_sheet_footer">TeleEndless Vault · রিকভারি শিট</string>
+    <string name="vault_sheet_saved_both">সেভ হয়েছে: PDF আছে Download / TeleEndless Recovery-তে, ছবি আছে Pictures / TeleEndless Recovery-তে</string>
+    <string name="vault_sheet_saved_pdf">PDF সেভ হয়েছে Download / TeleEndless Recovery-তে। ছবিটি সেভ করা যায়নি।</string>
+    <string name="vault_sheet_saved_picture">ছবি সেভ হয়েছে Pictures / TeleEndless Recovery-তে। PDF সেভ করা যায়নি।</string>
     <string name="vault_sheet_failed">PDF বা ছবি কোনোটাই সেভ করা যায়নি।</string>
     <string name="vault_sheet_failed_finish">PDF আর ছবি সেভ করা যায়নি। কোডটি কাগজে লিখে নিন, তারপর আবার শেষ করার বাটনে চাপুন।</string>
 </resources>

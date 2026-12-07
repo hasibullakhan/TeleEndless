@@ -23,6 +23,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "TeleNest"
+rootProject.name = "TeleEndless"
 
 include(":app")

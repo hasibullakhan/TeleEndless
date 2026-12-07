@@ -165,6 +165,13 @@ class DriveRepository @Inject constructor(
         private const val SEND_ANSWER_TIMEOUT_MS = 120_000L
         /** How long a permanent delete waits for Telegram before it counts as not done. */
         private const val DELETE_ANSWER_TIMEOUT_MS = 60_000L
+        /**
+         * Descriptions of new folder channels. They keep the old name "TeleNest" in brackets because
+         * app versions before the rename (3.13.1 and older) only list channels whose description
+         * contains "TeleNest" or "TeleDrive"; without it those phones would hide new folders.
+         */
+        private const val DRIVE_FOLDER_DESCRIPTION = "TeleEndless Folder (TeleNest)"
+        private const val SECURE_FOLDER_DESCRIPTION = "TeleEndless Secure Folder (TeleNest)"
     }
 
     private fun schedulePathUpdatesFlush() {
@@ -2416,7 +2423,11 @@ class DriveRepository @Inject constructor(
     private fun isAppFolderChat(chatId: Long, description: String?): Boolean {
         if (currentManifest.secureFolderChatIds.contains(chatId)) return true
         val desc = description.orEmpty()
-        if (desc.contains("TeleNest", ignoreCase = true) || desc.contains("TeleDrive", ignoreCase = true)) return true
+        // "TeleNest" and "TeleDrive" stay forever: every folder made before the rename carries them.
+        if (desc.contains("TeleEndless", ignoreCase = true) ||
+            desc.contains("TeleNest", ignoreCase = true) ||
+            desc.contains("TeleDrive", ignoreCase = true)
+        ) return true
         if (currentManifest.trashedFolderIds.containsKey(chatId.toString())) return true
         val id = chatId.toString()
         return currentManifest.virtualFolders.values.any { it.parentId == id }
@@ -2580,7 +2591,7 @@ class DriveRepository @Inject constructor(
     }
 
     fun createFolder(name: String) {
-        telegramClient.send(TdApi.CreateNewSupergroupChat(name, false, true, "TeleNest Folder", null, 0, false)) { result ->
+        telegramClient.send(TdApi.CreateNewSupergroupChat(name, false, true, DRIVE_FOLDER_DESCRIPTION, null, 0, false)) { result ->
             if (result is TdApi.Chat) fetchFiles()
         }
     }
@@ -2648,7 +2659,7 @@ class DriveRepository @Inject constructor(
                 }
             }
         } else {
-            telegramClient.send(TdApi.CreateNewSupergroupChat(trimmed, false, true, "TeleNest Folder", null, 0, false)) { result ->
+            telegramClient.send(TdApi.CreateNewSupergroupChat(trimmed, false, true, DRIVE_FOLDER_DESCRIPTION, null, 0, false)) { result ->
                 if (result is TdApi.Chat) {
                     scope.launch {
                         driveDao.insertItems(
@@ -2687,7 +2698,7 @@ class DriveRepository @Inject constructor(
     }
 
     fun createSecureFolder(name: String) {
-        telegramClient.send(TdApi.CreateNewSupergroupChat(name, false, false, "TeleNest Secure Folder", null, 0, false)) { result ->
+        telegramClient.send(TdApi.CreateNewSupergroupChat(name, false, false, SECURE_FOLDER_DESCRIPTION, null, 0, false)) { result ->
             if (result is TdApi.Chat) {
                 val updatedSecureIds = currentManifest.secureFolderChatIds.toMutableSet()
                 updatedSecureIds.add(result.id)

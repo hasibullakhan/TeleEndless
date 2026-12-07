@@ -784,7 +784,7 @@ fun HomeContent(
             title = { Text("Delete Forever?") },
             text = {
                 Text(
-                    "Selected item(s) will be permanently deleted from Telegram and TeleNest immediately. This action cannot be undone."
+                    "Selected item(s) will be permanently deleted from Telegram and TeleEndless immediately. This action cannot be undone."
                 )
             },
             confirmButton = {
@@ -1075,7 +1075,7 @@ fun HomeContent(
                                 }
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "100% original quality, exact file size & metadata preserved. Viewable in TeleNest & Telegram.",
+                                    text = "100% original quality, exact file size & metadata preserved. Viewable in TeleEndless & Telegram.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1124,7 +1124,7 @@ fun HomeContent(
                                 }
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "100% original quality preserved with zero quality or data loss. Locked with AES-256 before upload, hidden from Telegram, and opens automatically only inside TeleNest.",
+                                    text = "100% original quality preserved with zero quality or data loss. Locked with AES-256 before upload, hidden from Telegram, and opens automatically only inside TeleEndless.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1536,7 +1536,7 @@ fun HomeContent(
                         .statusBarsPadding()
                         .padding(vertical = 12.dp)
                 ) {
-                    // Google Drive-style Brand Header with TeleNest Cloud Logo
+                    // Google Drive-style Brand Header with the TeleEndless Cloud Logo
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -1564,14 +1564,18 @@ fun HomeContent(
                             style = MaterialTheme.typography.headlineSmall.copy(
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
-                            )
+                            ),
+                            maxLines = 1,
+                            softWrap = false
                         )
                         Text(
-                            text = "Nest",
+                            text = "Endless",
                             style = MaterialTheme.typography.headlineSmall.copy(
                                 fontWeight = FontWeight.Normal,
                                 color = MaterialTheme.colorScheme.onSurface
-                            )
+                            ),
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 
@@ -2559,7 +2563,7 @@ fun HomeContent(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "Saved inside TeleNest offline storage • Available anytime without internet",
+                                    text = "Saved inside TeleEndless offline storage • Available anytime without internet",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

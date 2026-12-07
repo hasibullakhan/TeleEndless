@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="welcome_title">Welcome to TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="welcome_title">Welcome to TeleEndless</string>
     <string name="auto_backup">Auto Backup</string>
     <string name="backup_settings">Backup Settings</string>
     <string name="backup_description">Automatically upload new photos and videos to Telegram.</string>
     <string name="last_backup">Last backup: %s</string>
     <string name="backup_now">Backup Now</string>
-    <string name="biometric_login_title">Biometric login for TeleNest</string>
-    <string name="search_placeholder">Search in TeleNest...</string>
+    <string name="biometric_login_title">Biometric login for TeleEndless</string>
+    <string name="search_placeholder">Search in TeleEndless...</string>
     <string name="total_used">Total used: %s</string>
     <string name="drive_empty">Drive is empty</string>
     <string name="no_results">No results found</string>
@@ -93,9 +93,9 @@
     <string name="no_folders_found">No other folders found.</string>
     <string name="selected_count">%d selected</string>
     <string name="starting_downloads">Starting %d downloads</string>
-    <string name="search_teledrive">Search in TeleNest</string>
-    <string name="search_telenest">Search in TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
+    <string name="search_teledrive">Search in TeleEndless</string>
+    <string name="search_telenest">Search in TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
     <string name="refreshing">Refreshing...</string>
     <string name="sort_name">Name</string>
     <string name="sort_date">Date</string>
@@ -237,13 +237,14 @@
     <string name="changelog_v130"><b>Version 1.3.0</b>\n• Secure Folder system with AES-256 local encryption\n• Biometric and Master Password protection\n• Dedicated full-screen Secure Storage view\n• Recursive folder deletion (cleans children recursively)\n• Virtual folder system for organization\n• File and folder sharing with users</string>
     <string name="changelog_v120"><b>Version 1.2.0</b>\n• Support for files over 2GB (Auto-Split)\n• Persistent transfer manager (resumes after restart)\n• Improved folder discovery in root directory\n• Added Version History in settings</string>
     <string name="changelog_v110"><b>Version 1.1.0</b>\n• Cloud Storage Analysis tool\n• Advanced Local Cache management\n• Support for archived Telegram channels\n• Optimized PDF rendering and stability</string>
-    <string name="changelog_v100"><b>Version 1.0.0</b>\n• Initial release of TeleNest Android\n• Professional file management (Upload, Download, etc.)\n• Automatic background backup for media folders</string>
+    <string name="changelog_v100"><b>Version 1.0.0</b>\n• Initial release of TeleEndless Android\n• Professional file management (Upload, Download, etc.)\n• Automatic background backup for media folders</string>
     <string name="official_website">Official Website</string>
     <string name="github_and_issues">GitHub &amp; Issues</string>
+    <string name="contact_email_row">Contact us by email</string>
     <string name="creator">Creator</string>
     <string name="license">License</string>
     <string name="mit_license">MIT License</string>
-    <string name="mit_license_text">TeleNest — Unlimited Cloud Drive Powered by Telegram\nDeveloped &amp; Maintained by Hasibulla Khan\nOfficial Website: https://telenest.cloud/\nGitHub Repository: https://github.com/hasibullakhan/TeleNest\n\nMIT License\nCopyright &#169; 2026 Hasibulla Khan\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</string>
+    <string name="mit_license_text">TeleEndless — Unlimited Cloud Drive Powered by Telegram\nDeveloped &amp; Maintained by Hasibulla Khan\nOfficial Website: https://teleendless.com/\nGitHub Repository: https://github.com/hasibullakhan/TeleEndless\nContact: contact@teleendless.com\n\nMIT License\nCopyright &#169; 2026 Hasibulla Khan\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\nThe MIT License covers the source code only. The TeleEndless name, logo and domains are not licensed under it (see TRADEMARK.md in the repository).</string>
 
     <string name="metadata_backup">Metadata Backup</string>
     <string name="metadata_backup_desc">Export or import virtual folder structure (JSON)</string>
@@ -415,14 +416,14 @@
     <!-- App lock (phone screen lock) -->
     <string name="app_lock_title">App lock</string>
     <string name="app_lock_desc_on">On · uses your phone\'s screen lock</string>
-    <string name="app_lock_desc_off">Lock TeleNest with your fingerprint, face, PIN or pattern</string>
-    <string name="app_lock_footer">TeleNest uses the same lock as your phone, so there is no extra password to remember. It locks again after the time you choose in \"Lock again after\". Encrypted files still open automatically inside TeleNest.</string>
-    <string name="app_lock_prompt_title">Unlock TeleNest</string>
+    <string name="app_lock_desc_off">Lock TeleEndless with your fingerprint, face, PIN or pattern</string>
+    <string name="app_lock_footer">TeleEndless uses the same lock as your phone, so there is no extra password to remember. It locks again after the time you choose in \"Lock again after\". Encrypted files still open automatically inside TeleEndless.</string>
+    <string name="app_lock_prompt_title">Unlock TeleEndless</string>
     <string name="app_lock_prompt_subtitle">Use your phone\'s screen lock</string>
-    <string name="app_lock_locked_title">TeleNest is locked</string>
+    <string name="app_lock_locked_title">TeleEndless is locked</string>
     <string name="app_lock_locked_desc">Unlock with the fingerprint, face, PIN, pattern or password you use for your phone.</string>
     <string name="app_lock_unlock_button">Unlock</string>
-    <string name="app_lock_no_screen_lock">This phone has no screen lock, so TeleNest opened without one.</string>
+    <string name="app_lock_no_screen_lock">This phone has no screen lock, so TeleEndless opened without one.</string>
     <string name="app_lock_need_screen_lock_title">Set up a screen lock first</string>
     <string name="app_lock_need_screen_lock_msg">App lock uses your phone\'s own lock. Add a PIN, pattern, password or fingerprint in your phone\'s settings, then turn this on.</string>
     <string name="app_lock_confirm_enable">Turn on App lock</string>
@@ -448,7 +449,7 @@
     <string name="feedback_screenshots_label">Screenshots (%1$d)</string>
     <string name="feedback_add_screenshot">Add screenshot</string>
     <string name="feedback_remove_screenshot">Remove screenshot</string>
-    <string name="feedback_privacy_note">Only the TeleNest developer can read this. Other users never see it. Please do not include passwords, and hide private details in screenshots.</string>
+    <string name="feedback_privacy_note">Only the TeleEndless developer can read this. Other users never see it. Please do not include passwords, and hide private details in screenshots.</string>
     <string name="feedback_send">Send feedback</string>
     <string name="feedback_sending">Sending…</string>
     <string name="feedback_sent_title">Thank you!</string>
@@ -476,7 +477,7 @@
     <string name="gallery_allow_access">Allow access</string>
     <string name="gallery_open_app_settings">Open app settings</string>
     <string name="gallery_manage_access">Manage access</string>
-    <string name="gallery_original_access_explain">Allow access to photo locations so TeleNest can read your files unchanged. Without it Android removes the location from photos and nothing is uploaded. TeleNest never reads or shows locations.</string>
+    <string name="gallery_original_access_explain">Allow access to photo locations so TeleEndless can read your files unchanged. Without it Android removes the location from photos and nothing is uploaded. TeleEndless never reads or shows locations.</string>
     <string name="gallery_partial_access">Only some photos are shared</string>
     <string name="gallery_partial_access_text">You allowed access to selected photos only, so only those can be backed up. Allow all to back up everything in the chosen folders.</string>
     <string name="gallery_mode_selected">Selected folders</string>
@@ -511,7 +512,7 @@
     <string name="gallery_status_paused">Backup paused</string>
     <string name="gallery_status_paused_text">Your existing backups are still here.</string>
     <string name="gallery_status_no_permission">Permission needed</string>
-    <string name="gallery_status_no_permission_text">TeleNest can\'t see your photos and videos. Allow access to continue.</string>
+    <string name="gallery_status_no_permission_text">TeleEndless can\'t see your photos and videos. Allow access to continue.</string>
     <string name="gallery_status_original_access">Original files need permission</string>
     <string name="gallery_status_original_access_text">Allow access to photo locations so files are backed up unchanged.</string>
     <string name="gallery_status_no_folders">No folders chosen</string>
@@ -645,8 +646,8 @@
     <string name="two_step_info_title">This is not a new password</string>
     <string name="two_step_info_not_new">It is the password you already set in Telegram (Settings › Privacy and Security › Two-Step Verification).</string>
     <string name="two_step_info_why">Telegram only asks for it on accounts that have this password turned on. Accounts without one skip this step.</string>
-    <string name="two_step_info_private">TeleNest sends it only to Telegram to finish the login and never saves it.</string>
-    <string name="two_step_forgot">In the Telegram app open Settings › Privacy and Security › Two-Step Verification and tap \"Forgot password?\". TeleNest cannot see or reset it.</string>
+    <string name="two_step_info_private">TeleEndless sends it only to Telegram to finish the login and never saves it.</string>
+    <string name="two_step_forgot">In the Telegram app open Settings › Privacy and Security › Two-Step Verification and tap \"Forgot password?\". TeleEndless cannot see or reset it.</string>
     <string name="telegram_password_label">Telegram password</string>
     <string name="no_browser_found">No browser found to open the link.</string>
     <string name="two_step_page_title">Enter your Telegram password</string>

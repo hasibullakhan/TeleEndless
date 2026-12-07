@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">Bienvenido a TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">Bienvenido a TeleEndless</string>
     <string name="auto_backup">Copia automática</string>
     <string name="backup_settings">Ajustes de copia</string>
     <string name="backup_now">Hacer copia ahora</string>
-    <string name="search_placeholder">Buscar en TeleNest...</string>
-    <string name="search_teledrive">Buscar en TeleNest</string>
-    <string name="search_telenest">Buscar en TeleNest</string>
+    <string name="search_placeholder">Buscar en TeleEndless...</string>
+    <string name="search_teledrive">Buscar en TeleEndless</string>
+    <string name="search_telenest">Buscar en TeleEndless</string>
     <string name="drive_empty">La unidad está vacía</string>
     <string name="no_results">No se encontraron resultados</string>
     <string name="new_folder">Nueva carpeta</string>
@@ -79,8 +79,8 @@
     <string name="two_step_info_title">No es una contraseña nueva</string>
     <string name="two_step_info_not_new">Es la contraseña que ya configuraste en Telegram (Ajustes › Privacidad y seguridad › Verificación en dos pasos).</string>
     <string name="two_step_info_why">Telegram solo la pide en las cuentas que la tienen activada. Las cuentas sin ella se saltan este paso.</string>
-    <string name="two_step_info_private">TeleNest solo la envía a Telegram para completar el inicio de sesión y nunca la guarda.</string>
-    <string name="two_step_forgot">En la app de Telegram abre Ajustes › Privacidad y seguridad › Verificación en dos pasos y toca \"¿Olvidaste tu contraseña?\". TeleNest no puede verla ni restablecerla.</string>
+    <string name="two_step_info_private">TeleEndless solo la envía a Telegram para completar el inicio de sesión y nunca la guarda.</string>
+    <string name="two_step_forgot">En la app de Telegram abre Ajustes › Privacidad y seguridad › Verificación en dos pasos y toca \"¿Olvidaste tu contraseña?\". TeleEndless no puede verla ni restablecerla.</string>
     <string name="telegram_password_label">Contraseña de Telegram</string>
     <string name="no_browser_found">No se encontró ningún navegador para abrir el enlace.</string>
     <string name="two_step_page_title">Introduce tu contraseña de Telegram</string>

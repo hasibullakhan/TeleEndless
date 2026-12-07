@@ -362,7 +362,7 @@ class AuthRepository @Inject constructor(
                 }
             }
             is TdApi.AuthorizationStateWaitRegistration -> {
-                telegramClient.sendToSlot(slotId, TdApi.RegisterUser("TeleNest", "User", false))
+                telegramClient.sendToSlot(slotId, TdApi.RegisterUser("TeleEndless", "User", false))
             }
             is TdApi.AuthorizationStateClosed -> {
                 tdlibParamsSentBySlot.remove(slotId)

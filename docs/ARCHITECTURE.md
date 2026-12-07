@@ -1,6 +1,6 @@
-# TeleNest architecture
+# TeleEndless architecture
 
-How TeleNest is built and how its parts work together. For what the app does, read the [Feature Handbook](FEATURES.md); for the history of changes, the [Changelog](../CHANGELOG.md).
+How TeleEndless is built and how its parts work together. For what the app does, read the [Feature Handbook](FEATURES.md); for the history of changes, the [Changelog](../CHANGELOG.md).
 
 **Contents**
 1. [Design principles](#1-design-principles)
@@ -25,10 +25,10 @@ How TeleNest is built and how its parts work together. For what the app does, re
 
 | Principle | What it means in the code |
 |:--|:--|
-| **No TeleNest server** | The app talks to Telegram through TDLib (MTProto). The only other network calls are GitHub (update check) and, when the user sends feedback, a Supabase insert. |
+| **No TeleEndless server** | The app talks to Telegram through TDLib (MTProto). The only other network calls are GitHub (update check) and, when the user sends feedback, a Supabase insert. |
 | **The cloud is the source of truth** | Everything that must survive a reinstall (folders, trash, stars, Gallery state, Vault) is stored in the user's Telegram account. The phone keeps a rebuildable cache. |
 | **Never delete on a guess** | Nothing is written to, or deleted from, the cloud before the cloud copy was read completely in this run. A failed or partial read is "not known", never "empty". |
-| **Never touch the phone's files** | Gallery backup is one-way. TeleNest never deletes a photo or video on the phone. |
+| **Never touch the phone's files** | Gallery backup is one-way. TeleEndless never deletes a photo or video on the phone. |
 | **Changes carry their time** | Trash, restore, star and folder place are stored as per-item marks with the time of each change and merged field by field, so every phone ends with the same result. |
 | **Identify by content or message, never by TDLib file id** | TDLib file ids are valid for one app run only. Files are identified by (chat, message), Telegram's unique id or the SHA-256 of their bytes. |
 | **Pure logic is tested** | Rules that need no Android or Telegram code live in plain Kotlin and are covered by unit tests. |
@@ -40,7 +40,7 @@ flowchart TB
     user(["User"]) --> app
 
     subgraph phone["Android phone"]
-        app["TeleNest app"]
+        app["TeleEndless app"]
         tdlib["TDLib engine<br/>MTProto, on device"]
         store[("Local cache<br/>Room, files, Keystore")]
         app --- tdlib
@@ -52,7 +52,7 @@ flowchart TB
     app -.->|"HTTPS: only when the user sends feedback"| sb["Supabase<br/>insert-only feedback table"]
 ```
 
-TeleNest is a native client. Login, files and keys never pass through a third party.
+TeleEndless is a native client. Login, files and keys never pass through a third party.
 
 ## 3. Layers and packages
 
@@ -184,14 +184,14 @@ flowchart TB
         vk["Vault key file<br/>TNVKEY1"]
     end
     subgraph ch["Private channels"]
-        c1["Drive channel folders<br/>description contains TeleNest"]
+        c1["Drive channel folders<br/>description contains TeleEndless,<br/>TeleNest or TeleDrive"]
         c2["Optional Gallery channel<br/>description marker tngallery1"]
     end
 ```
 
 | What | Message | How it is recognised |
 |:--|:--|:--|
-| Drive file | Document in Saved Messages or a TeleNest channel | Caption is the file name or a TeleNest tag, or the file is recorded in the manifest |
+| Drive file | Document in Saved Messages or a TeleEndless channel | Caption is the file name or a TeleEndless tag, or the file is recorded in the manifest |
 | Drive manifest | Text (up to 4096 chars) or a JSON file | Prefix `#TELEDRIVE_MANIFEST`; newest wins; older manifest files are deleted on load |
 | Gallery backup | Document with caption tag `[GB:v=1;sha=..;len=..;mt=..;ds=..;...]` | `GalleryTag`; the cloud index is rebuilt from these captions |
 | Gallery state | JSON file `tn_gallery_state_<ms>.json` | Caption `#TNGALLERY_STATE` |
@@ -290,7 +290,7 @@ erDiagram
 
 The Drive combines Telegram messages into a folder tree.
 
-- **Channel folders** are private Telegram channels marked as TeleNest folders.
+- **Channel folders** are private Telegram channels marked as TeleEndless folders.
 - **Virtual folders** are entries in the manifest (`VirtualFolder`), nested to any depth; each file has a *place* (its virtual folder).
 - **Secure folders** are listed in `secureFolderChatIds` in the manifest.
 - Files over 2 GB are split into parts and joined on download (`SplitFileMaster`).
@@ -363,7 +363,7 @@ flowchart TD
 Key rules:
 
 - **Same bytes are never uploaded twice.** The check is by SHA-256 and length, on the index and (before every upload) on a Telegram search, so a reinstall only records existing backups.
-- **Original bytes:** `setRequireOriginal` plus `ACCESS_MEDIA_LOCATION`; GPS is never read by TeleNest.
+- **Original bytes:** `setRequireOriginal` plus `ACCESS_MEDIA_LOCATION`; GPS is never read by TeleEndless.
 - **Network and power rules** (Wi-Fi, mobile, both, charging) are checked on the real transport and abort a running send when they break.
 - **Telegram "retry after"** up to 5 minutes is waited out inside the pass; longer waits postpone that file.
 - **Delete in the Gallery** = 30-day Gallery trash (hidden at once, cloud copies deleted after 30 days). Phone files are never deleted. The trash, items deleted for good, "Back up again" and **favourites** are kept in the cloud state file (section 8).
@@ -441,7 +441,7 @@ Cloud is the source of truth (`VaultCloud.scan`). The Vault keeps an encrypted i
 
 ## 9. One state on every phone: item marks
 
-Per item, TeleNest stores *what the user did and when* instead of only the current state.
+Per item, TeleEndless stores *what the user did and when* instead of only the current state.
 
 ```text
 ItemMarks:  tr  trashed at        un  restored at      st  starred at       us  unstarred at
@@ -530,7 +530,7 @@ stateDiagram-v2
 | `INTERNET`, `ACCESS_NETWORK_STATE` | Telegram, update check, feedback; network rules for backups |
 | `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO`, `READ_MEDIA_VISUAL_USER_SELECTED` | Gallery backup and picking files (Android 13+; a partial "selected photos" grant is respected) |
 | `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE` (up to Android 12) | Same on older Android, and saving downloads |
-| `ACCESS_MEDIA_LOCATION` | Read original files including their embedded location, so the backup is byte-exact. TeleNest never reads GPS itself |
+| `ACCESS_MEDIA_LOCATION` | Read original files including their embedded location, so the backup is byte-exact. TeleEndless never reads GPS itself |
 | `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC` | Transfer and backup notifications |
 | `CAMERA` | Drive camera button, Vault intruder photo |
 | `REQUEST_INSTALL_PACKAGES` | Install an update downloaded from GitHub |
@@ -592,7 +592,7 @@ flowchart TB
     merge --> chg{"app/build.gradle.kts changed?"}
     chg -->|"no"| done["No release"]
     chg -->|"yes"| rel["Build & Release APK<br/>signed with secrets from GitHub Actions"]
-    rel --> gr["GitHub Release vX.Y.Z<br/>notes from CHANGELOG.md, TeleNest-vX.Y.Z.apk"]
+    rel --> gr["GitHub Release vX.Y.Z<br/>notes from CHANGELOG.md, TeleEndless-vX.Y.Z.apk"]
     gr --> app["Installed apps read releases/latest<br/>and offer Update Now"]
 ```
 

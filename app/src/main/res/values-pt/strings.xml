@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">Bem-vindo ao TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">Bem-vindo ao TeleEndless</string>
     <string name="auto_backup">Backup automático</string>
     <string name="backup_settings">Configurações de backup</string>
     <string name="backup_now">Fazer backup agora</string>
-    <string name="search_placeholder">Pesquisar no TeleNest...</string>
-    <string name="search_teledrive">Pesquisar no TeleNest</string>
-    <string name="search_telenest">Pesquisar no TeleNest</string>
+    <string name="search_placeholder">Pesquisar no TeleEndless...</string>
+    <string name="search_teledrive">Pesquisar no TeleEndless</string>
+    <string name="search_telenest">Pesquisar no TeleEndless</string>
     <string name="drive_empty">O Drive está vazio</string>
     <string name="no_results">Nenhum resultado encontrado</string>
     <string name="new_folder">Nova pasta</string>
@@ -79,8 +79,8 @@
     <string name="two_step_info_title">Não é uma senha nova</string>
     <string name="two_step_info_not_new">É a senha que você já definiu no Telegram (Configurações › Privacidade e Segurança › Verificação em Duas Etapas).</string>
     <string name="two_step_info_why">O Telegram só pede essa senha em contas que a ativaram. Contas sem ela pulam esta etapa.</string>
-    <string name="two_step_info_private">O TeleNest a envia apenas ao Telegram para concluir o login e nunca a salva.</string>
-    <string name="two_step_forgot">No app do Telegram abra Configurações › Privacidade e Segurança › Verificação em Duas Etapas e toque em \"Esqueceu a senha?\". O TeleNest não pode vê-la nem redefini-la.</string>
+    <string name="two_step_info_private">O TeleEndless a envia apenas ao Telegram para concluir o login e nunca a salva.</string>
+    <string name="two_step_forgot">No app do Telegram abra Configurações › Privacidade e Segurança › Verificação em Duas Etapas e toque em \"Esqueceu a senha?\". O TeleEndless não pode vê-la nem redefini-la.</string>
     <string name="telegram_password_label">Senha do Telegram</string>
     <string name="no_browser_found">Nenhum navegador encontrado para abrir o link.</string>
     <string name="two_step_page_title">Digite sua senha do Telegram</string>

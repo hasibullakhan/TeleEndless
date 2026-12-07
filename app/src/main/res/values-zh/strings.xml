@@ -1,15 +1,15 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">欢迎使用 TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">欢迎使用 TeleEndless</string>
     <string name="auto_backup">自动备份</string>
     <string name="backup_settings">备份设置</string>
     <string name="backup_description">自动将新照片和视频上传到 Telegram。</string>
     <string name="last_backup">上次备份：%s</string>
     <string name="backup_now">立即备份</string>
-    <string name="search_placeholder">在 TeleNest 中搜索...</string>
-    <string name="search_teledrive">在 TeleNest 中搜索</string>
-    <string name="search_telenest">在 TeleNest 中搜索</string>
+    <string name="search_placeholder">在 TeleEndless 中搜索...</string>
+    <string name="search_teledrive">在 TeleEndless 中搜索</string>
+    <string name="search_telenest">在 TeleEndless 中搜索</string>
     <string name="total_used">已用总计：%s</string>
     <string name="drive_empty">云盘为空</string>
     <string name="no_results">未找到结果</string>
@@ -85,8 +85,8 @@
     <string name="two_step_info_title">这不是新密码</string>
     <string name="two_step_info_not_new">就是你之前在 Telegram 中设置的密码（设置 › 隐私与安全 › 两步验证）。</string>
     <string name="two_step_info_why">只有开启了此密码的账号，Telegram 才会要求输入。没有设置的账号会跳过这一步。</string>
-    <string name="two_step_info_private">TeleNest 只把它发送给 Telegram 来完成登录，绝不会保存。</string>
-    <string name="two_step_forgot">在 Telegram 应用中打开 设置 › 隐私与安全 › 两步验证，点击 \"忘记密码？\"。TeleNest 无法查看或重置它。</string>
+    <string name="two_step_info_private">TeleEndless 只把它发送给 Telegram 来完成登录，绝不会保存。</string>
+    <string name="two_step_forgot">在 Telegram 应用中打开 设置 › 隐私与安全 › 两步验证，点击 \"忘记密码？\"。TeleEndless 无法查看或重置它。</string>
     <string name="telegram_password_label">Telegram 密码</string>
     <string name="no_browser_found">未找到可打开链接的浏览器。</string>
     <string name="two_step_page_title">输入你的 Telegram 密码</string>
