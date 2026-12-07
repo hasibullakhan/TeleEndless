@@ -272,4 +272,5 @@ Telegram API credentials are built in for normal use; developers can also get th
 ## 📄 License
 
 [MIT License](LICENSE) · Copyright © 2026 Hasibulla Khan.
+The code is open source. The **TeleNest name, logo and domains are not** part of the license: if you fork the app, give it your own name, logo and `applicationId`. See the [name and logo policy](TRADEMARK.md). Official downloads: [telenest.cloud](https://telenest.cloud) and [GitHub Releases](https://github.com/hasibullakhan/TeleNest/releases) only.
 Fonts: Inter and Plus Jakarta Sans under the SIL Open Font License (see [`licenses/`](licenses)).
