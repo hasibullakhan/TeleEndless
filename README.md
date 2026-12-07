@@ -43,7 +43,16 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 
 ---
 
-## 🆕 What's new in 3.11.0
+## 🆕 What's new in 3.13.0
+
+- **Sharp previews:** photos, videos and PDF files show a clear preview in Home, Starred, recent files and the Gallery. Videos need only a few MB, never the whole file.
+- **Cache keeps itself inside your limit:** the oldest cached files go first, previews stay. No more "cache full" popup.
+- **Faster folders and a calmer start-up:** opening and leaving folders is quicker, and a clean start screen replaces the login-page flash.
+- **Easier login:** a login tutorial inside the app (11 languages) and clearer pages for the API ID, API Hash and Telegram password.
+
+Full list for every version: [CHANGELOG.md](CHANGELOG.md).
+
+## What's new in 3.11.0
 
 - **Everything comes back after a reinstall or on a new phone:** Drive folders, which file is in which folder, the Drive trash, stars, secure folders, the Gallery trash, photos deleted for good and Gallery favourites are all kept in your Telegram cloud (Saved Messages) with the time of each change. Every phone signed in to the account shows the same state.
 - **Gallery favourites:** a star button in the Gallery opens your Favourites. Star photos and videos in the viewer or select several and star them at once. Drive also stars several selected items at once.
@@ -70,11 +79,11 @@ Storage is whatever your Telegram account gives you: Telegram does not charge fo
 
 1. Open the [latest release](https://github.com/hasibullakhan/TeleNest/releases/latest) and download `TeleNest-vX.Y.Z.apk`.
 2. Open the file on your phone and allow "Install unknown apps" for your browser or file manager when Android asks.
-3. Sign in with your phone number and the code Telegram sends you (2-step verification passwords are supported).
+3. Sign in with your phone number and the code Telegram sends you (2-step verification passwords are supported). Telegram requires every app to use its own free **API ID and API Hash**, which you create once at [my.telegram.org](https://my.telegram.org). The [login guide](https://tutorial.hasibulla.live/) shows every step with pictures.
 
 **Updates:** TeleNest checks GitHub for a newer release when it starts and offers **Update Now**. Updates install over the existing app; your sign-in and files stay.
 
-> Requirements: Android 7.0 (API 24) or newer, 64-bit (`arm64-v8a`) phone.
+> Requirements: Android 7.0 (API 24) or newer, 64-bit phone (`arm64-v8a` or `x86_64`).
 
 ---
 
