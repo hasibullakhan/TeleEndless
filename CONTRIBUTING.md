@@ -20,4 +20,5 @@ See the "Build from source" section in the [README](README.md). Briefly: Android
 - Do not change the application id `com.awd.teledrive`: it would become a different app.
 - User-facing text goes in `res/values/` and, when you can, `res/values-bn/` (English and Bengali) like the existing strings.
 - **Releases are made by the maintainer.** Changing `versionName` / `versionCode` in `app/build.gradle.kts` on `main` publishes a release, so please leave those lines alone in pull requests.
+- The name and logo are not part of the MIT license: see the [name and logo policy](TRADEMARK.md). Forks must use their own name, logo and application id.
 - Security problems: see [SECURITY.md](SECURITY.md).
