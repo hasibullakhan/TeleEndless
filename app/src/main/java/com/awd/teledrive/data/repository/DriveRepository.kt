@@ -78,8 +78,8 @@ class DriveRepository @Inject constructor(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     /** Bumped whenever the manifest changes, so the shared drive index (folder trash/moves) follows it. */
     private val _manifestVersion = MutableStateFlow(0L)
-    /** One fixed lock for every manifest change. Locking the manifest object itself (as before) did not work: each change replaces that object, so two writers could run at once and one change was lost. */
-    private val manifestLock = Any()
+    // Every manifest change locks `manifestLock` (declared below), never the manifest object itself:
+    // each change replaces that object, so locking it let two writers run at once and lose a change.
     @Volatile
     private var currentManifest = TeleDriveManifest(updatedAt = 0L)
         set(value) {
