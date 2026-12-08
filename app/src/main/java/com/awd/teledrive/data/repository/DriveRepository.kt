@@ -173,6 +173,9 @@ class DriveRepository @Inject constructor(
         private const val SEND_ANSWER_TIMEOUT_MS = 120_000L
         private const val SPLIT_PART_RETRIES = 3
         private const val SPLIT_RETRY_DELAY_MS = 30_000L
+        /** A part download that has not moved for this long is started again. */
+        private const val PART_STALL_MS = 3 * 60_000L
+        private const val PART_DOWNLOAD_TRIES = 3
         /** How long a move/copy waits for Telegram to confirm the new message before it leaves the original alone. */
         private const val MOVE_CONFIRM_TIMEOUT_MS = 180_000L
         /** A folder move reads at most this many pages of 100 messages (100,000 messages). */
@@ -222,6 +225,10 @@ class DriveRepository @Inject constructor(
             purgeExpiredTrashItems()
         }
         scope.launch {
+            // Unfinished big uploads show as "paused" (not as broken files) until they continue.
+            runCatching { splitJobStore.loadAll() }.getOrDefault(emptyList()).forEach {
+                if (it.groupId !in _splitStatus.value) setSplitStatus(it.groupId, SplitUploadStatus(it.doneIds.size, it.partCount, it.totalSize, false))
+            }
             // Once the account is ready (Saved Messages known), unfinished big uploads continue.
             _savedMessagesChatIdFlow.collect { id -> if (id != 0L) resumeSplitUploads() }
         }
@@ -1415,23 +1422,40 @@ class DriveRepository @Inject constructor(
         if (sent is TdApi.Error) Log.e("DriveRepo", "Manifest file upload failed: ${sent.message}")
     }
 
-    /** The size of the whole file: a big file in parts shows one size, never the size of its first part. */
-    private fun logicalFileSize(entity: DriveItemEntity): Long {
-        val group = entity.splitGroupId ?: return entity.size
-        currentManifest.splitFileMasters[group]?.totalSize?.takeIf { it > 0L }?.let { return it }
-        _splitStatus.value[group]?.totalSize?.takeIf { it > 0L }?.let { return it }
-        return entity.size * entity.totalParts.coerceAtLeast(1)
+    /** The parts of every big file in the database (rebuilt by every flow that reads all files). */
+    @Volatile
+    private var latestSplitIndex: SplitGroupIndex = SplitGroupIndex.EMPTY
+
+    private fun buildSplitIndex(files: List<DriveItemEntity>): SplitGroupIndex {
+        val parts = files.mapNotNull { f ->
+            val g = f.splitGroupId ?: return@mapNotNull null
+            SplitGroupIndex.Part(f.parentChatId, g, f.partIndex, f.totalParts, f.size)
+        }
+        return SplitGroupIndex.build(parts).also { latestSplitIndex = it }
     }
 
-    private fun computeLogicalSize(files: List<DriveItemEntity>): Long {
+    private fun splitInfo(entity: DriveItemEntity, index: SplitGroupIndex = latestSplitIndex): SplitGroupIndex.Info? {
+        val group = entity.splitGroupId ?: return null
+        if (entity.totalParts <= 1) return null
+        return index.info(
+            entity.parentChatId, group, entity.totalParts, entity.size,
+            currentManifest.splitFileMasters[group]?.totalSize,
+            _splitStatus.value[group]?.totalSize
+        )
+    }
+
+    /** The size of the whole file: a big file in parts shows one size, never the size of its first part. */
+    private fun logicalFileSize(entity: DriveItemEntity, index: SplitGroupIndex = latestSplitIndex): Long =
+        splitInfo(entity, index)?.size ?: entity.size
+
+    private fun computeLogicalSize(files: List<DriveItemEntity>, index: SplitGroupIndex = latestSplitIndex): Long {
         var total = 0L
         val seenGroups = mutableSetOf<String>()
         files.forEach { file ->
             if (file.splitGroupId == null) {
                 total += file.size
-            } else if (seenGroups.add(file.splitGroupId)) {
-                val master = currentManifest.splitFileMasters[file.splitGroupId]
-                total += master?.totalSize ?: (file.size * file.totalParts)
+            } else if (seenGroups.add(file.parentChatId.toString() + "|" + file.splitGroupId)) {
+                total += logicalFileSize(file, index)
             }
         }
         return total
@@ -1466,7 +1490,8 @@ class DriveRepository @Inject constructor(
 
     private inner class FolderStatsIndex(
         allFiles: List<DriveItemEntity>,
-        allFolders: List<DriveItemEntity>
+        allFolders: List<DriveItemEntity>,
+        val splits: SplitGroupIndex = latestSplitIndex
     ) {
         private val filesByVirtualParent: Map<String, List<DriveItemEntity>> =
             allFiles.groupBy { it.virtualParentId ?: "0" }
@@ -1510,9 +1535,8 @@ class DriveRepository @Inject constructor(
                     count++
                     if (file.splitGroupId == null) {
                         total += file.size
-                    } else if (seenGroups.add(file.splitGroupId)) {
-                        val master = currentManifest.splitFileMasters[file.splitGroupId]
-                        total += master?.totalSize ?: (file.size * file.totalParts)
+                    } else if (seenGroups.add(file.parentChatId.toString() + "|" + file.splitGroupId)) {
+                        total += logicalFileSize(file, splits)
                     }
                 }
             }
@@ -1524,7 +1548,7 @@ class DriveRepository @Inject constructor(
         fun getPhysicalStats(chatId: Long): Pair<Int, Long> {
             chatStatsCache[chatId]?.let { return it }
             val files = filesByChatId[chatId].orEmpty()
-            val res = files.size to computeLogicalSize(files)
+            val res = files.size to computeLogicalSize(files, splits)
             chatStatsCache[chatId] = res
             return res
         }
@@ -1581,19 +1605,23 @@ class DriveRepository @Inject constructor(
                 isOffline = entity.isOffline
             )
         } else {
+            val splits = statsIndex?.splits ?: latestSplitIndex
+            val split = splitInfo(entity, splits)
+            val size = split?.size ?: entity.size
             val validOfflinePath = if (entity.isOffline && !entity.offlinePath.isNullOrEmpty()) {
-                entity.offlinePath.takeIf { isOfflineFilePresentCached(it) }
+                // A big file counts as on the phone only as one joined copy, never as its first part.
+                entity.offlinePath.takeIf { isOfflineFilePresentCached(it) && (split == null || File(it).length() == size) }
             } else null
             DriveItem.File(
                 id = entity.id,
                 parentChatId = entity.parentChatId,
                 name = entity.name,
-                size = logicalFileSize(entity),
+                size = size,
                 mimeType = entity.mimeType,
                 telegramFileId = entity.telegramFileId,
                 thumbnailPath = entity.thumbnailPath,
                 // A cached copy may have been removed by the cache limit (CacheJanitor): never show it as on the phone.
-                localPath = validOfflinePath ?: entity.localPath?.takeIf { it.isNotEmpty() && isOfflineFilePresentCached(it) },
+                localPath = validOfflinePath ?: entity.localPath?.takeIf { split == null && it.isNotEmpty() && isOfflineFilePresentCached(it) },
                 isStarred = entity.isStarred,
                 remoteUniqueId = entity.remoteUniqueId ?: "",
                 splitGroupId = entity.splitGroupId,
@@ -1606,7 +1634,9 @@ class DriveRepository @Inject constructor(
                 isOffline = entity.isOffline && validOfflinePath != null,
                 offlinePath = validOfflinePath,
                 splitUploadDone = entity.splitGroupId?.let { _splitStatus.value[it]?.done } ?: -1,
-                splitInterrupted = entity.splitGroupId?.let { _splitStatus.value[it]?.let { st -> !st.running } } ?: false
+                splitInterrupted = entity.splitGroupId?.let { _splitStatus.value[it]?.let { st -> !st.running } } ?: false,
+                splitIncomplete = split?.incomplete == true,
+                splitPartsPresent = split?.partsPresent ?: 0
             )
         }
     }
@@ -1687,7 +1717,7 @@ class DriveRepository @Inject constructor(
             val uniqueFiles = allFiles
                 .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(uniqueFiles, uniqueFolders)
+            val statsIndex = FolderStatsIndex(uniqueFiles, uniqueFolders, buildSplitIndex(allFiles))
             uniqueFolders.mapNotNull { entity ->
                 mapEntityToDriveItem(entity, uniqueFiles, uniqueFolders, statsIndex) as? DriveItem.Folder
             }
@@ -1704,22 +1734,25 @@ class DriveRepository @Inject constructor(
             val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
             val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
                 .associateBy { it.virtualId!! }
+            val splits = buildSplitIndex(entities)
             entities
                 .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { "${it.parentChatId}_${it.id}" }
                 .map { entity ->
+                    val split = splitInfo(entity, splits)
+                    val size = split?.size ?: entity.size
                     val validOfflinePath = if (entity.isOffline && !entity.offlinePath.isNullOrEmpty()) {
-                        entity.offlinePath.takeIf { isOfflineFilePresentCached(it) }
+                        entity.offlinePath.takeIf { isOfflineFilePresentCached(it) && (split == null || File(it).length() == size) }
                     } else null
                     DriveItem.File(
                         entity.id,
                         entity.parentChatId,
                         entity.name,
-                        logicalFileSize(entity),
+                        size,
                         entity.mimeType,
                         entity.telegramFileId,
                         entity.thumbnailPath,
-                        validOfflinePath ?: entity.localPath,
+                        validOfflinePath ?: entity.localPath?.takeIf { split == null },
                         entity.isStarred,
                         entity.remoteUniqueId ?: "",
                         entity.splitGroupId,
@@ -1732,7 +1765,9 @@ class DriveRepository @Inject constructor(
                         entity.isOffline && validOfflinePath != null,
                         validOfflinePath,
                         entity.splitGroupId?.let { _splitStatus.value[it]?.done } ?: -1,
-                        entity.splitGroupId?.let { _splitStatus.value[it]?.let { st -> !st.running } } ?: false
+                        entity.splitGroupId?.let { _splitStatus.value[it]?.let { st -> !st.running } } ?: false,
+                        split?.incomplete == true,
+                        split?.partsPresent ?: 0
                     )
                 }
         }.debounce(40).distinctUntilChanged().flowOn(Dispatchers.Default)
@@ -1752,7 +1787,7 @@ class DriveRepository @Inject constructor(
             val activeFiles = allFiles
                 .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(activeFiles, activeFolders)
+            val statsIndex = FolderStatsIndex(activeFiles, activeFolders, buildSplitIndex(allFiles))
             entities
                 .filter { (it.isFolder || it.partIndex == 0) && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { if (it.isFolder && it.isVirtual) "vf_${it.virtualId}" else "${it.parentChatId}_${it.id}" }
@@ -1772,7 +1807,7 @@ class DriveRepository @Inject constructor(
             val uniqueAllFiles = allFiles
                 .filter { it.partIndex == 0 }
                 .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(uniqueAllFiles, allFolders)
+            val statsIndex = FolderStatsIndex(uniqueAllFiles, allFolders, buildSplitIndex(allFiles))
             entities
                 .filter { entity ->
                     if (entity.isFolder) {
@@ -1807,7 +1842,7 @@ class DriveRepository @Inject constructor(
             val activeFiles = allFiles
                 .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(activeFiles, activeFolders)
+            val statsIndex = FolderStatsIndex(activeFiles, activeFolders, buildSplitIndex(allFiles))
             entities
                 .filter { (it.isFolder || it.partIndex == 0) && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { if (it.isFolder && it.isVirtual) "vf_${it.virtualId}" else "${it.parentChatId}_${it.id}" }
@@ -1860,7 +1895,7 @@ class DriveRepository @Inject constructor(
             val uniqueAllFiles = allFiles
                 .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
                 .distinctBy { "${it.parentChatId}_${it.id}" }
-            DriveIndex(allFoldersById, allVirtualFoldersById, uniqueAllFolders, uniqueAllFiles, FolderStatsIndex(uniqueAllFiles, uniqueAllFolders))
+            DriveIndex(allFoldersById, allVirtualFoldersById, uniqueAllFolders, uniqueAllFiles, FolderStatsIndex(uniqueAllFiles, uniqueAllFolders, buildSplitIndex(allFiles)))
         }
             .debounce(30)
             .flowOn(Dispatchers.Default)
@@ -3247,6 +3282,8 @@ class DriveRepository @Inject constructor(
                 saveLocalManifest()
             }
             saveCloudManifest()
+            _manifestVersion.value = _manifestVersion.value + 1
+            _folderColorVersion.value = System.currentTimeMillis()
         }
     }
 
@@ -3453,67 +3490,160 @@ class DriveRepository @Inject constructor(
         // Room for: one part in Telegram's cache, its decrypted copy, and the saved file itself.
         val needed = cipherTotal + biggest + (if (encrypted) biggest else 0L) + 64L * 1024 * 1024
         if (!FileUtils.hasEnoughSpace(context, needed)) return context.getString(R.string.download_no_space)
-        // The plain size is known for plain files (the part sizes) and from a good master record.
-        val expectedPlain: Long? = when {
+        val expectedPlain = expectedPlainSize(split, encrypted, cipherTotal)
+        var failure: String? = null
+        val saved = transferRepository.saveToPublicDownloadsFrom(fileName, createdAt) { output ->
+            try {
+                val written = writeJoinedParts(slot, chatId, parts, sizes, encrypted, split != null, output) { p ->
+                    transferRepository.updateTransferManual(key, p.coerceIn(0f, 0.99f), TransferRepository.Status.DOWNLOADING, throttled = true)
+                }
+                if (expectedPlain != null && written != expectedPlain) {
+                    throw java.io.IOException(context.getString(R.string.split_size_mismatch, written, expectedPlain))
+                }
+            } catch (e: java.io.IOException) {
+                failure = e.message
+                throw e
+            }
+        }
+        return if (saved) null else (failure ?: context.getString(R.string.save_file_error))
+    }
+
+    /** The size the joined (and decrypted) file must have, when it is known. */
+    private fun expectedPlainSize(split: SplitMetadata?, encrypted: Boolean, cipherTotal: Long): Long? {
+        val master = split?.let { currentManifest.splitFileMasters[it.groupId]?.totalSize?.takeIf { s -> s > 0L } }
+        return when {
+            master != null -> master
             !encrypted -> cipherTotal
-            split != null -> currentManifest.splitFileMasters[split.groupId]?.totalSize?.takeIf { it > 0L }
             else -> null
         }
+    }
 
-        val saved = transferRepository.saveToPublicDownloadsFrom(fileName, createdAt) { output ->
-            var written = 0L
-            var cipherDone = 0L
-            for ((index, part) in parts.withIndex()) {
-                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) throw java.io.IOException("Account changed")
-                val fresh = (withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) { sendForAccount(slot, TdApi.GetMessage(chatId, part.id)) } as? TdApi.Message)
-                    ?.let { tdFileOf(it) } ?: throw java.io.IOException(context.getString(R.string.download_unavailable))
-                val fileId = fresh.id
-                userRequestedFileIds.add(fileId)
-                val partSize = sizes[index]
-                val doneBefore = cipherDone
-                val progressJob = scope.launch {
-                    telegramClient.fileUpdates.collect { u ->
-                        if (u.file.id == fileId && cipherTotal > 0L) {
-                            val p = ((doneBefore + u.file.local.downloadedSize).toFloat() / cipherTotal).coerceIn(0f, 0.99f)
-                            transferRepository.updateTransferManual(key, p, TransferRepository.Status.DOWNLOADING, throttled = true)
+    /**
+     * Downloads [parts] one after another and writes them, decrypted when needed, into [output].
+     * A part whose download stops moving for [PART_STALL_MS] is started again (TDLib keeps what it
+     * already has), at most [PART_DOWNLOAD_TRIES] times. Returns the bytes written.
+     */
+    private suspend fun writeJoinedParts(
+        slot: String, chatId: Long, parts: List<TdApi.Message>, sizes: List<Long>, encrypted: Boolean,
+        dropFromCache: Boolean, output: java.io.OutputStream, onProgress: (Float) -> Unit
+    ): Long {
+        val cipherTotal = sizes.sum().coerceAtLeast(1L)
+        var written = 0L
+        var cipherDone = 0L
+        for ((index, part) in parts.withIndex()) {
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) throw java.io.IOException("Account changed")
+            val fresh = (withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) { sendForAccount(slot, TdApi.GetMessage(chatId, part.id)) } as? TdApi.Message)
+                ?.let { tdFileOf(it) } ?: throw java.io.IOException(context.getString(R.string.download_parts_missing))
+            val fileId = fresh.id
+            userRequestedFileIds.add(fileId)
+            val doneBefore = cipherDone
+            val path = downloadPartWithRetry(slot, fileId) { downloaded ->
+                onProgress(((doneBefore + downloaded).toFloat() / cipherTotal))
+            }
+            val partOnDisk = java.io.File(path)
+            if (encrypted) {
+                val plain = java.io.File.createTempFile("export-", ".tmp", context.cacheDir)
+                try {
+                    driveKeyRing.decryptFile(partOnDisk, plain)
+                    plain.inputStream().use { written += it.copyTo(output) }
+                } finally {
+                    plain.delete()
+                }
+            } else {
+                partOnDisk.inputStream().use { written += it.copyTo(output) }
+            }
+            if (dropFromCache) {
+                // A part (up to ~2 GB) is not kept in Telegram's cache once it is in the joined file.
+                telegramClient.sendToSlot(slot, TdApi.DeleteFile(fileId)) {}
+            } else {
+                // A single file stays in Telegram's cache like any other download (opening it later is instant).
+                fresh.remote.uniqueId.takeIf { it.isNotEmpty() }?.let { driveDao.updateLocalPathByUniqueId(it, path) }
+            }
+            cipherDone += sizes[index]
+            onProgress(cipherDone.toFloat() / cipherTotal)
+        }
+        return written
+    }
+
+    /** Downloads one Telegram file completely and returns its path; restarts a download that stalls. */
+    private suspend fun downloadPartWithRetry(slot: String, fileId: Int, onBytes: (Long) -> Unit): String {
+        var lastError: String? = null
+        repeat(PART_DOWNLOAD_TRIES) { attempt ->
+            var lastMoveAt = System.currentTimeMillis()
+            var lastBytes = -1L
+            val progressJob = scope.launch {
+                telegramClient.fileUpdates.collect { u ->
+                    if (u.file.id == fileId) {
+                        val b = u.file.local.downloadedSize
+                        if (b != lastBytes) {
+                            lastBytes = b
+                            lastMoveAt = System.currentTimeMillis()
+                            onBytes(b)
                         }
                     }
                 }
-                val downloaded = try {
-                    sendForAccount(slot, TdApi.DownloadFile(fileId, 16, 0, 0, true))
-                } finally {
-                    progressJob.cancel()
-                }
-                val path = (downloaded as? TdApi.File)?.takeIf { it.local.isDownloadingCompleted }?.local?.path
-                if (path.isNullOrEmpty() || !java.io.File(path).isFile) {
-                    throw java.io.IOException((downloaded as? TdApi.Error)?.message ?: context.getString(R.string.download_unavailable))
-                }
-                val partOnDisk = java.io.File(path)
-                if (encrypted) {
-                    val plain = java.io.File.createTempFile("export-", ".tmp", context.cacheDir)
-                    try {
-                        driveKeyRing.decryptFile(partOnDisk, plain)
-                        plain.inputStream().use { written += it.copyTo(output) }
-                    } finally {
-                        plain.delete()
+            }
+            val result = try {
+                kotlinx.coroutines.coroutineScope {
+                    val d = async { sendForAccount(slot, TdApi.DownloadFile(fileId, 16, 0, 0, true)) }
+                    var stalled = false
+                    while (d.isActive) {
+                        kotlinx.coroutines.delay(5_000L)
+                        if (d.isActive && System.currentTimeMillis() - lastMoveAt > PART_STALL_MS) {
+                            stalled = true
+                            d.cancel()
+                        }
                     }
-                } else {
-                    partOnDisk.inputStream().use { written += it.copyTo(output) }
+                    if (stalled) null else d.await()
                 }
-                if (split != null) {
-                    // A part (up to ~2 GB) is not kept in Telegram's cache once it is in the saved file.
-                    telegramClient.sendToSlot(slot, TdApi.DeleteFile(fileId)) {}
-                } else {
-                    // A single file stays in Telegram's cache like any other download (opening it later is instant).
-                    fresh.remote.uniqueId.takeIf { it.isNotEmpty() }?.let { driveDao.updateLocalPathByUniqueId(it, path) }
-                }
-                cipherDone += partSize
+            } finally {
+                progressJob.cancel()
             }
-            if (expectedPlain != null && written != expectedPlain) {
-                throw java.io.IOException("Size check failed ($written of $expectedPlain bytes)")
-            }
+            val file = result as? TdApi.File
+            val path = file?.takeIf { it.local.isDownloadingCompleted }?.local?.path
+            if (!path.isNullOrEmpty() && java.io.File(path).isFile) return path
+            lastError = (result as? TdApi.Error)?.message ?: if (result == null) "Download stopped moving" else null
+            if (result == null) telegramClient.sendToSlot(slot, TdApi.CancelDownloadFile(fileId, false)) {}
+            if (attempt < PART_DOWNLOAD_TRIES - 1) kotlinx.coroutines.delay(3_000L)
         }
-        return if (saved) null else context.getString(R.string.save_file_error)
+        throw java.io.IOException(lastError ?: context.getString(R.string.download_unavailable))
+    }
+
+    /**
+     * Joins a big file stored in parts (decrypting each part when needed) into the app's cache, so it
+     * can be opened in the app or handed to another app. Reuses a joined copy that is already there.
+     */
+    suspend fun joinSplitToCache(file: DriveItem.File, onProgress: (Float) -> Unit): File {
+        val group = file.splitGroupId ?: throw java.io.IOException(context.getString(R.string.download_unavailable))
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val dir = File(context.cacheDir, "joined/" + com.awd.teledrive.core.utils.SafeFileName.of(group)).apply { mkdirs() }
+        val target = File(dir, com.awd.teledrive.core.utils.SafeFileName.of(file.name))
+        if (target.isFile && target.length() == file.size && file.size > 0L) {
+            target.setLastModified(System.currentTimeMillis())
+            return target
+        }
+        val parts = splitPartsInOrder(slot, file.parentChatId, group, file.totalParts)
+            ?: throw java.io.IOException(context.getString(R.string.download_parts_missing))
+        val sizes = parts.map { m -> tdFileOf(m)?.let { if (it.expectedSize > 0L) it.expectedSize else it.size } ?: 0L }
+        val cipherTotal = sizes.sum()
+        val needed = cipherTotal + (sizes.maxOrNull() ?: 0L) * (if (file.isEncrypted) 2 else 1) + 64L * 1024 * 1024
+        if (!FileUtils.hasEnoughSpace(context, needed, dir)) throw java.io.IOException(context.getString(R.string.download_no_space))
+        val meta = SplitMetadata(group, 0, file.totalParts, file.name)
+        val expected = expectedPlainSize(meta, file.isEncrypted, cipherTotal)
+        val tmp = File(dir, target.name + ".part")
+        try {
+            val written = java.io.FileOutputStream(tmp).use { out ->
+                writeJoinedParts(slot, file.parentChatId, parts, sizes, file.isEncrypted, true, out, onProgress)
+            }
+            if (expected != null && written != expected) {
+                throw java.io.IOException(context.getString(R.string.split_size_mismatch, written, expected))
+            }
+            target.delete()
+            if (!tmp.renameTo(target)) throw java.io.IOException(context.getString(R.string.save_file_error))
+            return target
+        } finally {
+            tmp.delete()
+        }
     }
 
     /**
@@ -3566,6 +3696,8 @@ class DriveRepository @Inject constructor(
         _splitStatus.value = if (status == null) _splitStatus.value - groupId else _splitStatus.value + (groupId to status)
         // The drive index follows this bump, so "Uploading 1/2" appears and disappears by itself.
         _manifestVersion.value = _manifestVersion.value + 1
+        // Starred / Offline / Trash / all-files lists refresh on this one.
+        _folderColorVersion.value = System.currentTimeMillis()
     }
 
     /**
@@ -3983,6 +4115,11 @@ class DriveRepository @Inject constructor(
     }
 
     fun saveToPublicStorage(file: DriveItem.File) {
+        if (file.isSplit && file.totalParts > 1) {
+            // A big file in parts is saved as ONE joined file (every part, in order, size checked).
+            downloadFile(file.id, file.parentChatId, file.name)
+            return
+        }
         val source = file.localPath?.let { java.io.File(it) }
         scope.launch(Dispatchers.IO) {
             try {
@@ -5385,11 +5522,11 @@ class DriveRepository @Inject constructor(
         val processedGroups = mutableSetOf<String>()
 
         files.forEach { file ->
+            // getAllFiles already gives one item per big file with its whole size.
             val fileLogicalSize = if (file.splitGroupId == null) {
                 file.size
-            } else if (processedGroups.add(file.splitGroupId)) {
-                val master = currentManifest.splitFileMasters[file.splitGroupId]
-                master?.totalSize ?: (file.size * file.totalParts.coerceAtLeast(1))
+            } else if (processedGroups.add(file.parentChatId.toString() + "|" + file.splitGroupId)) {
+                file.size
             } else {
                 null
             }

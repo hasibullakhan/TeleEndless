@@ -4112,7 +4112,11 @@ fun DriveListItem(
                     " • ${formatShortDate(item.createdAt)}"
                 } else ""
                 val splitNote = splitUploadNote(item)
-                Text("${formatSize(item.size)}$dateStr${if (splitNote != null) " • $splitNote" else ""}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "${formatSize(item.size)}$dateStr${if (splitNote != null) " • $splitNote" else ""}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (item.splitIncomplete) MaterialTheme.colorScheme.error else Color.Unspecified
+                )
             }
         },
         leadingContent = {
@@ -4266,7 +4270,7 @@ fun GoogleDriveItemActionBottomSheet(
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (item is DriveItem.File && item.splitIncomplete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -5266,6 +5270,7 @@ private fun pinFolderToHomeScreen(
 /** "Uploading part 1 of 2" while a big file is still going up, or a waiting note when it is paused. */
 @Composable
 private fun splitUploadNote(item: DriveItem.File): String? {
+    if (item.splitIncomplete) return stringResource(R.string.split_incomplete_n, item.splitPartsPresent, item.totalParts)
     if (!item.isSplitUploadPending) return null
     return if (item.splitInterrupted) {
         stringResource(R.string.split_upload_waiting)
