@@ -3,6 +3,16 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.14.3-beta (2026-12-08)
+
+**Big files that really work (test version)**
+- A big upload no longer stops after its first part when the app is in the background or the screen is off. The upload keeps its notification for the whole file, and any error only pauses it: it continues by itself (after a short wait, when Telegram is ready or when you open the app).
+- Before every part the app checks what Telegram already has, so a part is never sent twice, and a part that is still being sent after an app restart is waited for.
+- The upload needs much less free space: the file plus one part (before: twice the file).
+- One file with its real size: no more "4.1 GB" for a 3.2 GB file. A big file where a part never arrived shows "Incomplete" in red and can only be deleted.
+- Big videos and music play inside the app straight from Telegram, with seeking. Other big files (PDF, zip, APK, encrypted files) open with an "Open" button that joins the parts first.
+- Save, "keep offline" and folder downloads always give one complete file, size-checked. A part download that stops moving is started again.
+
 ## 3.14.2-beta (2026-12-08)
 
 **Big files: one file, resumable upload, play in the app (test version)**

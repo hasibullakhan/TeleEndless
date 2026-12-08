@@ -122,6 +122,7 @@ fun PreviewScreen(
     val decryptedPaths by viewModel.decryptedPaths.collectAsState()
     val isDecrypting by viewModel.isDecrypting.collectAsState()
     val isOpening by viewModel.isOpening.collectAsState()
+    val joins by viewModel.joins.collectAsState()
     
     if (items.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -166,7 +167,10 @@ fun PreviewScreen(
             },
             onMoveItem = viewModel::moveItem,
             isGalleryMode = viewModel.isGalleryMode,
-            openSplitStream = { f -> viewModel.openSplitStream(f) }
+            openSplitStream = { f -> viewModel.openSplitStream(f) },
+            joins = joins.mapValues { (_, j) -> SplitJoin(j.progress, j.path, j.error) },
+            onJoin = viewModel::joinForOpen,
+            onCancelJoin = viewModel::cancelJoin
         )
     }
 }
@@ -194,7 +198,11 @@ fun PreviewPager(
     /** Gallery backups: no star, move or trash (they live outside Drive and are never deleted here). */
     isGalleryMode: Boolean = false,
     /** Opens a big video stored in several parts as one stream for the built-in player. */
-    openSplitStream: (suspend (DriveItem.File) -> String?)? = null
+    openSplitStream: (suspend (DriveItem.File) -> String?)? = null,
+    /** Big files in parts joined into one file on the phone (to open, share or "open with"). */
+    joins: Map<Long, SplitJoin> = emptyMap(),
+    onJoin: (DriveItem.File) -> Unit = {},
+    onCancelJoin: (DriveItem.File) -> Unit = {}
 ) {
     val context = LocalContext.current
     
@@ -284,8 +292,13 @@ fun PreviewPager(
         onBack = onBack,
         actions = { page ->
             val file = items[page.coerceIn(0, items.lastIndex)]
-            val shown = if (file.isEncrypted) decryptedPaths[file.id] else file.localPath
-            if (file.localPath != null) {
+            val bigFile = file.isSplit && file.totalParts > 1
+            val shown = when {
+                bigFile -> joins[file.id]?.path ?: file.localPath
+                file.isEncrypted -> decryptedPaths[file.id]
+                else -> file.localPath
+            }
+            if (file.localPath != null || (bigFile && !file.splitIncomplete && !file.isSplitUploadPending)) {
                 ViewerAction(Icons.Default.DownloadForOffline, stringResource(R.string.save_success)) {
                     onSaveToDevice(file)
                 }
@@ -350,9 +363,31 @@ fun PreviewPager(
         val isImage = file.mimeType.startsWith("image/")
         val isVideo = file.mimeType.startsWith("video/")
 
+        val isAudio = file.mimeType.startsWith("audio/")
         when {
-            file.isSplit && !file.isEncrypted && isVideo && openSplitStream != null && !file.isSplitUploadPending ->
+            file.isSplit && file.totalParts > 1 && file.splitIncomplete ->
+                ViewerDarkTheme { SplitIncompletePage(file, onDelete = { showDeleteConfirm = true }) }
+            file.isSplit && file.totalParts > 1 && file.isSplitUploadPending ->
+                ViewerDarkTheme { SplitMessagePage(file, stringResource(R.string.split_uploading_desc)) }
+            file.isSplit && file.totalParts > 1 && !file.isEncrypted && (isVideo || isAudio) && openSplitStream != null ->
                 SplitVideoPage(file = file, state = state, openStream = openSplitStream)
+            file.isSplit && file.totalParts > 1 -> ViewerDarkTheme {
+                SplitJoinPage(
+                    file = file,
+                    join = joins[file.id],
+                    onJoin = { onJoin(file) },
+                    onCancel = { onCancelJoin(file) },
+                    onOpen = { path ->
+                        val mime = file.mimeType
+                        when {
+                            mime.startsWith("video/") || mime.startsWith("audio/") -> onOpenPlayer(path)
+                            mime == "application/pdf" -> onOpenPdf(path)
+                            mime.startsWith("text/") || mime == "application/json" || mime.endsWith("/xml") -> onOpenText(path)
+                            else -> FileSharingHelper.openFileExternally(context, path, mime)
+                        }
+                    }
+                )
+            }
             file.isSplit -> ViewerDarkTheme { SplitFilePreviewPlaceholder(file) }
             isImage || isVideo -> DriveMediaPage(
                 file = file,
@@ -388,6 +423,14 @@ fun PreviewPager(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.name_label, currentFile.name), style = MaterialTheme.typography.bodyMedium)
                     Text(stringResource(R.string.size_label, formatSize(currentFile.size)), style = MaterialTheme.typography.bodyMedium)
+                    if (currentFile.isSplit && currentFile.totalParts > 1) {
+                        Text(
+                            if (currentFile.splitIncomplete) stringResource(R.string.split_incomplete_n, currentFile.splitPartsPresent, currentFile.totalParts)
+                            else stringResource(R.string.split_parts_info, currentFile.totalParts),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (currentFile.splitIncomplete) MaterialTheme.colorScheme.error else Color.Unspecified
+                        )
+                    }
                     Text(stringResource(R.string.type_label, currentFile.mimeType), style = MaterialTheme.typography.bodyMedium)
                     Text(
                         stringResource(
@@ -837,6 +880,127 @@ fun PreviewContent(
                     Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(48.dp))
                     Spacer(Modifier.height(16.dp))
                     Text(stringResource(R.string.decrypt_to_view), color = Color.White)
+                }
+            }
+        }
+    }
+}
+
+/** Joining progress of a big file in parts (see PreviewViewModel.JoinState). */
+data class SplitJoin(val progress: Float, val path: String?, val error: String?)
+
+/** A big file where a part never arrived in Telegram: it cannot be opened, only deleted and uploaded again. */
+@Composable
+private fun SplitIncompletePage(file: DriveItem.File, onDelete: () -> Unit) {
+    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Default.Warning, null, modifier = Modifier.size(96.dp), tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f))
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(stringResource(R.string.split_incomplete_title), style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.error)
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.split_incomplete_n, file.splitPartsPresent, file.totalParts),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.split_incomplete_desc),
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+            FilledTonalButton(onClick = onDelete) {
+                Icon(Icons.Default.Delete, null)
+                Spacer(modifier = Modifier.size(8.dp))
+                Text(stringResource(R.string.delete))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SplitMessagePage(file: DriveItem.File, message: String) {
+    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            val (icon, color) = getFileIconAndColor(file)
+            Icon(icon, null, tint = color.copy(alpha = 0.6f), modifier = Modifier.size(96.dp))
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(formatSize(file.size), style = MaterialTheme.typography.titleMedium)
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                message,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/**
+ * A big file in parts that is not streamed (PDF, zip, APK, an encrypted video ...): "Open" joins the
+ * parts into one file on this phone, then it opens in the app's viewer or in another app.
+ */
+@Composable
+private fun SplitJoinPage(
+    file: DriveItem.File,
+    join: SplitJoin?,
+    onJoin: () -> Unit,
+    onCancel: () -> Unit,
+    onOpen: (String) -> Unit
+) {
+    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            val (icon, color) = getFileIconAndColor(file)
+            Icon(icon, null, tint = color.copy(alpha = 0.7f), modifier = Modifier.size(96.dp))
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(formatSize(file.size), style = MaterialTheme.typography.titleMedium)
+            Spacer(modifier = Modifier.height(8.dp))
+            when {
+                join?.path != null -> {
+                    FilledTonalButton(onClick = { onOpen(join.path) }) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, null)
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text(stringResource(R.string.split_join_open))
+                    }
+                }
+                join != null && join.error == null -> {
+                    Text(
+                        stringResource(R.string.split_join_progress, (join.progress * 100).toInt()),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = { join.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(0.7f)
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    TextButton(onClick = onCancel) { Text(stringResource(R.string.cancel)) }
+                }
+                else -> {
+                    if (join?.error != null) {
+                        Text(
+                            join.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    Text(
+                        stringResource(R.string.split_join_desc, file.totalParts, formatSize(file.size)),
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    FilledTonalButton(onClick = onJoin) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, null)
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text(stringResource(R.string.split_join_open))
+                    }
                 }
             }
         }

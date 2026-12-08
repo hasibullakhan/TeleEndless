@@ -120,6 +120,8 @@ class PreviewViewModel @Inject constructor(
     }
 
     fun downloadForPreview(file: DriveItem.File) {
+        // A big file in parts is opened by joining it (joinForOpen), never by fetching its first part.
+        if (file.isSplit && file.totalParts > 1) return
         val localFile = file.localPath?.let { File(it) }
         if (file.localPath == null || localFile?.exists() != true) {
             startDownload(file)
@@ -148,6 +150,7 @@ class PreviewViewModel @Inject constructor(
     }
 
     fun autoDownloadForPreview(file: DriveItem.File) {
+        if (file.isSplit && file.totalParts > 1) return
         val localFile = file.localPath?.let { File(it) }
         if (file.localPath == null || localFile?.exists() != true) {
             startDownload(file)
@@ -213,6 +216,42 @@ class PreviewViewModel @Inject constructor(
         }
     }
 
+    /** Joining a big file stored in parts so it can be opened (progress 0..1, the joined file, or an error). */
+    data class JoinState(val progress: Float = 0f, val path: String? = null, val error: String? = null)
+
+    private val _joins = MutableStateFlow<Map<Long, JoinState>>(emptyMap())
+    val joins = _joins.asStateFlow()
+    private val joinJobs = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
+
+    fun joinForOpen(file: DriveItem.File) {
+        if (joinJobs[file.id]?.isActive == true) return
+        if (_joins.value[file.id]?.path?.let { File(it).isFile } == true) return
+        _joins.value = _joins.value + (file.id to JoinState())
+        joinJobs[file.id] = viewModelScope.launch(Dispatchers.IO) {
+            var lastShown = -1
+            try {
+                val joined = driveRepository.joinSplitToCache(file) { p ->
+                    val pct = (p * 100).toInt()
+                    if (pct != lastShown) {
+                        lastShown = pct
+                        _joins.value = _joins.value + (file.id to JoinState(progress = p.coerceIn(0f, 1f)))
+                    }
+                }
+                _joins.value = _joins.value + (file.id to JoinState(progress = 1f, path = joined.absolutePath))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _joins.value = _joins.value - file.id
+                throw e
+            } catch (e: Exception) {
+                _joins.value = _joins.value + (file.id to JoinState(error = e.message ?: context.getString(R.string.save_file_error)))
+            }
+        }
+    }
+
+    fun cancelJoin(file: DriveItem.File) {
+        joinJobs.remove(file.id)?.cancel()
+        _joins.value = _joins.value - file.id
+    }
+
     private val splitStreams = java.util.concurrent.ConcurrentHashMap<Long, String>()
 
     /** An address the built-in player can read for a big video stored in parts; null if it cannot be opened. */
@@ -225,6 +264,7 @@ class PreviewViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
+        joinJobs.values.forEach { it.cancel() }
         splitStreams.values.forEach { runCatching { driveRepository.closeSplitStream(it) } }
         splitStreams.clear()
         // Cleanup decrypted preview files

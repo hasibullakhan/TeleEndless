@@ -10,7 +10,7 @@ import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import com.awd.teledrive.data.remote.TelegramClient
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -76,9 +76,11 @@ object SplitStreamRegistry {
 }
 
 /**
- * Reads parts straight from Telegram: asks TDLib for a window of a part, waits until it is on the
- * phone and reads it from TDLib's own (partly filled) file. Only the windows the player needs are
- * downloaded, so a movie starts after a few MB and seeking never downloads the whole file.
+ * Reads parts straight from Telegram, like Telegram's own apps stream a video: TDLib is asked to
+ * download a part from the wanted offset to its end (`DownloadFile(offset, limit = 0)`), so it keeps
+ * reading ahead while the player plays; the bytes already there are asked with
+ * `GetFileDownloadedPrefixSize` and read from TDLib's own (partly filled) file. A seek far away starts
+ * a new range. Near the end of a part, the head of the next part is fetched early.
  */
 class TdSplitPartReader(
     private val telegram: TelegramClient,
@@ -89,75 +91,132 @@ class TdSplitPartReader(
     private var cachePart = -1
     private var cacheStart = 0L
     private var cacheLen = 0
-    private var cache = ByteArray(0)
+    private val cache = ByteArray(CACHE_BYTES)
+
+    /** The offset each part is being downloaded from (-1 = not started). */
+    private val rangeStart = LongArray(fileIds.size) { -1L }
+    private val prefetched = BooleanArray(fileIds.size)
+    private val paths = arrayOfNulls<String>(fileIds.size)
+    @Volatile
+    private var closed = false
 
     @Synchronized
     override fun read(part: Int, offset: Long, dst: ByteArray, dstOffset: Int, len: Int): Int {
+        if (closed) throw IOException("The stream is closed")
         if (part == cachePart && offset >= cacheStart && offset < cacheStart + cacheLen) {
             val n = minOf(len.toLong(), cacheStart + cacheLen - offset).toInt()
             System.arraycopy(cache, (offset - cacheStart).toInt(), dst, dstOffset, n)
             return n
         }
-        val window = minOf(WINDOW, partSizes[part] - offset).toInt()
-        if (window <= 0) throw IOException("Past the end of part $part")
-        val path = runBlocking { fetch(fileIds[part], offset, window.toLong()) }
-            ?: throw IOException("Telegram did not deliver part ${part + 1} in time")
-        if (cache.size < window) cache = ByteArray(window)
-        RandomAccessFile(path, "r").use { raf ->
-            raf.seek(offset)
-            raf.readFully(cache, 0, window)
-        }
+        val left = partSizes[part] - offset
+        if (left <= 0L) throw IOException("Past the end of part ${part + 1}")
+        val want = minOf(CACHE_BYTES.toLong(), left).toInt()
+        val available = runBlocking { waitForBytes(part, offset, minOf(want.toLong(), MIN_READY)) }
+        val n = minOf(want.toLong(), available).toInt()
+        readFromDisk(part, offset, n)
         cachePart = part
         cacheStart = offset
-        cacheLen = window
-        val n = minOf(len, window)
-        System.arraycopy(cache, 0, dst, dstOffset, n)
-        return n
+        cacheLen = n
+        if (part + 1 < fileIds.size && !prefetched[part + 1] && partSizes[part] - offset < PREFETCH_BEFORE_END) {
+            prefetched[part + 1] = true
+            telegram.sendToSlot(slot, TdApi.DownloadFile(fileIds[part + 1], 8, 0, PREFETCH_BYTES, false))
+        }
+        val out = minOf(len, n)
+        System.arraycopy(cache, 0, dst, dstOffset, out)
+        return out
+    }
+
+    private fun readFromDisk(part: Int, offset: Long, n: Int) {
+        var lastError: IOException? = null
+        repeat(2) {
+            val path = paths[part] ?: runBlocking { getFile(fileIds[part]) }?.local?.path?.takeIf { it.isNotEmpty() }
+            if (path == null) {
+                lastError = IOException("Part ${part + 1} is not on the phone")
+                paths[part] = null
+                return@repeat
+            }
+            try {
+                RandomAccessFile(path, "r").use { raf ->
+                    raf.seek(offset)
+                    raf.readFully(cache, 0, n)
+                }
+                paths[part] = path
+                return
+            } catch (e: IOException) {
+                // TDLib moves a file when its download is complete: ask for the path again.
+                lastError = e
+                paths[part] = null
+            }
+        }
+        throw lastError ?: IOException("Part ${part + 1} could not be read")
+    }
+
+    /** Waits until at least [need] bytes from [offset] of [part] are on the phone; returns how many are. */
+    private suspend fun waitForBytes(part: Int, offset: Long, need: Long): Long {
+        val fileId = fileIds[part]
+        val start = rangeStart[part]
+        // A new range when nothing runs yet, or the wanted byte is before it or far beyond what can come soon.
+        if (start < 0L || offset < start || offset - start > FAR_SEEK) {
+            telegram.sendToSlot(slot, TdApi.DownloadFile(fileId, 32, offset, 0, false))
+            rangeStart[part] = offset
+        }
+        var lastSeen = -1L
+        var lastMoveAt = System.currentTimeMillis()
+        var restarts = 0
+        while (!closed) {
+            val have = prefixSize(fileId, offset)
+            if (have >= need) return have
+            val now = System.currentTimeMillis()
+            if (have != lastSeen) {
+                lastSeen = have
+                lastMoveAt = now
+            } else if (now - lastMoveAt > RESTART_AFTER_MS) {
+                // Nothing moves: start the range again (lost network, download stopped by someone else).
+                if (++restarts > MAX_RESTARTS) throw IOException("Telegram did not deliver part ${part + 1} in time")
+                telegram.sendToSlot(slot, TdApi.DownloadFile(fileId, 32, offset, 0, false))
+                rangeStart[part] = offset
+                lastMoveAt = now
+            }
+            // Wake up on the next update of this file, or after a short while anyway.
+            withTimeoutOrNull(WAIT_STEP_MS) { telegram.fileUpdates.first { it.file.id == fileId } }
+        }
+        throw IOException("The stream is closed")
+    }
+
+    private suspend fun prefixSize(fileId: Int, offset: Long): Long = suspendCancellableCoroutine { cont ->
+        telegram.sendToSlot(slot, TdApi.GetFileDownloadedPrefixSize(fileId, offset)) { r ->
+            if (cont.isActive) cont.resume((r as? TdApi.FileDownloadedPrefixSize)?.size ?: 0L)
+        }
+    }
+
+    private suspend fun getFile(id: Int): TdApi.File? = withTimeoutOrNull(20_000L) {
+        suspendCancellableCoroutine { cont ->
+            telegram.sendToSlot(slot, TdApi.GetFile(id)) { r -> if (cont.isActive) cont.resume(r as? TdApi.File) }
+        }
     }
 
     override fun close() {
+        closed = true
         fileIds.forEach { id ->
             telegram.sendToSlot(slot, TdApi.CancelDownloadFile(id, false))
-            telegram.sendToSlot(slot, TdApi.DeleteFile(id))
-        }
-    }
-
-    private suspend fun getFile(id: Int): TdApi.File? = suspendCancellableCoroutine { cont ->
-        telegram.sendToSlot(slot, TdApi.GetFile(id)) { r -> if (cont.isActive) cont.resume(r as? TdApi.File) }
-    }
-
-    /** The path of TDLib's file once [length] bytes from [offset] are in it; null on timeout. */
-    private suspend fun fetch(fileId: Int, offset: Long, length: Long): String? {
-        telegram.sendToSlot(slot, TdApi.DownloadFile(fileId, 32, offset, length, false))
-        return withTimeoutOrNull(FETCH_TIMEOUT_MS) {
-            var result: String? = null
-            var waited = 0
-            while (result == null) {
-                val f = getFile(fileId)
-                if (f != null) {
-                    val ready = f.local.isDownloadingCompleted ||
-                        (f.local.downloadOffset == offset && f.local.downloadedPrefixSize >= length)
-                    if (ready && f.local.path.isNotEmpty()) {
-                        result = f.local.path
-                        break
-                    }
-                    if (!f.local.isDownloadingActive) {
-                        if (!f.local.canBeDownloaded) return@withTimeoutOrNull null
-                        if (++waited % 10 == 0) {
-                            telegram.sendToSlot(slot, TdApi.DownloadFile(fileId, 32, offset, length, false))
-                        }
-                    }
-                }
-                delay(POLL_MS)
+            // A part the user asked for (download, offline) stays; one fetched only to play is removed.
+            if (!com.awd.teledrive.data.repository.UserRequestedFiles.contains(id)) {
+                telegram.sendToSlot(slot, TdApi.DeleteFile(id))
             }
-            result
         }
     }
 
     private companion object {
-        const val WINDOW = 4L * 1024L * 1024L
-        const val FETCH_TIMEOUT_MS = 90_000L
-        const val POLL_MS = 60L
+        const val CACHE_BYTES = 2 * 1024 * 1024
+        /** Bytes that must be there before a read returns (a smaller read is fine at the end of a part). */
+        const val MIN_READY = 256L * 1024L
+        /** A seek further than this past the running range starts a new range. */
+        const val FAR_SEEK = 16L * 1024L * 1024L
+        const val PREFETCH_BEFORE_END = 16L * 1024L * 1024L
+        const val PREFETCH_BYTES = 8L * 1024L * 1024L
+        const val WAIT_STEP_MS = 500L
+        const val RESTART_AFTER_MS = 30_000L
+        const val MAX_RESTARTS = 3
     }
 }
 

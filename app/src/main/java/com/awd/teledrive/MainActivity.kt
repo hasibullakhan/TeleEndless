@@ -157,6 +157,9 @@ class MainActivity : AppCompatActivity() {
     @Inject
     lateinit var cacheJanitor: com.awd.teledrive.data.repository.CacheJanitor
 
+    @Inject
+    lateinit var driveRepository: com.awd.teledrive.data.repository.DriveRepository
+
     private val securityViewModel: SecurityViewModel by viewModels()
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -446,7 +449,11 @@ class MainActivity : AppCompatActivity() {
             LifecycleEventObserver { _, event ->
                 when (event) {
                     // App lock: re-lock after 1 minute in the background (see SecurityViewModel).
-                    Lifecycle.Event.ON_START -> { securityViewModel.onAppStarted(); vaultSession.onAppStarted() }
+                    Lifecycle.Event.ON_START -> {
+                        securityViewModel.onAppStarted(); vaultSession.onAppStarted()
+                        // A big upload that paused (app was in the background or closed) continues now.
+                        try { driveRepository.resumeSplitUploads() } catch (_: Exception) {}
+                    }
                     Lifecycle.Event.ON_STOP -> { securityViewModel.onAppStopped(); vaultSession.onAppStopped() }
                     Lifecycle.Event.ON_RESUME -> title = "TeleEndless"
                     else -> Unit

@@ -67,7 +67,11 @@ sealed class DriveItem {
         /** Parts of a big file already sent while it is still being uploaded; -1 when nothing is pending. */
         val splitUploadDone: Int = -1,
         /** A big upload that stopped half way and waits to continue. */
-        val splitInterrupted: Boolean = false
+        val splitInterrupted: Boolean = false,
+        /** A big file where a part is missing in Telegram and no upload is running: it cannot be opened. */
+        val splitIncomplete: Boolean = false,
+        /** Parts of a big file that are in Telegram (meaningful with [splitIncomplete]). */
+        val splitPartsPresent: Int = 0
     ) : DriveItem() {
         /** True while a big file is not completely in Telegram yet. */
         val isSplitUploadPending: Boolean

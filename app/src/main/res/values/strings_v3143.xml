@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.3-beta: big files done right -->
+    <string name="split_no_space">Not enough free space on the phone for this big file.</string>
+    <string name="split_source_lost">The big upload could not finish because the file on the phone is gone or changed. Upload it again.</string>
+    <string name="split_size_mismatch">Size check failed (%1$d of %2$d bytes)</string>
+    <string name="split_incomplete_n">Incomplete: %1$d of %2$d parts in Telegram</string>
+    <string name="split_incomplete_title">This file is incomplete</string>
+    <string name="split_incomplete_desc">A part of this big file never arrived in Telegram, so it cannot be opened or downloaded. Delete it and upload the file again.</string>
+    <string name="split_uploading_desc">This big file is still being uploaded. It opens when every part is in Telegram.</string>
+    <string name="split_parts_info">Stored in Telegram as %1$d parts</string>
+    <string name="split_join_desc">This file is stored in %1$d parts. To open it, the app joins them into one file on this phone (needs %2$s of free space).</string>
+    <string name="split_join_open">Open</string>
+    <string name="split_join_progress">Joining the parts… %1$d%%</string>
+</resources>

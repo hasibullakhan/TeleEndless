@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.3-beta -->
+    <string name="split_no_space">এই বড় ফাইলের জন্য phone-এ যথেষ্ট জায়গা নেই।</string>
+    <string name="split_source_lost">বড় ফাইলের আপলোড শেষ হয়নি, কারণ phone-এর ফাইলটা নেই বা বদলে গেছে। আবার আপলোড দে।</string>
+    <string name="split_size_mismatch">Size মিলছে না (%2$d byte-এর মধ্যে %1$d)</string>
+    <string name="split_incomplete_n">অসম্পূর্ণ: Telegram-এ %2$d টুকরোর মধ্যে %1$d টা আছে</string>
+    <string name="split_incomplete_title">এই ফাইলটা অসম্পূর্ণ</string>
+    <string name="split_incomplete_desc">এই বড় ফাইলের একটা টুকরো Telegram-এ পৌঁছায়নি, তাই এটা খোলা বা download করা যাবে না। এটা delete করে ফাইলটা আবার আপলোড দে।</string>
+    <string name="split_uploading_desc">এই বড় ফাইলটা এখনো আপলোড হচ্ছে। সব টুকরো Telegram-এ গেলে খোলা যাবে।</string>
+    <string name="split_parts_info">Telegram-এ %1$d টুকরোয় রাখা আছে</string>
+    <string name="split_join_desc">এই ফাইলটা %1$d টুকরোয় রাখা আছে। খুলতে app টুকরোগুলো জোড়া দিয়ে phone-এ একটা ফাইল বানাবে (%2$s খালি জায়গা লাগবে)।</string>
+    <string name="split_join_open">খোল</string>
+    <string name="split_join_progress">টুকরো জোড়া দেওয়া হচ্ছে… %1$d%%</string>
+</resources>
