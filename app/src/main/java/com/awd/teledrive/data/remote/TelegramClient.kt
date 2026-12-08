@@ -31,6 +31,8 @@ class TelegramClient @Inject constructor() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clients = ConcurrentHashMap<String, Client>()
     private val recreatingSlots = ConcurrentHashMap.newKeySet<String>()
+    /** Slots whose files are being deleted (account removal): no new client may start on them until unblocked. */
+    private val blockedSlots = ConcurrentHashMap.newKeySet<String>()
 
     private val _activeSlotId = MutableStateFlow("default")
     val activeSlotId: StateFlow<String> = _activeSlotId.asStateFlow()
@@ -72,6 +74,10 @@ class TelegramClient @Inject constructor() {
         ensureNativeLoaded()
         val cleanSlot = slotId.ifBlank { "default" }
         clients[cleanSlot]?.let { return it }
+        if (cleanSlot in blockedSlots) {
+            Log.w("TelegramClient", "Slot $cleanSlot is being removed; no client is started for it now")
+            return null
+        }
         return try {
             val newClient = Client.create(
                 { update ->
@@ -142,6 +148,10 @@ class TelegramClient @Inject constructor() {
             }
         }
     }
+
+    fun blockSlot(slotId: String) { blockedSlots.add(slotId.ifBlank { "default" }) }
+
+    fun unblockSlot(slotId: String) { blockedSlots.remove(slotId.ifBlank { "default" }) }
 
     fun removeSlotClient(slotId: String) {
         val cleanSlot = slotId.ifBlank { "default" }

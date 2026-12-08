@@ -185,7 +185,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Only files another app really offers (content:// from its own provider) are taken. A file:// path
+     * or a link to this app's own provider could make TeleEndless read and upload its private files
+     * (for example the Telegram session) on another app's behalf, so those are refused.
+     */
+    private fun isAllowedIncomingUri(uri: Uri): Boolean {
+        if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) return false
+        val authority = uri.authority ?: return false
+        return !authority.startsWith(applicationContext.packageName)
+    }
+
     private fun copyUriToTempFile(uri: Uri, checkCancellation: () -> Unit): Pair<java.io.File, String>? {
+        if (!isAllowedIncomingUri(uri)) {
+            android.util.Log.w("MainActivity", "Refused shared item that is not a content link from another app")
+            return null
+        }
         var incompleteStage: java.io.File? = null
         return try {
             val resolver = applicationContext.contentResolver
@@ -255,17 +270,6 @@ class MainActivity : AppCompatActivity() {
                     throw error
                 } catch (_: Exception) {
                     copied = false
-                }
-            }
-
-            if (!copied && uri.scheme == "file") {
-                val srcPath = uri.path
-                if (!srcPath.isNullOrBlank()) {
-                    val srcFile = java.io.File(srcPath)
-                    if (srcFile.exists() && srcFile.canRead()) {
-                        srcFile.inputStream().use { copy(it) }
-                        copied = tempFile.isFile
-                    }
                 }
             }
 

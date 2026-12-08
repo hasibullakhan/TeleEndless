@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.1-beta -->
+    <string name="move_not_confirmed">Telegram %1$dটা আইটেম নিশ্চিত করেনি। এগুলো আগের জায়গাতেই আছে। পরে আবার চেষ্টা করুন।</string>
+    <string name="folder_move_incomplete">ফোল্ডারের সব ফাইল সরানো যায়নি। ফোল্ডারটা রেখে দেওয়া হয়েছে, কিছু মোছা হয়নি। পরে আবার চেষ্টা করুন।</string>
+    <string name="download_unavailable">Telegram থেকে ফাইলটা ডাউনলোড করা যায়নি। পরে আবার চেষ্টা করুন।</string>
+    <string name="download_parts_missing">এই বড় ফাইলের কিছু অংশ Telegram-এ নেই, তাই জোড়া লাগানো যাচ্ছে না।</string>
+    <string name="download_no_space">এই ফাইলের জন্য ফোনে যথেষ্ট জায়গা নেই।</string>
+    <string name="split_upload_failed">বড় ফাইলটা পুরোটা আপলোড হয়নি। যে অংশগুলো গিয়েছিল সেগুলো মুছে দেওয়া হয়েছে। আবার চেষ্টা করুন।</string>
+</resources>

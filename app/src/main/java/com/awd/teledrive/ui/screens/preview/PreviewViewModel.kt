@@ -169,7 +169,7 @@ class PreviewViewModel @Inject constructor(
             withContext(Dispatchers.IO) {
                 try {
                     val encryptedFile = File(localPath)
-                    val decryptedFile = File(context.cacheDir, "prev_dec_${file.id}_${file.name}")
+                    val decryptedFile = File(context.cacheDir, "prev_dec_${file.id}_${com.awd.teledrive.core.utils.SafeFileName.of(file.name)}")
                     // Ensure decryption is tracked in the Transfer menu
                     transferRepository.addTransfer(
                         fileId = file.telegramFileId,

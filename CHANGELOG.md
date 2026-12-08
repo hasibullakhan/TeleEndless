@@ -3,6 +3,18 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.14.1-beta (2026-12-08)
+
+**Safer moving, downloading and big uploads (test version)**
+- Moving a file to another folder never loses it any more: the original is only deleted after Telegram confirmed the new copy and the delete. If Telegram does not answer, the file stays where it was (at worst it is in both places).
+- Moving a folder's files now moves every file, not only the newest 100, and the old folder is only deleted when all of them arrived.
+- Big files (over 2 GB, saved in parts) are downloaded completely: all parts in order, joined into one file and size-checked. Before, only the first part was saved.
+- Encrypted files are saved decrypted (before, the saved copy could not be opened).
+- A big upload whose part fails no longer leaves a broken half file in Telegram.
+- Download errors are shown (Transfers list and a message) instead of nothing happening.
+- Removing an account no longer can disturb the next login on the same phone.
+- Security: files shared to the app from another app are only accepted from that app (no access to TeleEndless' own private files), safer temporary file names, and two unused Android permissions were removed.
+
 ## 3.14.0 (2026-12-08)
 
 **TeleNest is now TeleEndless**
