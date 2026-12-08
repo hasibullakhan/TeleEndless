@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.2-beta: one file for a big upload, resume, in-app playback -->
+    <string name="split_upload_paused">The big upload stopped. It will continue by itself when the app is open and online.</string>
+    <string name="split_uploading_n">Uploading part %1$d of %2$d</string>
+    <string name="split_upload_waiting">Upload paused, continues soon</string>
+    <string name="split_stream_failed">The video could not be opened. Check the internet and try again.</string>
+    <string name="split_stream_preparing">Opening the big video…</string>
+</resources>

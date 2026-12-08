@@ -3,6 +3,13 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.14.2-beta (2026-12-08)
+
+**Big files: one file, resumable upload, play in the app (test version)**
+- A big file (over about 1.9 GB) is saved in several parts in Telegram, but Drive shows exactly one file with its full size. While it is still going up it says "Uploading part 1 of 2".
+- A big upload now survives the app being closed or killed: the parts are kept in the app's private storage with a journal, and the upload continues with the missing part when the app opens again. Cancelling still removes everything that was sent.
+- Big videos (not encrypted) play inside the app's own player, straight from Telegram. Only the part you watch is downloaded, nothing is joined first. Big encrypted files still need to be downloaded.
+
 ## 3.14.1-beta (2026-12-08)
 
 **Safer moving, downloading and big uploads (test version)**

@@ -213,8 +213,20 @@ class PreviewViewModel @Inject constructor(
         }
     }
 
+    private val splitStreams = java.util.concurrent.ConcurrentHashMap<Long, String>()
+
+    /** An address the built-in player can read for a big video stored in parts; null if it cannot be opened. */
+    suspend fun openSplitStream(file: DriveItem.File): String? {
+        splitStreams[file.id]?.let { return it }
+        val uri = driveRepository.openSplitStream(file) ?: return null
+        splitStreams[file.id] = uri
+        return uri
+    }
+
     override fun onCleared() {
         super.onCleared()
+        splitStreams.values.forEach { runCatching { driveRepository.closeSplitStream(it) } }
+        splitStreams.clear()
         // Cleanup decrypted preview files
         _decryptedPaths.value.values.forEach { path ->
             try { File(path).delete() } catch (e: Exception) {}

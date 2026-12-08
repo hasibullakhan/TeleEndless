@@ -65,6 +65,10 @@ class DriveRepository @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val splitUploadMutex = kotlinx.coroutines.sync.Mutex()
+    /** Journal of big uploads in parts (on disk, so an interrupted upload can continue). */
+    private val splitJobStore by lazy { SplitUploadStore(java.io.File(context.noBackupFilesDir, "split_jobs")) }
+    private val activeSplitGroups: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val _splitStatus = MutableStateFlow<Map<String, SplitUploadStatus>>(emptyMap())
     private var savedMessagesChatId: Long = 0
     private val _savedMessagesChatIdFlow = MutableStateFlow(0L)
     fun getSavedMessagesChatIdFlow(): Flow<Long> = _savedMessagesChatIdFlow.asStateFlow()
@@ -166,6 +170,8 @@ class DriveRepository @Inject constructor(
         const val RECENT_WINDOW_MS = 7L * 24 * 60 * 60 * 1000L   // 7 Days
         /** How long an upload waits for Telegram's first answer before it fails (and the next one starts). */
         private const val SEND_ANSWER_TIMEOUT_MS = 120_000L
+        private const val SPLIT_PART_RETRIES = 3
+        private const val SPLIT_RETRY_DELAY_MS = 30_000L
         /** How long a move/copy waits for Telegram to confirm the new message before it leaves the original alone. */
         private const val MOVE_CONFIRM_TIMEOUT_MS = 180_000L
         /** A folder move reads at most this many pages of 100 messages (100,000 messages). */
@@ -213,6 +219,10 @@ class DriveRepository @Inject constructor(
             syncVirtualFoldersToDb()
             reconcileTrashStatesInDb()
             purgeExpiredTrashItems()
+        }
+        scope.launch {
+            // Once the account is ready (Saved Messages known), unfinished big uploads continue.
+            _savedMessagesChatIdFlow.collect { id -> if (id != 0L) resumeSplitUploads() }
         }
         scope.launch {
             var previousSlot = accountDatabaseManager.activeSlotId.value
@@ -1402,6 +1412,14 @@ class DriveRepository @Inject constructor(
         if (sent is TdApi.Error) Log.e("DriveRepo", "Manifest file upload failed: ${sent.message}")
     }
 
+    /** The size of the whole file: a big file in parts shows one size, never the size of its first part. */
+    private fun logicalFileSize(entity: DriveItemEntity): Long {
+        val group = entity.splitGroupId ?: return entity.size
+        currentManifest.splitFileMasters[group]?.totalSize?.takeIf { it > 0L }?.let { return it }
+        _splitStatus.value[group]?.totalSize?.takeIf { it > 0L }?.let { return it }
+        return entity.size * entity.totalParts.coerceAtLeast(1)
+    }
+
     private fun computeLogicalSize(files: List<DriveItemEntity>): Long {
         var total = 0L
         val seenGroups = mutableSetOf<String>()
@@ -1567,7 +1585,7 @@ class DriveRepository @Inject constructor(
                 id = entity.id,
                 parentChatId = entity.parentChatId,
                 name = entity.name,
-                size = entity.size,
+                size = logicalFileSize(entity),
                 mimeType = entity.mimeType,
                 telegramFileId = entity.telegramFileId,
                 thumbnailPath = entity.thumbnailPath,
@@ -1583,7 +1601,9 @@ class DriveRepository @Inject constructor(
                 isTrashed = entity.isTrashed,
                 trashedAt = entity.trashedAt,
                 isOffline = entity.isOffline && validOfflinePath != null,
-                offlinePath = validOfflinePath
+                offlinePath = validOfflinePath,
+                splitUploadDone = entity.splitGroupId?.let { _splitStatus.value[it]?.done } ?: -1,
+                splitInterrupted = entity.splitGroupId?.let { _splitStatus.value[it]?.let { st -> !st.running } } ?: false
             )
         }
     }
@@ -1692,7 +1712,7 @@ class DriveRepository @Inject constructor(
                         entity.id,
                         entity.parentChatId,
                         entity.name,
-                        entity.size,
+                        logicalFileSize(entity),
                         entity.mimeType,
                         entity.telegramFileId,
                         entity.thumbnailPath,
@@ -1707,7 +1727,9 @@ class DriveRepository @Inject constructor(
                         entity.isTrashed,
                         entity.trashedAt,
                         entity.isOffline && validOfflinePath != null,
-                        validOfflinePath
+                        validOfflinePath,
+                        entity.splitGroupId?.let { _splitStatus.value[it]?.done } ?: -1,
+                        entity.splitGroupId?.let { _splitStatus.value[it]?.let { st -> !st.running } } ?: false
                     )
                 }
         }.debounce(40).distinctUntilChanged().flowOn(Dispatchers.Default)
@@ -2750,90 +2772,56 @@ class DriveRepository @Inject constructor(
         if (sourceFile.length() > FileUtils.MAX_FILE_SIZE) {
             startTransferService()
             val uploadSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            val groupId = FileUtils.generateSplitGroupId()
+            activeSplitGroups.add(groupId)
             scope.launch {
                 splitUploadMutex.withLock {
-                    // Read the size now: the staged copy of the whole file is deleted once the parts exist
-                    // (before, the master record was written later and said 0 bytes).
+                    // Read the size now: the staged copy of the whole file is deleted once the parts exist.
                     val totalSize = sourceFile.length()
-                    if (!FileUtils.hasEnoughSpace(context, totalSize)) {
-                        CacheFiles.deleteStagedUploadCopy(context, sourceFile)
-                        transferRepository.addTransfer(
-                            0, "prep_" + System.nanoTime(), originalFileName, false,
-                            totalSize, status = TransferRepository.Status.FAILED
-                        )
-                        return@withLock
-                    }
                     val placeholderId = "prep_${System.nanoTime()}"
-                    transferRepository.addTransfer(0, placeholderId, originalFileName, false, totalSize, status = context.getString(R.string.splitting_file, ""))
-                    var parts: List<File> = emptyList()
                     try {
-                        parts = FileUtils.splitFile(context, sourceFile) { progress ->
+                        // The parts live in the app's private storage (not the cache), next to a journal,
+                        // so an interrupted upload continues with the missing part.
+                        if (!FileUtils.hasEnoughSpace(context, totalSize, splitJobStore.jobDir(groupId).parentFile ?: context.filesDir)) {
+                            CacheFiles.deleteStagedUploadCopy(context, sourceFile)
+                            transferRepository.addTransfer(
+                                0, placeholderId, originalFileName, false,
+                                totalSize, status = TransferRepository.Status.FAILED
+                            )
+                            return@withLock
+                        }
+                        transferRepository.addTransfer(0, placeholderId, originalFileName, false, totalSize, status = context.getString(R.string.splitting_file, ""))
+                        val parts = FileUtils.splitFile(context, sourceFile, splitJobStore.jobDir(groupId)) { progress ->
                             transferRepository.updateTransferManual(placeholderId, progress, context.getString(R.string.splitting_file_perc, (progress * 100).toInt()), throttled = true)
                         }
                         transferRepository.removeTransfer(placeholderId)
                         // The parts are separate files now; a staged copy of the whole file is not needed.
                         CacheFiles.deleteStagedUploadCopy(context, sourceFile)
                         if (parts.isEmpty()) throw java.io.IOException("Nothing to upload")
-                        val groupId = FileUtils.generateSplitGroupId()
-                        // Final message ids (never the temporary ones), in part order.
-                        val partMessageIds = ArrayList<Long>(parts.size)
-                        var failed = false
-
-                        // One part at a time: the next part is only sent after Telegram confirmed the
-                        // previous one, so a failed part stops the file instead of leaving a gap.
-                        for ((index, part) in parts.withIndex()) {
-                            if (failed) {
-                                runCatching { part.delete() }
-                                continue
-                            }
-                            val caption = "[TD_SPLIT|ID:$groupId|PART:$index/${parts.size}|NAME:$originalFileName]$vfTag$otimeTag"
-                            val finished = kotlinx.coroutines.CompletableDeferred<Long?>()
-                            uploadSinglePart(
-                                part.absolutePath,
-                                originalFileName,
-                                targetChatId,
-                                caption,
-                                virtualFolderId,
-                                deleteSourceAfter = true,
-                                encryptFile = shouldEncrypt,
-                                sendAsDirectMedia = false,
-                                originalTimestampMillis = originalTimestampMillis,
-                                onUploadFinished = { messageId -> finished.complete(messageId) }
-                            )
-                            val messageId = finished.await()
-                            if (messageId == null || messageId == 0L) failed = true else partMessageIds.add(messageId)
-                        }
-
-                        if (!failed && partMessageIds.size == parts.size) {
-                            // Only a complete file gets its master record.
-                            sendSplitMasterMetadata(groupId, originalFileName, totalSize, FileUtils.getMimeType(originalFileName), parts.size, virtualFolderId, shouldEncrypt, partMessageIds, originalTimestampMillis)
-                        } else {
-                            // A part failed or was cancelled: remove the parts that did arrive, so no
-                            // hidden half file stays in Telegram, and say so.
-                            val gone = deleteMessagesConfirmed(uploadSlot, targetChatId, partMessageIds)
-                            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == uploadSlot) {
-                                gone.forEach { driveDao.deleteItemCompletely(it, targetChatId) }
-                            }
-                            if (gone.size < partMessageIds.size) {
-                                Log.w("DriveRepo", "Split upload $groupId failed; ${partMessageIds.size - gone.size} sent part(s) could not be deleted")
-                            }
-                            transferRepository.addTransfer(
-                                0, "split_failed_" + System.nanoTime(), originalFileName, false,
-                                totalSize, status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.split_upload_failed)
-                            )
-                        }
+                        val job = SplitUploadJob(
+                            groupId = groupId,
+                            slot = uploadSlot,
+                            fileName = originalFileName,
+                            chatId = targetChatId,
+                            virtualFolderId = virtualFolderId,
+                            encrypt = shouldEncrypt,
+                            originalTimestampMillis = originalTimestampMillis,
+                            totalSize = totalSize,
+                            partCount = parts.size,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        splitJobStore.save(job)
+                        runSplitJob(job, resumed = false)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         Log.e("DriveRepo", "Split upload failed", e)
                         transferRepository.updateTransferManual(placeholderId, 0f, context.getString(R.string.split_fail))
                         CacheFiles.deleteStagedUploadCopy(context, sourceFile)
+                        splitJobStore.delete(groupId)
+                        setSplitStatus(groupId, null)
                     } finally {
-                        // Parts that were never sent, and their folder, never stay behind as cache.
-                        parts.forEach { if (it.exists()) runCatching { it.delete() } }
-                        parts.firstOrNull()?.parentFile?.let { dir ->
-                            if (dir.name.startsWith("split_") && dir.listFiles().isNullOrEmpty()) runCatching { dir.delete() }
-                        }
+                        activeSplitGroups.remove(groupId)
                     }
                 }
             }
@@ -2867,7 +2855,11 @@ class DriveRepository @Inject constructor(
          * Called exactly once when this upload is over: with the final message id when Telegram
          * confirmed the message, with null when it failed, was cancelled or never ran.
          */
-        onUploadFinished: ((Long?) -> Unit)? = null
+        onUploadFinished: ((Long?) -> Unit)? = null,
+        /** A split part stays on disk when its send failed, so the upload can be resumed. */
+        keepSourceOnFailure: Boolean = false,
+        /** Gets the transfer key of this upload as soon as it is queued (to tell a user cancel from a failure). */
+        onQueued: ((String) -> Unit)? = null
     ) {
         startTransferService()
         val isSecure = encryptFile || isChatSecure(targetChatId) || (virtualFolderId != null && isVirtualFolderSecure(virtualFolderId))
@@ -2881,6 +2873,7 @@ class DriveRepository @Inject constructor(
 
         // Create a unique key for the queue
         val tempId = "up_${System.nanoTime()}"
+        runCatching { onQueued?.invoke(tempId) }
         val finishReported = java.util.concurrent.atomic.AtomicBoolean(false)
         val reportFinished: (Long?) -> Unit = { id ->
             if (finishReported.compareAndSet(false, true)) runCatching { onUploadFinished?.invoke(id) }
@@ -3142,7 +3135,7 @@ class DriveRepository @Inject constructor(
                     }
                 }
                 // Cleanup split part if requested
-                if (deleteSourceAfter) {
+                if (deleteSourceAfter && (finishedMessageId != null || !keepSourceOnFailure)) {
                     val sourceFile = java.io.File(filePath)
                     if (sourceFile.exists()) {
                         sourceFile.delete()
@@ -3507,6 +3500,12 @@ class DriveRepository @Inject constructor(
      */
     private suspend fun splitPartsInOrder(slot: String, chatId: Long, group: String, totalParts: Int): List<TdApi.Message>? {
         if (totalParts <= 0) return null
+        val found = collectSplitParts(slot, chatId, group, totalParts)
+        return if ((0 until totalParts).all { it in found }) (0 until totalParts).map { found.getValue(it) } else null
+    }
+
+    /** The parts of a split file that exist in Telegram right now, by part index (may be incomplete). */
+    private suspend fun collectSplitParts(slot: String, chatId: Long, group: String, totalParts: Int): Map<Int, TdApi.Message> {
         val found = HashMap<Int, TdApi.Message>()
         fun take(m: TdApi.Message) {
             val meta = messageCaptionText(m)?.let { parseSplitMetadata(it) } ?: return
@@ -3537,7 +3536,190 @@ class DriveRepository @Inject constructor(
             from = next
             page++
         }
-        return if ((0 until totalParts).all { it in found }) (0 until totalParts).map { found.getValue(it) } else null
+        return found
+    }
+
+    private fun setSplitStatus(groupId: String, status: SplitUploadStatus?) {
+        _splitStatus.value = if (status == null) _splitStatus.value - groupId else _splitStatus.value + (groupId to status)
+        // The drive index follows this bump, so "Uploading 1/2" appears and disappears by itself.
+        _manifestVersion.value = _manifestVersion.value + 1
+    }
+
+    /**
+     * Uploads the parts of one big file, one after another, and writes the journal after every part.
+     * Called with [splitUploadMutex] held. A part that fails is retried a few times; if it still does
+     * not go through, the job stays on disk and continues at the next app start. Cancelling by the
+     * user removes the job and the parts that were already sent.
+     */
+    private suspend fun runSplitJob(start: SplitUploadJob, resumed: Boolean) {
+        var job = start
+        val dir = splitJobStore.jobDir(job.groupId)
+        val tags = (if (job.virtualFolderId != null && job.virtualFolderId != "0") "[VF:${job.virtualFolderId}]" else "") +
+            (if (job.originalTimestampMillis > 0L) "[OTIME:${job.originalTimestampMillis}]" else "")
+        fun publish(running: Boolean) =
+            setSplitStatus(job.groupId, SplitUploadStatus(job.doneIds.size, job.partCount, job.totalSize, running))
+        publish(running = true)
+        startTransferService()
+        var attempts = 0
+        var cancelled = false
+        var paused = false
+        while (!job.isComplete) {
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != job.slot) {
+                paused = true // continues when this account is active again
+                break
+            }
+            if (resumed || attempts > 0) {
+                // A send may have finished while the app was being closed: take parts Telegram already has.
+                val known = collectSplitParts(job.slot, job.chatId, job.groupId, job.partCount)
+                val ids = job.doneIds.toMutableList()
+                while (ids.size < job.partCount) {
+                    val m = known[ids.size] ?: break
+                    ids.add(m.id)
+                }
+                if (ids.size != job.doneIds.size) {
+                    job = job.copy(doneIds = ids)
+                    splitJobStore.save(job)
+                    publish(running = true)
+                    continue
+                }
+            }
+            val index = job.nextPart
+            val part = java.io.File(dir, job.partName(index))
+            if (!part.exists()) {
+                // The part file is gone (storage cleaned): this upload cannot continue.
+                Log.w("DriveRepo", "Split upload ${job.groupId}: part $index is missing on disk")
+                cancelled = true
+                break
+            }
+            val startedAt = System.currentTimeMillis()
+            val finished = kotlinx.coroutines.CompletableDeferred<Long?>()
+            var transferKey: String? = null
+            uploadSinglePart(
+                part.absolutePath,
+                job.fileName,
+                job.chatId,
+                job.caption(index, tags),
+                job.virtualFolderId,
+                deleteSourceAfter = true,
+                encryptFile = job.encrypt,
+                sendAsDirectMedia = false,
+                originalTimestampMillis = job.originalTimestampMillis,
+                onUploadFinished = { messageId -> finished.complete(messageId) },
+                keepSourceOnFailure = true,
+                onQueued = { transferKey = it }
+            )
+            val messageId = finished.await()
+            if (messageId != null && messageId != 0L) {
+                job = job.withDone(messageId)
+                splitJobStore.save(job)
+                attempts = 0
+                publish(running = true)
+                continue
+            }
+            val key = transferKey
+            if (key != null && transferRepository.wasCancelledByUser(key, startedAt)) {
+                cancelled = true
+                break
+            }
+            attempts++
+            if (attempts > SPLIT_PART_RETRIES) {
+                paused = true
+                break
+            }
+            publish(running = false)
+            kotlinx.coroutines.delay(SPLIT_RETRY_DELAY_MS)
+            startTransferService()
+            publish(running = true)
+        }
+        when {
+            job.isComplete -> {
+                // Only a complete file gets its master record.
+                sendSplitMasterMetadata(
+                    job.groupId, job.fileName, job.totalSize, FileUtils.getMimeType(job.fileName),
+                    job.partCount, job.virtualFolderId, job.encrypt, job.doneIds, job.originalTimestampMillis
+                )
+                splitJobStore.delete(job.groupId)
+                setSplitStatus(job.groupId, null)
+            }
+            cancelled -> {
+                val gone = deleteMessagesConfirmed(job.slot, job.chatId, job.doneIds)
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == job.slot) {
+                    gone.forEach { driveDao.deleteItemCompletely(it, job.chatId) }
+                }
+                if (gone.size < job.doneIds.size) {
+                    Log.w("DriveRepo", "Split upload ${job.groupId} cancelled; ${job.doneIds.size - gone.size} sent part(s) could not be deleted")
+                }
+                splitJobStore.delete(job.groupId)
+                setSplitStatus(job.groupId, null)
+            }
+            else -> {
+                // Paused: the journal and the parts stay, the upload continues later.
+                publish(running = false)
+                if (!paused) Log.w("DriveRepo", "Split upload ${job.groupId} paused")
+                transferRepository.addTransfer(
+                    0, "split_paused_" + System.nanoTime(), job.fileName, false,
+                    job.totalSize, status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.split_upload_paused)
+                )
+            }
+        }
+    }
+
+    /** Continues big uploads that stopped (app closed, no network). Safe to call any time. */
+    fun resumeSplitUploads() {
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        scope.launch {
+            val jobs = runCatching { splitJobStore.loadAll() }.getOrDefault(emptyList())
+                .filter { it.slot == slot && activeSplitGroups.add(it.groupId) }
+            if (jobs.isEmpty()) return@launch
+            jobs.forEach { setSplitStatus(it.groupId, SplitUploadStatus(it.doneIds.size, it.partCount, it.totalSize, false)) }
+            for (job in jobs) {
+                splitUploadMutex.withLock {
+                    try {
+                        runSplitJob(job, resumed = true)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("DriveRepo", "Resuming split upload ${job.groupId} failed", e)
+                    } finally {
+                        activeSplitGroups.remove(job.groupId)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens a big, not encrypted file stored in parts as one stream the built-in player can read
+     * (`tdsplit://...`). Null when a part cannot be found. Close it with [closeSplitStream].
+     */
+    suspend fun openSplitStream(file: DriveItem.File): String? {
+        val group = file.splitGroupId ?: return null
+        if (file.isEncrypted || file.totalParts <= 1) return null
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val messages = splitPartsInOrder(slot, file.parentChatId, group, file.totalParts) ?: return null
+        val ids = IntArray(messages.size)
+        val sizes = LongArray(messages.size)
+        for ((i, m) in messages.withIndex()) {
+            val doc = when (val c = m.content) {
+                is TdApi.MessageDocument -> c.document.document
+                is TdApi.MessageVideo -> c.video.video
+                else -> return null
+            }
+            ids[i] = doc.id
+            sizes[i] = if (doc.size > 0L) doc.size else doc.expectedSize
+            if (sizes[i] <= 0L) return null
+        }
+        val stream = com.awd.teledrive.data.stream.SplitStream(
+            sizes, com.awd.teledrive.data.stream.TdSplitPartReader(telegramClient, slot, ids, sizes)
+        )
+        return com.awd.teledrive.data.stream.SplitStreamRegistry.uriFor(
+            com.awd.teledrive.data.stream.SplitStreamRegistry.register(stream)
+        )
+    }
+
+    fun closeSplitStream(uri: String) {
+        val token = android.net.Uri.parse(uri).host ?: return
+        com.awd.teledrive.data.stream.SplitStreamRegistry.release(token)
     }
 
     fun downloadForPreview(messageId: Long, chatId: Long, fileName: String) {

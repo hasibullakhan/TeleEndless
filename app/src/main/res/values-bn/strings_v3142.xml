@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.2-beta -->
+    <string name="split_upload_paused">বড় ফাইলের আপলোড থেমে গেছে। app খোলা আর internet থাকলে নিজে থেকেই আবার চলবে।</string>
+    <string name="split_uploading_n">আপলোড হচ্ছে: %2$d টুকরোর মধ্যে %1$d নম্বর</string>
+    <string name="split_upload_waiting">আপলোড থেমে আছে, একটু পরে চলবে</string>
+    <string name="split_stream_failed">ভিডিওটা খোলা গেল না। internet দেখে আবার চেষ্টা কর।</string>
+    <string name="split_stream_preparing">বড় ভিডিও খোলা হচ্ছে…</string>
+</resources>

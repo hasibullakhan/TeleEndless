@@ -135,9 +135,10 @@ object FileUtils {
         }
     }
 
-    fun hasEnoughSpace(context: Context, requiredBytes: Long): Boolean {
+    fun hasEnoughSpace(context: Context, requiredBytes: Long, dir: File = context.cacheDir): Boolean {
         return try {
-            val stat = StatFs(context.cacheDir.absolutePath)
+            dir.mkdirs()
+            val stat = StatFs(dir.absolutePath)
             stat.availableBytes >= requiredBytes
         } catch (_: Exception) {
             true
@@ -149,12 +150,13 @@ object FileUtils {
     fun splitFile(
         context: Context,
         sourceFile: File,
+        targetDir: File? = null,
         onProgress: (Float) -> Unit = {}
     ): List<File> {
         val parts = mutableListOf<File>()
         val totalSize = sourceFile.length()
         if (totalSize <= 0L) return parts
-        val splitDir = File(context.cacheDir, "split_${System.nanoTime()}").apply { mkdirs() }
+        val splitDir = (targetDir ?: File(context.cacheDir, "split_${System.nanoTime()}")).apply { mkdirs() }
         val buffer = ByteArray(1024 * 1024)
         var bytesProcessed = 0L
         var partIndex = 0

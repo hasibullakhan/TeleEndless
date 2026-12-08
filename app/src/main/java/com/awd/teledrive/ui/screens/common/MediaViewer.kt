@@ -132,10 +132,21 @@ class ViewerPlayback internal constructor(val player: ExoPlayer) {
     }
 }
 
+/** One player that plays normal addresses and `tdsplit://` streams of big files stored in several parts. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun buildViewerPlayer(context: android.content.Context): ExoPlayer {
+    val factory = com.awd.teledrive.data.stream.RoutingDataSourceFactory(
+        androidx.media3.datasource.DefaultDataSource.Factory(context)
+    )
+    return ExoPlayer.Builder(context)
+        .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(factory))
+        .build()
+}
+
 @Composable
 fun rememberViewerPlayback(): ViewerPlayback {
     val context = LocalContext.current
-    val playback = remember { ViewerPlayback(ExoPlayer.Builder(context).build()) }
+    val playback = remember { ViewerPlayback(buildViewerPlayer(context)) }
     DisposableEffect(playback) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {

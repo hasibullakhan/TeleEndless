@@ -165,7 +165,8 @@ fun PreviewScreen(
                 onBack()
             },
             onMoveItem = viewModel::moveItem,
-            isGalleryMode = viewModel.isGalleryMode
+            isGalleryMode = viewModel.isGalleryMode,
+            openSplitStream = { f -> viewModel.openSplitStream(f) }
         )
     }
 }
@@ -191,7 +192,9 @@ fun PreviewPager(
     onDeleteItem: (DriveItem.File) -> Unit,
     onMoveItem: (DriveItem.File, Long) -> Unit,
     /** Gallery backups: no star, move or trash (they live outside Drive and are never deleted here). */
-    isGalleryMode: Boolean = false
+    isGalleryMode: Boolean = false,
+    /** Opens a big video stored in several parts as one stream for the built-in player. */
+    openSplitStream: (suspend (DriveItem.File) -> String?)? = null
 ) {
     val context = LocalContext.current
     
@@ -348,6 +351,8 @@ fun PreviewPager(
         val isVideo = file.mimeType.startsWith("video/")
 
         when {
+            file.isSplit && !file.isEncrypted && isVideo && openSplitStream != null && !file.isSplitUploadPending ->
+                SplitVideoPage(file = file, state = state, openStream = openSplitStream)
             file.isSplit -> ViewerDarkTheme { SplitFilePreviewPlaceholder(file) }
             isImage || isVideo -> DriveMediaPage(
                 file = file,
@@ -421,6 +426,52 @@ private fun ViewerDarkTheme(content: @Composable () -> Unit) {
             Box(Modifier.fillMaxSize().background(Color.Black).padding(top = 72.dp)) { content() }
         }
     }
+}
+
+/**
+ * A big video stored in several parts, played in the built-in player straight from Telegram: only
+ * the bytes the player asks for are downloaded, the parts are never joined on the phone.
+ */
+@Composable
+private fun SplitVideoPage(
+    file: DriveItem.File,
+    state: ViewerPageState,
+    openStream: suspend (DriveItem.File) -> String?
+) {
+    var uri by remember(file.id) { mutableStateOf<String?>(null) }
+    var failed by remember(file.id) { mutableStateOf(false) }
+    var loading by remember(file.id) { mutableStateOf(false) }
+    var retry by remember(file.id) { mutableStateOf(0) }
+    LaunchedEffect(file.id, state.isCurrent, retry) {
+        if (state.isCurrent && uri == null && !failed) {
+            loading = true
+            val opened = runCatching { openStream(file) }.getOrNull()
+            if (opened == null) failed = true else uri = opened
+            loading = false
+        }
+    }
+    val poster: @Composable BoxScope.() -> Unit = {
+        val thumb = rememberThumbnailRequest(file, "grid")
+        if (thumb != null) {
+            AsyncImage(model = thumb, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+        } else {
+            val (icon, color) = getFileIconAndColor(file)
+            Icon(icon, null, tint = color.copy(alpha = 0.4f), modifier = Modifier.align(Alignment.Center).size(96.dp))
+        }
+    }
+    ViewerVideoPage(
+        state = state,
+        source = uri,
+        canPlay = uri != null && !loading,
+        onPlayError = { uri = null; failed = true },
+        poster = poster,
+        overlay = {
+            when {
+                loading -> ViewerProgress(progress = null, label = stringResource(R.string.split_stream_preparing))
+                failed -> ViewerError(stringResource(R.string.split_stream_failed), onRetry = { failed = false; retry++ })
+            }
+        }
+    )
 }
 
 /**

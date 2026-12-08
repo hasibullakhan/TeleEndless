@@ -63,8 +63,16 @@ sealed class DriveItem {
         override val isTrashed: Boolean = false,
         override val trashedAt: Long? = null,
         override val isOffline: Boolean = false,
-        val offlinePath: String? = null
+        val offlinePath: String? = null,
+        /** Parts of a big file already sent while it is still being uploaded; -1 when nothing is pending. */
+        val splitUploadDone: Int = -1,
+        /** A big upload that stopped half way and waits to continue. */
+        val splitInterrupted: Boolean = false
     ) : DriveItem() {
+        /** True while a big file is not completely in Telegram yet. */
+        val isSplitUploadPending: Boolean
+            get() = splitUploadDone >= 0
+
         val isSplit: Boolean
             get() = totalParts > 1 || !splitGroupId.isNullOrBlank()
 
