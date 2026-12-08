@@ -4498,6 +4498,34 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    private fun makeSplitOffline(file: DriveItem.File) {
+        scope.launch(Dispatchers.IO) {
+            val key = "offline_join_${file.parentChatId}_${file.id}"
+            transferRepository.addTransfer(0, key, file.name, true, file.size, status = TransferRepository.Status.DOWNLOADING)
+            try {
+                val joined = joinSplitToCache(file) { p ->
+                    transferRepository.updateTransferManual(key, p.coerceIn(0f, 0.99f), TransferRepository.Status.DOWNLOADING, throttled = true)
+                }
+                val offlineDir = File(context.filesDir, "offline_files").apply { mkdirs() }
+                val safeName = com.awd.teledrive.core.utils.SafeFileName.of(file.name)
+                val dest = File(offlineDir, "off_${file.parentChatId}_${file.id}_$safeName")
+                dest.delete()
+                // Same disk: a rename moves the joined copy without needing its size again.
+                if (!joined.renameTo(dest)) {
+                    joined.copyTo(dest, overwrite = true)
+                    joined.delete()
+                }
+                driveDao.updateOfflineState(file.id, file.parentChatId, true, dest.absolutePath)
+                transferRepository.updateTransferManual(key, 1f, TransferRepository.Status.COMPLETED)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("DriveRepo", "Could not keep ${file.name} offline", e)
+                transferRepository.updateTransferManual(key, 0f, TransferRepository.Status.FAILED + ": " + (e.message ?: "error"))
+            }
+        }
+    }
+
     fun setItemsOfflineAvailable(items: List<DriveItem>, makeOffline: Boolean) {
         if (items.isEmpty()) return
         scope.launch {
@@ -4509,7 +4537,7 @@ class DriveRepository @Inject constructor(
                         driveDao.updateOfflineState(item.id, item.parentChatId, makeOffline, null)
                         if (item.isVirtual && item.virtualId != null) {
                             val children = driveDao.getItemsByVirtualParentSync(item.virtualId)
-                            children.filter { !it.isFolder }.forEach { child ->
+                            children.filter { !it.isFolder && it.partIndex == 0 }.forEach { child ->
                                 (mapEntityToDriveItem(child, emptyList(), emptyList()) as? DriveItem.File)?.let {
                                     filesToProcess.add(it)
                                 }
@@ -4525,6 +4553,10 @@ class DriveRepository @Inject constructor(
                         file.offlinePath?.let { File(it).delete() }
                     } catch (_: Exception) {}
                     driveDao.updateOfflineState(file.id, file.parentChatId, false, null)
+                } else if (file.isSplit && file.totalParts > 1) {
+                    if (file.splitIncomplete || file.isSplitUploadPending) return@forEach
+                    // A big file is kept offline as ONE joined file, never as its first part.
+                    makeSplitOffline(file)
                 } else {
                     val existingLocal = file.localPath?.let { File(it) }?.takeIf { it.exists() }
                     if (existingLocal != null) {
@@ -4862,9 +4894,11 @@ class DriveRepository @Inject constructor(
                     val messages = page.messages.filter { it.id != cursor }
                     if (messages.isEmpty()) break
                     for (message in messages) {
+                        if (message.sendingState != null) continue
                         val item = mapMessageToEntity(folder.telegramChatId, message) ?: continue
                         if (accountDatabaseManager.activeSlotId.value != slot) return@launch
-                        if (!item.isFolder) downloadFile(message.id, folder.telegramChatId, item.name)
+                        // A big file in parts is saved once (from its first part, joined); never once per part.
+                        if (!item.isFolder && item.partIndex == 0) downloadFile(message.id, folder.telegramChatId, item.name)
                     }
                     cursor = messages.last().id
                 }
@@ -4878,8 +4912,8 @@ class DriveRepository @Inject constructor(
             children.forEach { child ->
                 if (child.isFolder && child.isVirtual) {
                     child.virtualId?.let { downloadVirtualFolderRecursive(it) }
-                } else if (!child.isFolder) {
-                    // It's a file, initiate download
+                } else if (!child.isFolder && child.partIndex == 0) {
+                    // A file (a big file in parts is saved once, joined).
                     downloadFile(child.id, child.parentChatId, child.name)
                 }
             }
