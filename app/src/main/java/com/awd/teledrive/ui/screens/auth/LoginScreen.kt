@@ -193,7 +193,9 @@ fun LoginContent(
                 title = {
                     Text(
                         if (isAddingNewAccount) stringResource(R.string.add_another_account) else stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                 },
                 navigationIcon = {
@@ -806,15 +808,19 @@ fun TeleNestWelcomeSplashScreen(
                             fontWeight = FontWeight.ExtraBold,
                             letterSpacing = (-0.5).sp
                         ),
-                        color = androidx.compose.ui.graphics.Color(0xFF1A73E8)
+                        color = androidx.compose.ui.graphics.Color(0xFF1A73E8),
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Text(
-                        text = "Nest",
+                        text = "Endless",
                         style = MaterialTheme.typography.headlineLarge.copy(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = (-0.5).sp
                         ),
-                        color = MaterialTheme.colorScheme.onBackground
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
 

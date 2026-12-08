@@ -293,7 +293,7 @@ internal fun VaultSettings(viewModel: VaultViewModel) {
             HorizontalDivider()
             ActionRow(stringResource(R.string.vault_key_backup), stringResource(R.string.vault_key_backup_hint)) {
                 viewModel.holdLock(true)
-                saveKeyFile.launch("TeleNest-vault-key.tnvkey")
+                saveKeyFile.launch("TeleEndless-vault-key.tnvkey")
             }
             HorizontalDivider()
             ActionRow(stringResource(R.string.vault_lock_now), null) {

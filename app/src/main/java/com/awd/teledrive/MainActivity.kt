@@ -403,7 +403,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "TeleNest"
+        title = "TeleEndless"
         try {
             // Recent-apps card: only the name and colour. The icon is left to the system, which then
             // uses the launcher icon (adaptive, drawn in the phone's own icon shape like every other
@@ -411,7 +411,7 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 setTaskDescription(
                     android.app.ActivityManager.TaskDescription.Builder()
-                        .setLabel("TeleNest")
+                        .setLabel("TeleEndless")
                         .setPrimaryColor(android.graphics.Color.WHITE)
                         .build()
                 )
@@ -419,7 +419,7 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 setTaskDescription(
                     android.app.ActivityManager.TaskDescription(
-                        "TeleNest",
+                        "TeleEndless",
                         null as android.graphics.Bitmap?,
                         android.graphics.Color.WHITE
                     )
@@ -444,7 +444,7 @@ class MainActivity : AppCompatActivity() {
                     // App lock: re-lock after 1 minute in the background (see SecurityViewModel).
                     Lifecycle.Event.ON_START -> { securityViewModel.onAppStarted(); vaultSession.onAppStarted() }
                     Lifecycle.Event.ON_STOP -> { securityViewModel.onAppStopped(); vaultSession.onAppStopped() }
-                    Lifecycle.Event.ON_RESUME -> title = "TeleNest"
+                    Lifecycle.Event.ON_RESUME -> title = "TeleEndless"
                     else -> Unit
                 }
             },

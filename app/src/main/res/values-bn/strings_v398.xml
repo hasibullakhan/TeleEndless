@@ -29,7 +29,7 @@
     </plurals>
     <string name="gallery_trash_delete_failed">কিছু আইটেম ডিলিট করা যায়নি (ইন্টারনেট নেই, অথবা Telegram রাজি হয়নি)। ওগুলো ট্র্যাশে থাকবে, পরে আবার চেষ্টা হবে।</string>
     <string name="gallery_stopped_title">ব্যাকআপ বন্ধ করা ছবি</string>
-    <string name="gallery_stopped_info">এগুলো আপনি TeleNest-এ ডিলিট করেছেন, অথবা ব্যাকআপ না করতে বলেছেন। ফাইলগুলো এখনো এই ফোনে আছে, কিন্তু TeleNest ব্যাকআপ করছে না। সিলেক্ট করে \"আবার ব্যাকআপ করুন\" চাপুন।</string>
+    <string name="gallery_stopped_info">এগুলো আপনি TeleEndless-এ ডিলিট করেছেন, অথবা ব্যাকআপ না করতে বলেছেন। ফাইলগুলো এখনো এই ফোনে আছে, কিন্তু TeleEndless ব্যাকআপ করছে না। সিলেক্ট করে \"আবার ব্যাকআপ করুন\" চাপুন।</string>
     <string name="gallery_stopped_empty">এখানে কিছু নেই</string>
     <string name="gallery_back_up_again">আবার ব্যাকআপ করুন</string>
     <plurals name="gallery_back_up_again_done">

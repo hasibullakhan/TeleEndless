@@ -53,6 +53,11 @@ class UpdateRepository @Inject constructor(
 
     companion object {
         private const val KEY_IGNORED_UPDATE_TAG = "ignored_update_tag"
+        /**
+         * GitHub's id of hasibullakhan/TeleEndless (formerly TeleNest). Reading releases by id keeps
+         * working whatever the repository is called.
+         */
+        private const val GITHUB_REPO_ID = 1441213379L
     }
 
     suspend fun checkForUpdates(manual: Boolean = false) = withContext(Dispatchers.IO) {
@@ -62,7 +67,7 @@ class UpdateRepository @Inject constructor(
         _updateState.value = UpdateState.Checking
 
         try {
-            val url = URL("https://api.github.com/repos/hasibullakhan/TeleNest/releases/latest")
+            val url = URL("https://api.github.com/repositories/$GITHUB_REPO_ID/releases/latest")
             val connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
             connection.connectTimeout = 10000
@@ -144,7 +149,7 @@ class UpdateRepository @Inject constructor(
             try {
                 val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
                 val safeTag = release.tag_name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val targetApk = File(updatesDir, "TeleNest-$safeTag.apk")
+                val targetApk = File(updatesDir, "TeleEndless-$safeTag.apk")
                 val expectedSize = apkAsset.size
 
                 val expectedSha = apkAsset.digest?.takeIf { it.startsWith("sha256:", ignoreCase = true) }
@@ -158,7 +163,7 @@ class UpdateRepository @Inject constructor(
                     return@launch
                 }
 
-                val tempApk = File(updatesDir, "TeleNest-$safeTag.apk.part")
+                val tempApk = File(updatesDir, "TeleEndless-$safeTag.apk.part")
                 if (tempApk.exists()) tempApk.delete()
 
                 _updateState.value = UpdateState.Downloading(release, 0f)

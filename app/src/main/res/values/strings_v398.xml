@@ -29,7 +29,7 @@
     </plurals>
     <string name="gallery_trash_delete_failed">Some items could not be deleted (offline, or Telegram refused). They stay in the trash and are tried again later.</string>
     <string name="gallery_stopped_title">Backup stopped</string>
-    <string name="gallery_stopped_info">You deleted these in TeleNest, or chose not to back them up. They are still on this phone, but TeleNest does not back them up. Select them and tap \"Back up again\".</string>
+    <string name="gallery_stopped_info">You deleted these in TeleEndless, or chose not to back them up. They are still on this phone, but TeleEndless does not back them up. Select them and tap \"Back up again\".</string>
     <string name="gallery_stopped_empty">Nothing here</string>
     <string name="gallery_back_up_again">Back up again</string>
     <plurals name="gallery_back_up_again_done">

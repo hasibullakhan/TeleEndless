@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">Добро пожаловать в TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">Добро пожаловать в TeleEndless</string>
     <string name="auto_backup">Автозагрузка</string>
     <string name="backup_settings">Настройки резервного копирования</string>
     <string name="backup_now">Создать копию сейчас</string>
-    <string name="search_placeholder">Поиск в TeleNest...</string>
-    <string name="search_teledrive">Поиск в TeleNest</string>
-    <string name="search_telenest">Поиск в TeleNest</string>
+    <string name="search_placeholder">Поиск в TeleEndless...</string>
+    <string name="search_teledrive">Поиск в TeleEndless</string>
+    <string name="search_telenest">Поиск в TeleEndless</string>
     <string name="drive_empty">Диск пуст</string>
     <string name="no_results">Ничего не найдено</string>
     <string name="new_folder">Новая папка</string>
@@ -79,8 +79,8 @@
     <string name="two_step_info_title">Это не новый пароль</string>
     <string name="two_step_info_not_new">Это пароль, который вы уже задали в Telegram (Настройки › Конфиденциальность › Двухэтапная аутентификация).</string>
     <string name="two_step_info_why">Telegram спрашивает его только у аккаунтов, где этот пароль включён. Аккаунты без него пропускают этот шаг.</string>
-    <string name="two_step_info_private">TeleNest отправляет его только в Telegram, чтобы завершить вход, и никогда не сохраняет.</string>
-    <string name="two_step_forgot">В приложении Telegram откройте Настройки › Конфиденциальность › Двухэтапная аутентификация и нажмите \"Забыли пароль?\". TeleNest не может его увидеть или сбросить.</string>
+    <string name="two_step_info_private">TeleEndless отправляет его только в Telegram, чтобы завершить вход, и никогда не сохраняет.</string>
+    <string name="two_step_forgot">В приложении Telegram откройте Настройки › Конфиденциальность › Двухэтапная аутентификация и нажмите \"Забыли пароль?\". TeleEndless не может его увидеть или сбросить.</string>
     <string name="telegram_password_label">Пароль Telegram</string>
     <string name="no_browser_found">Не найден браузер, чтобы открыть ссылку.</string>
     <string name="two_step_page_title">Введите пароль Telegram</string>

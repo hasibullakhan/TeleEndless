@@ -853,7 +853,7 @@ private fun AccountSwitcherRow(
 
 private fun copyToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    clipboard.setPrimaryClip(ClipData.newPlainText("TeleNest", text))
+    clipboard.setPrimaryClip(ClipData.newPlainText("TeleEndless", text))
     Toast.makeText(context, context.getString(R.string.copy_success), Toast.LENGTH_SHORT).show()
 }
 

@@ -755,7 +755,7 @@ class GalleryRepository @Inject constructor(
         }
         target.publish()
         onProgress(1f)
-        RestoreResult.Saved("Download/TeleNest/${row.displayName}")
+        RestoreResult.Saved("Download/TeleEndless/${row.displayName}")
     }
 
     private interface DownloadTarget {
@@ -771,7 +771,7 @@ class GalleryRepository @Inject constructor(
             fun values(withDate: Boolean) = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TeleNest")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TeleEndless")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
                 if (withDate && dateMs != null) put(MediaStore.MediaColumns.DATE_TAKEN, dateMs)
             }
@@ -792,7 +792,7 @@ class GalleryRepository @Inject constructor(
                 }
             }
         } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "TeleNest").apply { mkdirs() }
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "TeleEndless").apply { mkdirs() }
             var file = File(dir, name)
             var i = 1
             while (file.exists()) file = File(dir, "${name.substringBeforeLast('.')} ($i).${name.substringAfterLast('.', "")}".trimEnd('.')).also { i++ }

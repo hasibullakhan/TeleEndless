@@ -231,11 +231,11 @@ class DriveKeyRing @Inject constructor(
         val bytes = ByteArray(KEY_BYTES).also { SecureRandom().nextBytes(it) }
         val password = bytes.joinToString("") { "%02x".format(it) }
         val dir = File(context.noBackupFilesDir, "drive_key_tmp").apply { mkdirs() }
-        val file = File(dir, "telenest_drive_key_${System.currentTimeMillis()}.json")
+        val file = File(dir, "teleendless_drive_key_${System.currentTimeMillis()}.json")
         return try {
             file.writeText(JSONObject().put("v", 1).put("key", password).toString())
             val idHex = encryptionManager.keyIdOf(password).joinToString("") { "%02x".format(it) }
-            val caption = "$KEY_MARKER id=$idHex\nTeleNest needs this file to open your encrypted Drive files. Do not delete it."
+            val caption = "$KEY_MARKER id=$idHex\nTeleEndless needs this file to open your encrypted Drive files. Do not delete it."
             val msg = telegram.uploadDocument(slot, chatId, file.absolutePath, null, caption, {}, { null })
             StoredKey(msg.id, password)
         } catch (e: Exception) {

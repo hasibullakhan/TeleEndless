@@ -1,13 +1,13 @@
 <resources>
-    <string name="app_name">TeleNest</string>
-    <string name="telenest_app_name">TeleNest</string>
-    <string name="welcome_title">Willkommen bei TeleNest</string>
+    <string name="app_name">TeleEndless</string>
+    <string name="telenest_app_name">TeleEndless</string>
+    <string name="welcome_title">Willkommen bei TeleEndless</string>
     <string name="auto_backup">Automatisches Backup</string>
     <string name="backup_settings">Backup-Einstellungen</string>
     <string name="backup_now">Jetzt sichern</string>
-    <string name="search_placeholder">In TeleNest suchen...</string>
-    <string name="search_teledrive">In TeleNest suchen</string>
-    <string name="search_telenest">In TeleNest suchen</string>
+    <string name="search_placeholder">In TeleEndless suchen...</string>
+    <string name="search_teledrive">In TeleEndless suchen</string>
+    <string name="search_telenest">In TeleEndless suchen</string>
     <string name="drive_empty">Ablage ist leer</string>
     <string name="no_results">Keine Ergebnisse gefunden</string>
     <string name="new_folder">Neuer Ordner</string>
@@ -79,8 +79,8 @@
     <string name="two_step_info_title">Das ist kein neues Passwort</string>
     <string name="two_step_info_not_new">Es ist das Passwort, das du schon in Telegram festgelegt hast (Einstellungen › Privatsphäre und Sicherheit › Zweistufige Bestätigung).</string>
     <string name="two_step_info_why">Telegram fragt nur bei Konten danach, bei denen dieses Passwort aktiv ist. Konten ohne Passwort überspringen diesen Schritt.</string>
-    <string name="two_step_info_private">TeleNest sendet es nur an Telegram, um den Login abzuschließen, und speichert es nie.</string>
-    <string name="two_step_forgot">Öffne in der Telegram-App Einstellungen › Privatsphäre und Sicherheit › Zweistufige Bestätigung und tippe auf \"Passwort vergessen?\". TeleNest kann es weder sehen noch zurücksetzen.</string>
+    <string name="two_step_info_private">TeleEndless sendet es nur an Telegram, um den Login abzuschließen, und speichert es nie.</string>
+    <string name="two_step_forgot">Öffne in der Telegram-App Einstellungen › Privatsphäre und Sicherheit › Zweistufige Bestätigung und tippe auf \"Passwort vergessen?\". TeleEndless kann es weder sehen noch zurücksetzen.</string>
     <string name="telegram_password_label">Telegram-Passwort</string>
     <string name="no_browser_found">Kein Browser zum Öffnen des Links gefunden.</string>
     <string name="two_step_page_title">Gib dein Telegram-Passwort ein</string>

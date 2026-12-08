@@ -14,12 +14,12 @@
         <item quantity="one">Delete %d item?</item>
         <item quantity="other">Delete %d items?</item>
     </plurals>
-    <string name="gallery_delete_message">Backups go to the Gallery trash and are deleted from the cloud after 30 days. Files on this phone are never deleted, and TeleNest will not back them up again (you can turn that back on in Gallery backup settings, under \"Backup stopped\").</string>
+    <string name="gallery_delete_message">Backups go to the Gallery trash and are deleted from the cloud after 30 days. Files on this phone are never deleted, and TeleEndless will not back them up again (you can turn that back on in Gallery backup settings, under \"Backup stopped\").</string>
     <string name="gallery_delete_cloud_only_warning">%d of them are NOT on this phone. After 30 days their cloud copy, the only copy, is deleted for good. Until then you can restore them from the trash.</string>
     <string name="gallery_delete_cloud_only_ack">I understand, delete them anyway</string>
     <string name="gallery_delete_local_skipped">%d selected items are not backed up yet: they stay on this phone and will not be backed up.</string>
     <string name="gallery_delete_confirm">Delete</string>
-    <string name="gallery_state_removed">Deleted in TeleNest (will not be backed up again)</string>
+    <string name="gallery_state_removed">Deleted in TeleEndless (will not be backed up again)</string>
     <string name="gallery_batch_deleting">Deleting…</string>
     <string name="gallery_batch_copying">Copying to Drive…</string>
     <string name="gallery_batch_saving">Saving to phone…</string>
@@ -35,7 +35,7 @@
         <item quantity="one">%d item saved</item>
         <item quantity="other">%d items saved</item>
     </plurals>
-    <string name="gallery_batch_saved_where">Saved in Download/TeleNest on this phone.</string>
+    <string name="gallery_batch_saved_where">Saved in Download/TeleEndless on this phone.</string>
     <string name="gallery_batch_copied_note">Items from this phone upload in the background; you can follow them on the Home screen.</string>
     <string name="gallery_batch_skipped_delete">%d items were left out (they are being uploaded right now).</string>
     <string name="gallery_batch_skipped_copy">%d items were left out (very large split backups, or they could not be read).</string>

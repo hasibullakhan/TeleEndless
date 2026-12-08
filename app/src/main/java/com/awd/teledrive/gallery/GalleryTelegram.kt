@@ -25,9 +25,11 @@ class GalleryTelegram @Inject constructor(
 ) {
     companion object {
         private const val TAG = "GalleryTelegram"
-        const val CHANNEL_TITLE = "TeleNest Gallery"
+        const val CHANNEL_TITLE = "TeleEndless Gallery"
+        /** Title used before the app was renamed (3.13.1 and older). Existing channels keep it. */
+        const val LEGACY_CHANNEL_TITLE = "TeleNest Gallery"
         /**
-         * Marks the Gallery channel. Deliberately does not contain "TeleNest" or "TeleDrive": the
+         * Marks the Gallery channel. Deliberately does not contain "TeleNest", "TeleEndless" or "TeleDrive": the
          * Drive treats channels whose description has those words as Drive folders, and older app
          * versions must keep ignoring the Gallery channel.
          */
@@ -178,7 +180,7 @@ class GalleryTelegram @Inject constructor(
         var best: Pair<Long, Int>? = null
         for (id in ids) {
             val chat = send(slot, TdApi.GetChat(id)) as? TdApi.Chat ?: continue
-            if (!chat.title.startsWith(CHANNEL_TITLE)) continue
+            if (!chat.title.startsWith(CHANNEL_TITLE) && !chat.title.startsWith(LEGACY_CHANNEL_TITLE)) continue
             if (!isGalleryChannel(slot, chat)) continue
             val type = chat.type as TdApi.ChatTypeSupergroup
             val date = (send(slot, TdApi.GetSupergroup(type.supergroupId)) as? TdApi.Supergroup)?.date ?: Int.MAX_VALUE

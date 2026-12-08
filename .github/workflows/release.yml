@@ -88,7 +88,7 @@ jobs:
         if: steps.check.outputs.exists == 'false'
         run: |
           V="${{ steps.ver.outputs.version }}"
-          cp app/build/outputs/apk/release/*.apk "TeleNest-v$V.apk"
+          cp app/build/outputs/apk/release/*.apk "TeleEndless-v$V.apk"
           # A version like 3.6.0-beta becomes a pre-release: installed apps read
           # releases/latest, which skips pre-releases, so a beta reaches only testers.
           PRE=""
@@ -104,8 +104,8 @@ jobs:
           else
             NOTES=(--generate-notes)
           fi
-          gh release create "v$V" "TeleNest-v$V.apk" \
-            --title "TeleNest v$V" \
+          gh release create "v$V" "TeleEndless-v$V.apk" \
+            --title "TeleEndless v$V" \
             "${NOTES[@]}" \
             $PRE \
             --target "${{ github.sha }}"
