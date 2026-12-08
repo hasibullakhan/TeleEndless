@@ -319,6 +319,28 @@ sequenceDiagram
     T-->>U: progress and notification
 ```
 
+### 6.1b Big files (over 1.95 GB) since 3.14.3-beta
+
+```mermaid
+flowchart TD
+    A["uploadFile: file over 1950 MiB"] --> B["Move the staged copy into split_jobs/group/source<br/>write job.json"]
+    B --> C["runSplitJob: hold TransferService for the whole job"]
+    C --> D["findPartCopies: local history, known ids, search by group id"]
+    D -->|"Telegram did not answer"| P["Pause: retry 30 s, then 1 to 10 min"]
+    D --> E["SplitResumePlan"]
+    E -->|"part still sending"| W["Wait for that message"]
+    E -->|"part missing or failed"| S["Cut part i from source, send it<br/>delete failed copies first"]
+    E -->|"every part sent"| M["Send master record with total size<br/>delete job folder"]
+    W --> D
+    S -->|"confirmed"| J["Write job.json, delete part file"] --> D
+    S -->|"failed"| P
+    S -->|"user cancel or source gone"| X["Delete every part in Telegram and the job"]
+    P -->|"Telegram ready, app opened, account switch, timer"| D
+```
+
+- The folder shows one item per big file. Its size comes from `SplitGroupIndex`: master record, else the running job, else the sum of all parts. A file with a missing part and no job is shown as incomplete (red), cannot be opened and can only be deleted.
+- Open: unencrypted video/audio streams from Telegram (`TdSplitPartReader`: `DownloadFile(offset, 0)` + `GetFileDownloadedPrefixSize`). Anything else (and encrypted files) is joined into `cache/joined/<group>/<name>` first. Save, offline and folder downloads always write one joined, size-checked file.
+
 ### 6.2 Reading the cloud (start, refresh, reinstall)
 
 ```mermaid
@@ -517,7 +539,7 @@ stateDiagram-v2
 
 | Work | Mechanism | When | What it does |
 |:--|:--|:--|:--|
-| Drive transfers | `TransferService` (foreground, `dataSync`) | While files are queued | Uploads and downloads with a progress notification |
+| Drive transfers | `TransferService` (foreground, `specialUse` on Android 14+, `dataSync` before) | While files are queued or a big upload runs | Uploads and downloads with a progress notification; a big upload holds it between parts |
 | Gallery backup | WorkManager expedited job + in-process run | Back up now, settings change, scheduled retry | One backup pass with a foreground notification |
 | Drive refresh | `BackupWorker`, periodic 6 hours | In the background | Refreshes the Drive list so the cache is current |
 | Gallery media observer | `ContentObserver` on `content://media` | While the app process lives | Notices files deleted on the phone within seconds |
