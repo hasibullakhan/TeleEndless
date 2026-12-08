@@ -640,7 +640,30 @@ class TransferRepository @Inject constructor(
         }
     }
 
+    private val cancelledKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    @Volatile private var cancelAllAt = 0L
+
+    /**
+     * True when the user cancelled this upload (one transfer, or all of them) after [sinceMs]: a split
+     * upload then stops for good, while a failed part only pauses it so it can be resumed.
+     */
+    fun wasCancelledByUser(key: String, sinceMs: Long): Boolean {
+        if (cancelAllAt >= sinceMs) return true
+        if (key in cancelledKeys) return true
+        synchronized(queue) {
+            var current = key
+            repeat(8) {
+                val next = idMigrationMap[current] ?: return false
+                if (next == current) return false
+                if (next in cancelledKeys) return true
+                current = next
+            }
+        }
+        return false
+    }
+
     fun cancelTransfer(uniqueId: String) {
+        cancelledKeys.add(uniqueId)
         if (uniqueId.startsWith("sync_")) {
             _cancelAllEvents.tryEmit(Unit)
         }
@@ -677,6 +700,7 @@ class TransferRepository @Inject constructor(
     }
 
     fun cancelAllTransfers(notifyExternal: Boolean = true) {
+        cancelAllAt = System.currentTimeMillis()
         if (notifyExternal) {
             _cancelAllEvents.tryEmit(Unit)
         }

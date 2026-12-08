@@ -4111,7 +4111,8 @@ fun DriveListItem(
                 } else if (item.createdAt > 0L) {
                     " • ${formatShortDate(item.createdAt)}"
                 } else ""
-                Text("${formatSize(item.size)}$dateStr", style = MaterialTheme.typography.bodySmall)
+                val splitNote = splitUploadNote(item)
+                Text("${formatSize(item.size)}$dateStr${if (splitNote != null) " • $splitNote" else ""}", style = MaterialTheme.typography.bodySmall)
             }
         },
         leadingContent = {
@@ -4258,7 +4259,8 @@ fun GoogleDriveItemActionBottomSheet(
                         is DriveItem.Folder -> "${item.itemCount} files • ${formatSize(item.totalSize)}"
                         is DriveItem.File -> {
                             val d = if (item.createdAt > 0L) " • ${formatShortDate(item.createdAt)}" else ""
-                            "${formatSize(item.size)}$d"
+                            val splitNote = splitUploadNote(item)
+                            "${formatSize(item.size)}$d${if (splitNote != null) " • $splitNote" else ""}"
                         }
                     }
                     Text(
@@ -5258,5 +5260,16 @@ private fun pinFolderToHomeScreen(
         ).show()
     } catch (e: Exception) {
         Toast.makeText(context, "Unable to add shortcut: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+/** "Uploading part 1 of 2" while a big file is still going up, or a waiting note when it is paused. */
+@Composable
+private fun splitUploadNote(item: DriveItem.File): String? {
+    if (!item.isSplitUploadPending) return null
+    return if (item.splitInterrupted) {
+        stringResource(R.string.split_upload_waiting)
+    } else {
+        stringResource(R.string.split_uploading_n, (item.splitUploadDone + 1).coerceAtMost(item.totalParts), item.totalParts)
     }
 }
