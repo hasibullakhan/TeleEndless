@@ -59,7 +59,9 @@ class TransferRepository @Inject constructor(
     private data class PendingTransfer(
         val remoteUniqueId: String,
         val isDownload: Boolean,
-        val block: suspend () -> Unit
+        val block: suspend () -> Unit,
+        /** Called once when the work is taken out of the queue without ever running (cancel, cancel all, duplicate). */
+        val onDropped: (() -> Unit)? = null
     )
 
     private val queue = linkedMapOf<String, PendingTransfer>()
@@ -313,13 +315,34 @@ class TransferRepository @Inject constructor(
     }
 
     fun saveToPublicDownloads(internalPath: String, fileName: String, originalTimestampMillis: Long = 0L): Boolean {
+        val source = File(internalPath)
+        if (!source.isFile) {
+            Log.e("TransferRepo", "Saving download failed: no file at $internalPath")
+            return false
+        }
+        val timestamp = originalTimestampMillis.takeIf { it > 0 }
+            ?: runCatching { com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(source) }.getOrDefault(0L)
+        return kotlinx.coroutines.runBlocking {
+            saveToPublicDownloadsFrom(fileName, timestamp) { output -> source.inputStream().use { it.copyTo(output) } }
+        }
+    }
+
+    /**
+     * Saves a new file named [fileName] in the chosen download folder (or Downloads) with the bytes
+     * [write] puts into the stream. Never overwrites. When [write] fails, the half-written entry is
+     * removed again and false is returned.
+     */
+    suspend fun saveToPublicDownloadsFrom(
+        fileName: String,
+        originalTimestampMillis: Long,
+        write: suspend (java.io.OutputStream) -> Unit
+    ): Boolean {
         return try {
-            val source = File(internalPath)
             val name = File(fileName).name
             require(name.isNotBlank() && name != "." && name != "..")
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                 ?: "application/octet-stream"
-            val timestamp = originalTimestampMillis.takeIf { it > 0 } ?: com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(source)
+            val timestamp = originalTimestampMillis
             var custom = secureSettings.getDownloadUri()
             if (!custom.isNullOrEmpty()) {
                 val tree = runCatching { DocumentFile.fromTreeUri(context, android.net.Uri.parse(custom)) }.getOrNull()
@@ -344,7 +367,7 @@ class TransferRepository @Inject constructor(
                     target = File(dir, "${File(name).nameWithoutExtension} (${suffix++})" + File(name).extension.let { if (it.isEmpty()) "" else ".$it" })
                 }
                 try {
-                    source.inputStream().use { input -> target.outputStream().use { input.copyTo(it) } }
+                    target.outputStream().use { write(it) }
                     com.awd.teledrive.core.utils.FileUtils.restoreOriginalTimestampAndScan(context, target, timestamp)
                 } catch (e: Exception) { target.delete(); throw e }
             } else {
@@ -361,7 +384,7 @@ class TransferRepository @Inject constructor(
                     requireNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
                 }
                 try {
-                    requireNotNull(resolver.openOutputStream(uri)).use { output -> source.inputStream().use { it.copyTo(output) } }
+                    requireNotNull(resolver.openOutputStream(uri)).use { output -> write(output) }
                     if (custom.isNullOrEmpty()) {
                         val values = ContentValues().apply {
                             put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -372,6 +395,8 @@ class TransferRepository @Inject constructor(
                 } catch (e: Exception) { runCatching { resolver.delete(uri, null, null) }; throw e }
             }
             true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("TransferRepo", "Saving download failed", e)
             false
@@ -403,6 +428,7 @@ class TransferRepository @Inject constructor(
         isDownload: Boolean,
         totalSize: Long,
         localPath: String? = null,
+        onDropped: (() -> Unit)? = null,
         block: suspend () -> Unit
     ) {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -410,7 +436,10 @@ class TransferRepository @Inject constructor(
 
             dbMutex.withLock {
                 val isStartingNewBatch = synchronized(queue) {
-                    if (activeTransferId == key || queue.containsKey(key)) return@launch
+                    if (activeTransferId == key || queue.containsKey(key)) {
+                        runCatching { onDropped?.invoke() }
+                        return@launch
+                    }
                     activeTransferId == null && queue.isEmpty()
                 }
                 if (isStartingNewBatch) {
@@ -431,7 +460,7 @@ class TransferRepository @Inject constructor(
                     )
                 )
                 // The processor and Cancel actions can only see work with a persisted transfer row.
-                synchronized(queue) { queue[key] = PendingTransfer(key, isDownload, block) }
+                synchronized(queue) { queue[key] = PendingTransfer(key, isDownload, block, onDropped) }
             }
 
             processQueue()
@@ -449,6 +478,7 @@ class TransferRepository @Inject constructor(
 
             scope.launch {
                 var failed = false
+                var started = false
                 try {
                     dbMutex.withLock {
                         val targetId = synchronized(queue) { resolveIdLocked(next.remoteUniqueId) }
@@ -459,12 +489,14 @@ class TransferRepository @Inject constructor(
                         }
                     }
 
+                    started = true
                     next.block()
                 } catch (e: Exception) {
                     failed = true
                     Log.e("TransferRepo", "Error in queued task ${next.remoteUniqueId}: ${e.message}")
                 } finally {
                     withContext(NonCancellable) {
+                        if (!started) runCatching { next.onDropped?.invoke() }
                         // A transfer whose work broke off is never left "running" (the notification
                         // and the list would wait for it forever).
                         if (failed) runCatching {
@@ -614,11 +646,12 @@ class TransferRepository @Inject constructor(
         }
         scope.launch {
             dbMutex.withLock {
-                val foundInQueue = synchronized(queue) {
+                val removed = synchronized(queue) {
                     completionDeferreds[uniqueId]?.complete(Unit)
-                    queue.remove(uniqueId) != null
+                    queue.remove(uniqueId)
                 }
-                if (foundInQueue) {
+                if (removed != null) {
+                    runCatching { removed.onDropped?.invoke() }
                     transferDao.updateProgress(uniqueId, 0f, Status.CANCELLED, 0L)
                     return@withLock
                 }
@@ -647,13 +680,16 @@ class TransferRepository @Inject constructor(
         if (notifyExternal) {
             _cancelAllEvents.tryEmit(Unit)
         }
-        synchronized(queue) {
+        val dropped = synchronized(queue) {
+            val waiting = queue.values.mapNotNull { it.onDropped }
             queue.clear()
             activeTransferId = null
             completionDeferreds.values.forEach { it.complete(Unit) }
             completionDeferreds.clear()
             idMigrationMap.clear()
+            waiting
         }
+        dropped.forEach { runCatching { it() } }
         scope.launch {
             dbMutex.withLock {
                 try {

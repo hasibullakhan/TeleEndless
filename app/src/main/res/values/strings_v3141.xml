@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.1-beta: safer move, download and split upload -->
+    <string name="move_not_confirmed">Telegram did not confirm %1$d item(s). They stay where they were. Try again later.</string>
+    <string name="folder_move_incomplete">Not every file of the folder could be moved. The folder was kept, nothing was deleted. Try again later.</string>
+    <string name="download_unavailable">The file could not be downloaded from Telegram. Try again later.</string>
+    <string name="download_parts_missing">Some parts of this big file are missing in Telegram, so it cannot be put back together.</string>
+    <string name="download_no_space">Not enough free space on the phone for this file.</string>
+    <string name="split_upload_failed">The big file could not be uploaded completely. The parts that arrived were removed. Try again.</string>
+</resources>

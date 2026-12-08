@@ -9,22 +9,28 @@ import java.io.File
 
 object FileSharingHelper {
     fun shareFile(context: Context, filePath: String, mimeType: String) {
-        val file = File(filePath)
-        if (!file.exists()) return
+        try {
+            val file = File(filePath)
+            if (!file.exists()) return
 
-        val uri: Uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.provider",
-            file
-        )
+            // Throws IllegalArgumentException for a file outside file_paths.xml (never crash for that).
+            val uri: Uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.provider",
+                file
+            )
 
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mimeType
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+
+            context.startActivity(Intent.createChooser(intent, context.getString(R.string.share)))
+        } catch (e: Exception) {
+            android.util.Log.w("FileSharingHelper", "Share failed", e)
+            android.widget.Toast.makeText(context, context.getString(R.string.err_open_app), android.widget.Toast.LENGTH_SHORT).show()
         }
-        
-        context.startActivity(Intent.createChooser(intent, context.getString(R.string.share)))
     }
 
     fun openFileExternally(context: Context, filePath: String, mimeType: String) {

@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <!-- Only the app's own cache/files and the shared storage are shareable.
+         root-path (the whole file system, incl. databases and settings) was removed in 3.14.1-beta. -->
     <cache-path name="my_cache" path="." />
     <files-path name="my_files" path="." />
     <external-path name="my_external" path="." />
-    <root-path name="root" path="." />
 </paths>

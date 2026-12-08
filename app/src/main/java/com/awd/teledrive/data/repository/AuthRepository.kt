@@ -94,6 +94,8 @@ class AuthRepository @Inject constructor(
     companion object {
         private const val KEY_SAVED_ACCOUNTS = "saved_accounts_json"
         private const val KEY_ACTIVE_SLOT = "active_account_slot"
+        /** Longest wait for Telegram to confirm a logout before the account's local data is removed anyway. */
+        private const val LOGOUT_WAIT_MS = 15_000L
     }
 
     fun getApiId(slotId: String = _activeSlotId.value): Int {
@@ -136,6 +138,7 @@ class AuthRepository @Inject constructor(
                 val update = slotUpdate.update
                 when (update) {
                     is TdApi.UpdateAuthorizationState -> {
+                        if (slot in removingSlots) return@collect
                         if (slot == _activeSlotId.value) {
                             _authState.value = update.authorizationState
                         }
@@ -306,6 +309,12 @@ class AuthRepository @Inject constructor(
             }
         }
     }
+
+    /**
+     * Accounts being removed: their TDLib client is logging out and their files are deleted next.
+     * Their state updates are ignored (they must not move the login screen or restart the client).
+     */
+    private val removingSlots = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun getTdlibDirectoryForSlot(slotId: String): String {
         val clean = slotId.ifBlank { "default" }
@@ -605,38 +614,89 @@ class AuthRepository @Inject constructor(
 
     fun removeAccount(slotId: String) {
         val clean = slotId.ifBlank { "default" }
+        if (!removingSlots.add(clean)) return // already being removed
         val remaining = _savedAccounts.value.filter { it.slotId != clean }
         saveAccountsToPrefs(remaining)
 
-        telegramClient.sendToSlot(clean, TdApi.LogOut()) {
-            cleanupSlotStorage(clean)
-        }
-        cleanupSlotStorage(clean)
+        val wasActive = _activeSlotId.value == clean
+        val nextAccount = if (wasActive) remaining.firstOrNull() else null
+        // Removing the last account on "default" reuses that same slot for the next sign-in. Its new
+        // client may only start once the old one has logged out and its files are gone (before, the
+        // late logout answer deleted the new sign-in's session and settings).
+        val reuseSameSlot = wasActive && nextAccount == null && clean == "default"
 
-        if (_activeSlotId.value == clean) {
-            val nextAccount = remaining.firstOrNull()
+        if (wasActive) {
             if (nextAccount != null) {
                 switchToAccount(nextAccount.slotId)
             } else {
-                _userProfile.value = null
-                _isAddingNewAccount.value = false
-                _authError.value = null
-                accountsPrefs.edit().putString(KEY_ACTIVE_SLOT, "default").apply()
-                _activeSlotId.value = "default"
-                tdlibParamsSentBySlot.remove("default")
-                pendingPhoneBySlot.remove("default")
-                phoneBeingSentBySlot.remove("default")
-                secureSettings.saveInt("api_id_default", 0)
-                secureSettings.saveString("api_hash_default", "")
-                secureSettings.saveInt("api_id", 0)
-                secureSettings.saveString("api_hash", "")
-                secureSettings.saveBoolean("api_explicitly_cleared", true)
-                accountDatabaseManager.switchAccountSlot("default")
-                telegramClient.recreateSlotClient("default")
-                telegramClient.switchSlot("default")
-                _authState.value = TdApi.AuthorizationStateWaitTdlibParameters()
+                resetToEmptyDefaultSlot(startClient = !reuseSameSlot)
             }
         }
+
+        scope.launch {
+            // 1. Log out on Telegram's side (ends the session there). Never wait for ever: offline,
+            //    the local data is removed all the same.
+            val closed = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val watcher = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                telegramClient.slotUpdates.collect { u ->
+                    if (u.slotId == clean && (u.update as? TdApi.UpdateAuthorizationState)?.authorizationState is TdApi.AuthorizationStateClosed) {
+                        closed.complete(Unit)
+                    }
+                }
+            }
+            val loggedOut = kotlinx.coroutines.CompletableDeferred<Unit>()
+            telegramClient.sendToSlot(clean, TdApi.LogOut()) { loggedOut.complete(Unit) }
+            kotlinx.coroutines.withTimeoutOrNull(LOGOUT_WAIT_MS) {
+                loggedOut.await()
+                closed.await()
+            }
+            watcher.cancel()
+
+            // 2. Delete this account's data exactly once, with no client allowed on the slot meanwhile.
+            telegramClient.blockSlot(clean)
+            try {
+                cleanupSlotStorage(clean)
+            } finally {
+                telegramClient.unblockSlot(clean)
+                removingSlots.remove(clean)
+            }
+
+            // 3. Only now may the next sign-in start on the same slot.
+            if (reuseSameSlot && _activeSlotId.value == "default" && _savedAccounts.value.none { it.slotId == "default" }) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) { startEmptyDefaultClient() }
+            }
+        }
+    }
+
+    /** No account left: the app goes back to the sign-in screen on the "default" slot. */
+    private fun resetToEmptyDefaultSlot(startClient: Boolean) {
+        _userProfile.value = null
+        _isAddingNewAccount.value = false
+        _authError.value = null
+        accountsPrefs.edit().putString(KEY_ACTIVE_SLOT, "default").apply()
+        _activeSlotId.value = "default"
+        tdlibParamsSentBySlot.remove("default")
+        pendingPhoneBySlot.remove("default")
+        phoneBeingSentBySlot.remove("default")
+        secureSettings.saveInt("api_id_default", 0)
+        secureSettings.saveString("api_hash_default", "")
+        secureSettings.saveInt("api_id", 0)
+        secureSettings.saveString("api_hash", "")
+        secureSettings.saveBoolean("api_explicitly_cleared", true)
+        accountDatabaseManager.switchAccountSlot("default")
+        if (startClient) {
+            startEmptyDefaultClient()
+        } else {
+            // The old session is still logging out on this slot: show "loading" until it is gone.
+            _authState.value = TdApi.AuthorizationStateLoggingOut()
+        }
+    }
+
+    private fun startEmptyDefaultClient() {
+        tdlibParamsSentBySlot.remove("default")
+        telegramClient.recreateSlotClient("default")
+        telegramClient.switchSlot("default")
+        _authState.value = TdApi.AuthorizationStateWaitTdlibParameters()
     }
 
     private fun saveCredentialsForSlot(slotId: String, apiId: Int, apiHash: String) {
