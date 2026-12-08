@@ -34,7 +34,9 @@ data class SplitFileMaster(
     val isEncrypted: Boolean = false,
     val partMessageIds: List<Long> = emptyList(),
     val metadataMessageId: Long = 0L,
-    val originalTimestamp: Long = 0L
+    val originalTimestamp: Long = 0L,
+    /** Chat that holds the parts (0 = not recorded, files from before 3.14.3). */
+    val chatId: Long = 0L
 )
 
 @Serializable

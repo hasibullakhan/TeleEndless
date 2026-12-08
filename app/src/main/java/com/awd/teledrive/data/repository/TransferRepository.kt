@@ -77,6 +77,24 @@ class TransferRepository @Inject constructor(
     private val _cancelAllEvents = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val cancelAllEvents: kotlinx.coroutines.flow.SharedFlow<Unit> = _cancelAllEvents.asSharedFlow()
 
+    /**
+     * Long jobs (a big file uploaded in parts) that must keep the transfer service running even
+     * between two parts, when no single transfer is active. Key = job id, value = notification text.
+     */
+    private val _keepAlive = MutableStateFlow<Map<String, String>>(emptyMap())
+    val keepAlive: StateFlow<Map<String, String>> = _keepAlive.asStateFlow()
+
+    fun holdService(key: String, text: String) {
+        _keepAlive.value = _keepAlive.value + (key to text)
+    }
+
+    fun releaseService(key: String) {
+        _keepAlive.value = _keepAlive.value - key
+    }
+
+    /** True when "cancel all" was pressed after [sinceMs]. */
+    fun cancelAllPressedSince(sinceMs: Long): Boolean = cancelAllAt >= sinceMs
+
     // In-memory preview transfer state so opening files in PreviewScreen never triggers phantom notification bar downloads
     private val _previewTransfers = MutableStateFlow<Map<String, TransferInfo>>(emptyMap())
     val previewTransfers: StateFlow<Map<String, TransferInfo>> = _previewTransfers.asStateFlow()

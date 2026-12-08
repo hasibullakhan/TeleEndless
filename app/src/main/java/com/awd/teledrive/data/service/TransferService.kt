@@ -94,7 +94,11 @@ class TransferService : Service() {
     }
 
     private fun startForegroundCompat(notification: android.app.Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // "specialUse": a user-started upload can take many hours; dataSync is limited to
+            // 6 hours a day on Android 15+ (the app is not distributed through Google Play).
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -107,6 +111,11 @@ class TransferService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
         stopSelf()
+    }
+
+    /** Android 15+ time limit reached (should not happen with specialUse): stop cleanly instead of crashing. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        shutDown()
     }
 
     override fun onDestroy() {
@@ -130,7 +139,8 @@ class TransferService : Service() {
 
         serviceScope.launch {
             delay(400)
-            transferRepository.transfers.collectLatest { transfers ->
+            kotlinx.coroutines.flow.combine(transferRepository.transfers, transferRepository.keepAlive) { t, k -> t to k }
+                .collectLatest { (transfers, holds) ->
                 if (isStopping) return@collectLatest
                 val allValues = transfers.values.toList()
                 val transferring = allValues.filter {
@@ -142,6 +152,14 @@ class TransferService : Service() {
                 }
                 val completed = allValues.filter { it.status == TransferRepository.Status.COMPLETED }
 
+                if (transferring.isEmpty() && holds.isNotEmpty()) {
+                    // A big upload is between two parts (or waiting to continue): never stop here,
+                    // Android would not let the app start the service again from the background.
+                    val held = createNotification(holds.values.first(), 0f, true, null, true, indeterminate = true)
+                    lastForegroundNotification = held
+                    notificationManager.notify(NOTIFICATION_ID, held)
+                    return@collectLatest
+                }
                 if (transferring.isEmpty()) {
                     if (!summaryShown && sawActiveEver && completed.isNotEmpty()) {
                         val completedUploads = completed.filter { !it.isDownload }
@@ -221,6 +239,7 @@ class TransferService : Service() {
                     val notification = if (totalBatchCount == 1 && activeSessionItems.size == 1) {
                         val transfer = activeSessionItems.first()
                         val text = when {
+                            holds.isNotEmpty() && !transfer.isDownload -> holds.values.first()
                             transfer.status.startsWith("Memecah") || transfer.status.startsWith("Splitting") ->
                                 getString(R.string.splitting_file, transfer.fileName)
                             transfer.status.startsWith("Menggabungkan") || transfer.status.startsWith("Merging") ->
@@ -299,7 +318,8 @@ class TransferService : Service() {
         progress: Float,
         ongoing: Boolean,
         uniqueId: String? = null,
-        isMulti: Boolean = false
+        isMulti: Boolean = false,
+        indeterminate: Boolean = false
     ): android.app.Notification {
         val appLogoBitmap = try {
             android.graphics.BitmapFactory.decodeResource(resources, R.drawable.ic_telenest_logo)
@@ -311,7 +331,7 @@ class TransferService : Service() {
             .setContentText(content)
             .setSmallIcon(R.drawable.ic_stat_telenest)
             .setLargeIcon(appLogoBitmap)
-            .setProgress(100, (progress * 100f).roundToInt().coerceIn(0, 100), false)
+            .setProgress(100, (progress * 100f).roundToInt().coerceIn(0, 100), indeterminate)
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
             .setOnlyAlertOnce(true)

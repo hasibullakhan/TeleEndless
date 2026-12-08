@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.3-beta -->
+    <string name="split_no_space">এই বড় ফাইলের জন্য phone-এ যথেষ্ট জায়গা নেই।</string>
+    <string name="split_source_lost">বড় ফাইলের আপলোড শেষ হয়নি, কারণ phone-এর ফাইলটা নেই বা বদলে গেছে। আবার আপলোড দে।</string>
+</resources>

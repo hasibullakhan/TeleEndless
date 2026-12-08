@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 3.14.3-beta: big files done right -->
+    <string name="split_no_space">Not enough free space on the phone for this big file.</string>
+    <string name="split_source_lost">The big upload could not finish because the file on the phone is gone or changed. Upload it again.</string>
+</resources>
