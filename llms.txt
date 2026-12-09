@@ -1,0 +1,32 @@
+# TeleEndless
+
+> TeleEndless turns your own Telegram account into a private cloud drive, a photo and video backup, and an encrypted vault. Free, open source, no middleman server.
+
+## What it is
+
+- Android app that stores your files in your own Telegram account (Telegram cloud storage)
+- Gallery backup, encrypted vault, Drive-style file manager
+- Free and open source (MIT), no ads, no tracking, no TeleEndless server
+
+## Pages
+
+- [TeleEndless — home](https://teleendless.com/): download the Android APK, features, FAQ, security details
+- [Tutorial](https://tutorial.teleendless.com/): step-by-step setup guide, 10 steps with pictures, in 11 languages
+- [Privacy Policy](https://teleendless.com/privacy-policy.html): what data the app and site collect and your GDPR rights
+
+## Download and source
+
+- [Latest APK](https://github.com/hasibullakhan/TeleEndless/releases/latest)
+- [All releases](https://github.com/hasibullakhan/TeleEndless/releases)
+- Source code: https://github.com/hasibullakhan/TeleEndless
+
+## Contact
+
+- Email: contact@teleendless.com
+- Website: https://teleendless.com/
+
+
+
+
+
+
