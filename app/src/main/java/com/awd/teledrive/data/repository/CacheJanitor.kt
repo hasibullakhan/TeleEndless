@@ -33,7 +33,8 @@ import javax.inject.Singleton
 class CacheJanitor @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val telegramClient: TelegramClient,
-    private val settingsRepository: SettingsRepository
+    private val settingsRepository: SettingsRepository,
+    private val transferRepository: dagger.Lazy<TransferRepository>
 ) {
     data class Usage(
         val limitBytes: Long = 0L,
@@ -50,9 +51,22 @@ class CacheJanitor @Inject constructor(
     private val mutex = Mutex()
     private val processStartMs = System.currentTimeMillis()
     @Volatile private var started = false
+    @Volatile private var appInForeground = true
 
     private val _usage = MutableStateFlow(Usage())
     val usage = _usage.asStateFlow()
+
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground = inForeground
+    }
+
+    private fun hasActiveTransfers(): Boolean {
+        return runCatching {
+            transferRepository.get().transfers.value.values.any {
+                it.status != "COMPLETED" && it.status != "FAILED" && it.status != "CANCELLED"
+            }
+        }.getOrDefault(false)
+    }
 
     fun start() {
         if (started) return
@@ -65,7 +79,8 @@ class CacheJanitor @Inject constructor(
         scope.launch { settingsRepository.cacheLimitEvent.collect { enforceNow() } }
         scope.launch {
             while (true) {
-                delay(PERIOD_MS)
+                val periodMs = if (appInForeground || hasActiveTransfers()) ACTIVE_PERIOD_MS else IDLE_PERIOD_MS
+                delay(periodMs)
                 enforceNow()
             }
         }
@@ -92,6 +107,7 @@ class CacheJanitor @Inject constructor(
         val entries = CacheFiles.trimmableEntries(context)
         val fixed = CacheFiles.fixedCacheBytes(context)
         val live = telegramClient.liveSlotIds()
+        val removedPaths = HashSet<String>()
 
         if (limit > 0L) {
             val budget = (limit - fixed).coerceAtLeast(0L)
@@ -118,10 +134,15 @@ class CacheJanitor @Inject constructor(
                                 PROTECT_NEW_SECONDS, previewTypes(), null, null, false, 0
                             )) { }
                         }
+                        files.forEach { removedPaths.add(it.path) }
                     } else {
                         // App previews, and accounts whose Telegram client is not running: delete directly.
                         // Telegram notices missing files and downloads them again when needed.
-                        files.forEach { runCatching { File(it.path).delete() } }
+                        files.forEach { entry ->
+                            if (runCatching { File(entry.path).delete() }.getOrDefault(false)) {
+                                removedPaths.add(entry.path)
+                            }
+                        }
                     }
                 }
                 Log.i(TAG, "Over the limit: ${plan.remove.size} old files (${plan.remove.sumOf { it.size } / 1024} KB) removed")
@@ -139,7 +160,24 @@ class CacheJanitor @Inject constructor(
                 telegramClient.sendToSlot(slot, TdApi.SetOption("storage_max_time_from_last_access", TdApi.OptionValueInteger(NO_AGE_LIMIT_SECONDS.toLong())))
             }
         }
-        refreshUsage()
+
+        // Reuse the first walk instead of performing a second full filesystem traversal.
+        var thumbs = 0L
+        var media = 0L
+        entries.forEach { e ->
+            if (e.path !in removedPaths) {
+                if (e.preview) thumbs += e.size else media += e.size
+            }
+        }
+        val counted = thumbs + media + fixed
+        val prev = _usage.value
+        _usage.value = prev.copy(
+            limitBytes = limit,
+            countedBytes = counted,
+            thumbnailBytes = thumbs + fixed,
+            mediaBytes = media,
+            totalBytes = maxOf(counted + prev.tempBytes + prev.offlineBytes + prev.systemBytes, counted)
+        )
     }
 
     /** Recomputes what the Storage Details screen shows. */
@@ -170,7 +208,8 @@ class CacheJanitor @Inject constructor(
 
     companion object {
         private const val TAG = "CacheJanitor"
-        private const val PERIOD_MS = 3 * 60_000L
+        private const val ACTIVE_PERIOD_MS = 3 * 60_000L
+        private const val IDLE_PERIOD_MS = 15 * 60_000L
         /** Files written in the last minutes are kept (downloads and previews being made right now). */
         private const val PROTECT_NEW_SECONDS = 120
         private const val PROTECT_NEW_MS = PROTECT_NEW_SECONDS * 1000L

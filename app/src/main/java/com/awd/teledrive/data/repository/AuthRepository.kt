@@ -285,15 +285,30 @@ class AuthRepository @Inject constructor(
                     // Automatically switch to the existing slot, log out the duplicate Telegram session, and clean up storage
                     val existingSlot = duplicateSlotAccount.slotId
                     switchToAccount(existingSlot)
-                    scope.launch {
-                        val loggedOut = kotlinx.coroutines.CompletableDeferred<Unit>()
-                        telegramClient.sendToSlot(slotId, TdApi.LogOut()) { loggedOut.complete(Unit) }
-                        kotlinx.coroutines.withTimeoutOrNull(LOGOUT_WAIT_MS) { loggedOut.await() }
-                        telegramClient.blockSlot(slotId)
-                        try {
-                            cleanupSlotStorage(slotId)
-                        } finally {
-                            telegramClient.unblockSlot(slotId)
+                    if (removingSlots.add(slotId)) {
+                        scope.launch {
+                            val closed = kotlinx.coroutines.CompletableDeferred<Unit>()
+                            val watcher = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                                telegramClient.slotUpdates.collect { u ->
+                                    if (u.slotId == slotId && (u.update as? TdApi.UpdateAuthorizationState)?.authorizationState is TdApi.AuthorizationStateClosed) {
+                                        closed.complete(Unit)
+                                    }
+                                }
+                            }
+                            val loggedOut = kotlinx.coroutines.CompletableDeferred<Unit>()
+                            telegramClient.sendToSlot(slotId, TdApi.LogOut()) { loggedOut.complete(Unit) }
+                            kotlinx.coroutines.withTimeoutOrNull(LOGOUT_WAIT_MS) {
+                                loggedOut.await()
+                                closed.await()
+                            }
+                            watcher.cancel()
+                            telegramClient.blockSlot(slotId)
+                            try {
+                                cleanupSlotStorage(slotId)
+                            } finally {
+                                telegramClient.unblockSlot(slotId)
+                                removingSlots.remove(slotId)
+                            }
                         }
                     }
                     return@sendToSlot
@@ -381,7 +396,13 @@ class AuthRepository @Inject constructor(
                 }
             }
             is TdApi.AuthorizationStateWaitRegistration -> {
-                telegramClient.sendToSlot(slotId, TdApi.RegisterUser("TeleEndless", "User", false))
+                // #32: Never register silently. Let LoginScreen ask for name and show Telegram's Terms.
+                pendingPhoneBySlot.remove(slotId)
+                phoneBeingSentBySlot.remove(slotId)
+                codeSubmissionInFlightBySlot.remove(slotId)
+                if (slotId == _activeSlotId.value) {
+                    _authError.value = null
+                }
             }
             is TdApi.AuthorizationStateClosed -> {
                 tdlibParamsSentBySlot.remove(slotId)
@@ -891,6 +912,58 @@ class AuthRepository @Inject constructor(
                 }
             }
         }
+    }
+
+    fun resendAuthenticationCode() {
+        val slot = _activeSlotId.value.ifBlank { "default" }
+        _authError.value = null
+        telegramClient.sendToSlot(slot, TdApi.ResendAuthenticationCode(null)) { result ->
+            if (result is TdApi.Error && slot == _activeSlotId.value) {
+                val msg = result.message.orEmpty()
+                if (!isBenignTdlibError(msg)) {
+                    _authError.value = msg
+                }
+            }
+        }
+    }
+
+    fun registerUser(firstName: String, lastName: String) {
+        val slot = _activeSlotId.value.ifBlank { "default" }
+        val cleanFirst = firstName.trim()
+        val cleanLast = lastName.trim()
+        if (cleanFirst.isEmpty()) return
+        if (!codeSubmissionInFlightBySlot.add(slot)) return
+        _authError.value = null
+        telegramClient.sendToSlot(slot, TdApi.RegisterUser(cleanFirst, cleanLast, false)) { result ->
+            codeSubmissionInFlightBySlot.remove(slot)
+            if (result is TdApi.Error && slot == _activeSlotId.value) {
+                val msg = result.message.orEmpty()
+                if (!isBenignTdlibError(msg) && _authState.value !is TdApi.AuthorizationStateReady) {
+                    _authError.value = msg
+                }
+            }
+        }
+    }
+
+    /** Clears stuck in-flight markers after a UI timeout so the user can retry cleanly (#18). */
+    fun clearInFlightSubmissions() {
+        val slot = _activeSlotId.value.ifBlank { "default" }
+        phoneBeingSentBySlot.remove(slot)
+        codeSubmissionInFlightBySlot.remove(slot)
+        passwordSubmissionInFlightBySlot.remove(slot)
+    }
+
+    /** Resets an in-progress login step (code, registration, unsupported state) back to phone entry. */
+    fun restartLoginFlow() {
+        val slot = _activeSlotId.value.ifBlank { "default" }
+        _authError.value = null
+        pendingPhoneBySlot.remove(slot)
+        phoneBeingSentBySlot.remove(slot)
+        codeSubmissionInFlightBySlot.remove(slot)
+        passwordSubmissionInFlightBySlot.remove(slot)
+        tdlibParamsSentBySlot.remove(slot)
+        _authState.value = TdApi.AuthorizationStateWaitPhoneNumber()
+        telegramClient.sendToSlot(slot, TdApi.LogOut()) {}
     }
 
     fun setLocalError(message: String?) {

@@ -70,6 +70,7 @@ internal fun noticeText(notice: VaultNotice): Int = when (notice) {
     VaultNotice.KEY_SAVED -> R.string.vault_notice_key_saved
     VaultNotice.KEY_FILE_INVALID -> R.string.vault_notice_key_file_invalid
     VaultNotice.ALREADY_EXISTS -> R.string.vault_notice_already_exists
+    VaultNotice.UPLOADS_CANCELLED_ACCOUNT_SWITCH -> R.string.vault_notice_uploads_cancelled_account_switch
 }
 
 /**

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Login & Auth (#18, #32) -->
+    <string name="login_timeout_error">Telegram did not respond in time. Check your connection and try again.</string>
+    <string name="login_register_first_name_required">Please enter your first name to create your Telegram account.</string>
+    <string name="login_register_title">Create Telegram account</string>
+    <string name="login_register_desc">This phone number is not registered on Telegram yet. Enter your name to finish creating your account.</string>
+    <string name="login_register_first_name">First name</string>
+    <string name="login_register_last_name">Last name (optional)</string>
+    <string name="login_register_create_account">Create account</string>
+    <string name="login_code_sent_telegram">Code sent to your Telegram app on another device.</string>
+    <string name="login_code_sent_sms">Code sent by SMS.</string>
+    <string name="login_code_sent_call">Telegram will call you with the code.</string>
+    <string name="login_code_sent_fragment">Code sent via Fragment.</string>
+    <string name="login_resend_code">Resend code</string>
+    <string name="login_resend_code_wait">Resend code in %1$ds</string>
+    <string name="login_start_over">Start over</string>
+    <string name="login_unsupported_state_title">Sign-in step not supported</string>
+    <string name="login_unsupported_state_msg">Telegram asked for an unsupported sign-in step (%1$s). Start over to sign in with your phone number.</string>
+
+    <!-- Share split file (Follow-up 3) -->
+    <string name="share_split_file_unsupported">Large split files cannot be shared directly as one file. Download the file first, then share it from your phone.</string>
+
+    <!-- Vault account switch notice (A6.2) -->
+    <string name="vault_notice_uploads_cancelled_account_switch">Active Vault uploads were stopped because you switched accounts.</string>
+
+    <!-- Updater checksum enforcement (#30) -->
+    <string name="update_checksum_missing_title">Cannot verify update automatically</string>
+    <string name="update_checksum_missing">This release is missing a SHA-256 checksum, so in-app install was blocked for your safety. You can open the official release page in your browser instead.</string>
+    <string name="update_open_release_page">Open release page in browser</string>
+
+    <!-- Secure storage fallback warning (A5/#16) -->
+    <string name="secure_storage_fallback_title">Phone secure storage unavailable</string>
+    <string name="secure_storage_fallback_msg">Android Keystore could not be opened on this device. Sensitive keys are kept in memory only and will not stay saved after closing the app. Restarting your phone usually fixes this.</string>
+</resources>

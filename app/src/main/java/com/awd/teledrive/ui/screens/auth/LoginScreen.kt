@@ -129,8 +129,11 @@ fun LoginScreen(
         onClearError = viewModel::clearError,
         onLoginSubmit = viewModel::onLoginSubmit,
         onCodeSubmit = viewModel::onCodeSubmit,
+        onResendCode = viewModel::onResendCode,
+        onRegisterSubmit = viewModel::onRegisterSubmit,
         onPasswordSubmit = viewModel::onPasswordSubmit,
         onResetApi = viewModel::onResetApi,
+        onRestartLogin = viewModel::onRestartLogin,
         onCancelAddAccount = {
             if (viewModel.cancelAddNewAccount()) {
                 onLoginSuccess()
@@ -154,8 +157,11 @@ fun LoginContent(
     initialApiHash: String = "",
     onLoginSubmit: (String, String, String) -> Unit,
     onCodeSubmit: (String) -> Unit,
+    onResendCode: () -> Unit = {},
+    onRegisterSubmit: (String, String) -> Unit = { _, _ -> },
     onPasswordSubmit: (String) -> Unit,
     onResetApi: () -> Unit,
+    onRestartLogin: () -> Unit = {},
     onCancelAddAccount: () -> Unit = {}
 ) {
     // Keep all 3 boxes blank by default so previous account credentials are never pre-populated
@@ -163,6 +169,8 @@ fun LoginContent(
     var apiHash by remember { mutableStateOf("") }
     var phoneNumber by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    var firstName by remember { mutableStateOf("") }
+    var lastName by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var isPasswordVisible by remember { mutableStateOf(false) }
     var showCountryPickerDialog by remember { mutableStateOf(false) }
@@ -253,6 +261,8 @@ fun LoginContent(
                                 imageVector = when (uiState) {
                                     is LoginUiState.EnteringCode -> Icons.Default.Sms
                                     is LoginUiState.EnteringPassword -> Icons.Default.LockPerson
+                                    is LoginUiState.Registering -> Icons.Default.PersonAddAlt1
+                                    is LoginUiState.UnsupportedState -> Icons.Default.ErrorOutline
                                     is LoginUiState.InitialSetup -> Icons.Default.PersonAddAlt1
                                     else -> Icons.AutoMirrored.Filled.Login
                                 },
@@ -275,6 +285,8 @@ fun LoginContent(
                         }
                         is LoginUiState.EnteringCode -> stringResource(R.string.enter_code)
                         is LoginUiState.EnteringPassword -> stringResource(R.string.two_step_page_title)
+                        is LoginUiState.Registering -> stringResource(R.string.login_register_title)
+                        is LoginUiState.UnsupportedState -> stringResource(R.string.login_unsupported_state_title)
                         else -> stringResource(R.string.app_name)
                     },
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
@@ -288,8 +300,16 @@ fun LoginContent(
                         } else {
                             stringResource(R.string.login_desc)
                         }
-                        is LoginUiState.EnteringCode -> stringResource(R.string.code_sent)
+                        is LoginUiState.EnteringCode -> when (uiState.deliveryKind) {
+                            CodeDeliveryKind.TELEGRAM_APP -> stringResource(R.string.login_code_sent_telegram)
+                            CodeDeliveryKind.SMS -> stringResource(R.string.login_code_sent_sms)
+                            CodeDeliveryKind.CALL -> stringResource(R.string.login_code_sent_call)
+                            CodeDeliveryKind.FRAGMENT -> stringResource(R.string.login_code_sent_fragment)
+                            CodeDeliveryKind.OTHER -> stringResource(R.string.code_sent)
+                        }
                         is LoginUiState.EnteringPassword -> stringResource(R.string.account_protected)
+                        is LoginUiState.Registering -> stringResource(R.string.login_register_desc)
+                        is LoginUiState.UnsupportedState -> stringResource(R.string.login_unsupported_state_msg, uiState.stateName)
                         else -> ""
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -503,6 +523,15 @@ fun LoginContent(
                     }
 
                     is LoginUiState.EnteringCode -> {
+                        var resendRemaining by remember(uiState) { mutableStateOf(uiState.timeoutSeconds) }
+                        LaunchedEffect(uiState) {
+                            resendRemaining = uiState.timeoutSeconds
+                            while (resendRemaining > 0) {
+                                kotlinx.coroutines.delay(1_000L)
+                                resendRemaining = (resendRemaining - 1).coerceAtLeast(0)
+                            }
+                        }
+
                         OutlinedTextField(
                             value = code,
                             onValueChange = {
@@ -517,7 +546,7 @@ fun LoginContent(
                             singleLine = true,
                             shape = MaterialTheme.shapes.medium
                         )
-                        Spacer(modifier = Modifier.height(24.dp))
+                        Spacer(modifier = Modifier.height(20.dp))
                         Button(
                             onClick = { onCodeSubmit(code) },
                             modifier = Modifier
@@ -535,6 +564,134 @@ fun LoginContent(
                             } else {
                                 Text(stringResource(R.string.verify), style = MaterialTheme.typography.titleMedium)
                             }
+                        }
+                        if (uiState.canResend) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            TextButton(
+                                onClick = onResendCode,
+                                enabled = resendRemaining == 0 && !isProcessing,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    if (resendRemaining > 0) {
+                                        stringResource(R.string.login_resend_code_wait, resendRemaining)
+                                    } else {
+                                        stringResource(R.string.login_resend_code)
+                                    }
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        TextButton(
+                            onClick = onRestartLogin,
+                            enabled = !isProcessing,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(stringResource(R.string.login_start_over))
+                        }
+                        if (canCancelAddAccount) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = onCancelAddAccount,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp),
+                                shape = MaterialTheme.shapes.large
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(R.string.back_to_previous_account))
+                            }
+                        }
+                    }
+
+                    is LoginUiState.Registering -> {
+                        OutlinedTextField(
+                            value = firstName,
+                            onValueChange = {
+                                firstName = it
+                                onClearError()
+                            },
+                            label = { Text(stringResource(R.string.login_register_first_name)) },
+                            modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                            singleLine = true,
+                            shape = MaterialTheme.shapes.medium
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = lastName,
+                            onValueChange = {
+                                lastName = it
+                                onClearError()
+                            },
+                            label = { Text(stringResource(R.string.login_register_last_name)) },
+                            modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { onRegisterSubmit(firstName, lastName) }),
+                            singleLine = true,
+                            shape = MaterialTheme.shapes.medium
+                        )
+                        if (uiState.termsText.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = uiState.termsText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(
+                            onClick = { onRegisterSubmit(firstName, lastName) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp),
+                            shape = MaterialTheme.shapes.large,
+                            enabled = firstName.isNotBlank() && !isProcessing
+                        ) {
+                            if (isProcessing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(stringResource(R.string.login_register_create_account), style = MaterialTheme.typography.titleMedium)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onRestartLogin,
+                            enabled = !isProcessing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp),
+                            shape = MaterialTheme.shapes.large
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.back))
+                        }
+                    }
+
+                    is LoginUiState.UnsupportedState -> {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Button(
+                            onClick = onRestartLogin,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp),
+                            shape = MaterialTheme.shapes.large
+                        ) {
+                            Text(stringResource(R.string.login_start_over), style = MaterialTheme.typography.titleMedium)
                         }
                         if (canCancelAddAccount) {
                             Spacer(modifier = Modifier.height(8.dp))

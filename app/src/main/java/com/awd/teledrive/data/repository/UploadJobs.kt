@@ -121,4 +121,34 @@ object UploadResumePlan {
             else -> Plan(Action.Send, failed)
         }
     }
+
+    /**
+     * Small clock-skew slack (seconds) before a job's send start. Tight enough that re-uploading
+     * a same-named encrypted file a few minutes later cannot match an earlier upload (3.15.2).
+     */
+    const val COPY_WINDOW_SLACK_SEC: Long = 120L
+
+    /** Earliest Telegram message date (epoch seconds) that can belong to [job]. */
+    fun searchCutoffSec(job: UploadJob): Long {
+        val anchorMs = if (job.sentAt > 0L) job.sentAt else job.createdAt
+        val fromAnchor = (anchorMs / 1000L) - COPY_WINDOW_SLACK_SEC
+        val fromCreated = (job.createdAt / 1000L) - COPY_WINDOW_SLACK_SEC
+        return maxOf(fromAnchor, fromCreated)
+    }
+
+    /** True if a Telegram message in the target chat matches [job] as a previous send attempt. */
+    fun matchesCopy(
+        job: UploadJob,
+        messageDateSec: Long,
+        messageCaption: String,
+        messageSize: Long?
+    ): Boolean {
+        val expectedCaption = job.sentCaption ?: return false
+        if (messageDateSec < searchCutoffSec(job)) return false
+        if (messageCaption != expectedCaption) return false
+        if (!job.encrypt && messageSize != null && messageSize > 0L && messageSize != job.size) {
+            return false
+        }
+        return true
+    }
 }

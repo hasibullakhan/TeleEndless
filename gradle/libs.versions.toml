@@ -14,12 +14,9 @@ navigationCompose = "2.8.9"
 hilt = "2.59.2"
 hiltNavigationCompose = "1.3.0"
 tdlibx = "1.8.56"
-lazysodium = "5.2.0"
-jna = "5.19.1"
 coil = "2.7.0"
 media3 = "1.5.1"
 room = "2.7.0"
-sqlcipher = "4.6.1"
 securityCrypto = "1.1.0-alpha06"
 work = "2.10.0"
 exifinterface = "1.3.7"
@@ -57,8 +54,6 @@ hilt-android = { group = "com.google.dagger", name = "hilt-android", version.ref
 hilt-compiler = { group = "com.google.dagger", name = "hilt-android-compiler", version.ref = "hilt" }
 androidx-hilt-navigation-compose = { group = "androidx.hilt", name = "hilt-navigation-compose", version.ref = "hiltNavigationCompose" }
 tdlibx = { module = "com.github.tdlibx:td", version.ref = "tdlibx" }
-lazysodium-android = { group = "com.goterl", name = "lazysodium-android", version.ref = "lazysodium" }
-jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 coilCompose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coil" }
 coilVideo = { group = "io.coil-kt", name = "coil-video", version.ref = "coil" }
 media3Exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
@@ -66,7 +61,6 @@ media3Ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media
 androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
 androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
 androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
-sqlcipher = { group = "net.zetetic", name = "sqlcipher-android", version.ref = "sqlcipher" }
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "work" }
 androidx-exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version.ref = "exifinterface" }

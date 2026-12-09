@@ -3,6 +3,15 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.15.2-beta (2026-12-09)
+
+**Audit batch 2 completion, multi-account & updater hardening, login registration & smaller APK (test version)**
+- **Multi-account & upload resume reliability:** Isolated TDLib file updates strictly per account slot so background transfers/previews never cross-talk; tightened upload-resume copy matching to a 2-minute window so re-uploading an encrypted file never matches an older copy; prevented cancelling a duplicate transfer from clearing an active upload; cleaned up transfer ID migration chains; fixed `SharpPreviewManager` releasing downloads on the right slot.
+- **Login & registration:** Added a proper new-account registration screen (first/last name + Terms of Service) instead of auto-registering; added code delivery info (Telegram / SMS / Call / Fragment), resend countdown + Resend button, 60-second request timeout recovery, "Start over" action, and a clean screen for unsupported Telegram login states.
+- **Safety, integrity & verification:** Enforced SHA-256 verification before in-app APK installs (GitHub `digest` or `.apk.sha256` release asset) with a safe "Open release page in browser" fallback if checksum is missing; added beta release APK-asset filtering and proper pre-release ordering; retried `EncryptedSharedPreferences` once, protected `drive_keys_v1_*` from plaintext fallback, and added a dismissible Settings warning banner if Keystore fails; prevented transient empty chat pages from wiping local Drive items; removed the 200k message history cap with a cycle-safe pagination guard; prevented Gallery backup duplicates when server SHA-256 search fails/times out.
+- **Database, Vault & filenames:** Exported Room schemas (`app/schemas/`) with pre-open `.bak` backup and safe Gallery index-bookkeeping reset on incompatible/corrupt DBs; fixed split-file caption parsing/renaming for filenames containing `]` or `|`; moved Vault file/key exports to a lifecycle-safe background scope with partial-file cleanup on failure; added a notice when switching accounts cancels active Vault uploads; blocked forwarding split files via "Share to phone" with a clear message; added free-space checks to Share-to-TeleEndless and Gallery "Copy to Drive".
+- **Feedback, cache & APK size:** Bounded feedback screenshot reads and deduplicated retries per draft; eliminated redundant `CacheJanitor` disk walks, slowed idle background trims to 15 min, removed the 4-second `CacheDetailsScreen` polling loop, and offloaded Drive cache sizing to IO (30 s); removed unused `BackupWorker` and dead `lazysodium`, `jna`, and `sqlcipher` libraries to shrink the APK.
+
 ## 3.15.1-beta (2026-12-09)
 
 **Backend stability, security, multi-account isolation & transfer fixes (test version)**

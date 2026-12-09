@@ -89,6 +89,7 @@ jobs:
         run: |
           V="${{ steps.ver.outputs.version }}"
           cp app/build/outputs/apk/release/*.apk "TeleEndless-v$V.apk"
+          sha256sum "TeleEndless-v$V.apk" | awk '{print $1}' > "TeleEndless-v$V.apk.sha256"
           # A version like 3.6.0-beta becomes a pre-release: installed apps read
           # releases/latest, which skips pre-releases, so a beta reaches only testers.
           PRE=""
@@ -104,7 +105,7 @@ jobs:
           else
             NOTES=(--generate-notes)
           fi
-          gh release create "v$V" "TeleEndless-v$V.apk" \
+          gh release create "v$V" "TeleEndless-v$V.apk" "TeleEndless-v$V.apk.sha256" \
             --title "TeleEndless v$V" \
             "${NOTES[@]}" \
             $PRE \

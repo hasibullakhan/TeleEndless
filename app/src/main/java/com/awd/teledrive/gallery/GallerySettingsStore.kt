@@ -148,6 +148,15 @@ class GallerySettingsStore @Inject constructor(
         if (slot.ifBlank { "default" } == activeSlot) _active.value = read(slot)
     }
 
+    /**
+     * Clears only cloud-index bookkeeping after a Gallery DB reset so the next backup pass
+     * rebuilds the cloud index from Telegram before uploading (preventing duplicate uploads)
+     * while keeping the user's folder/network/schedule choices intact.
+     */
+    fun resetIndexBookkeeping(slot: String) {
+        resetIndexBookkeeping(context, slot)
+    }
+
     companion object {
         private const val PREFS = "teledrive_gallery_backup"
         private const val K_SETUP_DONE = "setup_done"
@@ -162,5 +171,25 @@ class GallerySettingsStore @Inject constructor(
         private const val K_MEDIA_TYPES = "media_types"
         private const val K_ONLY_NEW_SINCE = "only_new_since_sec"
         private const val K_LOCATION = "upload_location"
+
+        fun resetIndexBookkeeping(context: Context, slot: String) {
+            val clean = slot.ifBlank { "default" }
+            val name = if (clean == "default") PREFS else "${PREFS}_$clean"
+            val p = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+            val editor = p.edit()
+            p.all.keys.forEach { key ->
+                if (key.startsWith("index_ok_") ||
+                    key.startsWith("index_top_") ||
+                    key.startsWith("last_full_refresh_") ||
+                    key == "index_last_full" ||
+                    key == "index_last" ||
+                    key == "channel_last_lookup" ||
+                    key == "last_channel_lookup"
+                ) {
+                    editor.remove(key)
+                }
+            }
+            editor.apply()
+        }
     }
 }

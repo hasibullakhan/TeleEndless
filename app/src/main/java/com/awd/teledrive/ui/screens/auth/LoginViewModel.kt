@@ -7,10 +7,14 @@ import com.awd.teledrive.R
 import com.awd.teledrive.data.repository.AuthRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -19,8 +23,16 @@ import javax.inject.Inject
 
 sealed class LoginUiState {
     object InitialSetup : LoginUiState()
-    object EnteringCode : LoginUiState()
+    data class EnteringCode(
+        val phoneNumber: String = "",
+        val deliveryKind: CodeDeliveryKind = CodeDeliveryKind.OTHER,
+        val nextDeliveryKind: CodeDeliveryKind? = null,
+        val timeoutSeconds: Int = 0,
+        val canResend: Boolean = false
+    ) : LoginUiState()
     object EnteringPassword : LoginUiState()
+    data class Registering(val termsText: String = "") : LoginUiState()
+    data class UnsupportedState(val stateName: String) : LoginUiState()
     object Loading : LoginUiState()
     object Success : LoginUiState()
 }
@@ -33,6 +45,8 @@ class LoginViewModel @Inject constructor(
 
     private val _isProcessing = MutableStateFlow(false)
     val isProcessing = _isProcessing.asStateFlow()
+
+    private var submitTimeoutJob: Job? = null
 
     private val _selectedCountry = MutableStateFlow(CountryCodeRepository.getInitialDeviceCountry(context))
     val selectedCountry: StateFlow<CountryDialCode> = _selectedCountry.asStateFlow()
@@ -63,6 +77,7 @@ class LoginViewModel @Inject constructor(
             error.contains("FLOOD_WAIT", ignoreCase = true) -> context.getString(R.string.err_flood_wait)
             error.contains("API_ID_INVALID", ignoreCase = true) || error.contains("API_HASH_INVALID", ignoreCase = true) -> context.getString(R.string.err_api_invalid)
             error.contains("Connection error", ignoreCase = true) -> context.getString(R.string.err_connection)
+            error == TIMEOUT_SENTINEL -> context.getString(R.string.login_timeout_error)
             else -> context.getString(R.string.err_unknown, error)
         }
     }
@@ -73,27 +88,15 @@ class LoginViewModel @Inject constructor(
      * flash for a moment at every cold start. If Telegram is still not ready after that, the form
      * shows, so nobody is ever stuck on the splash.
      */
-    private val startupGraceOver = kotlinx.coroutines.flow.flow {
+    private val startupGraceOver = flow {
         emit(false)
-        kotlinx.coroutines.delay(STARTUP_GRACE_MS)
+        delay(STARTUP_GRACE_MS)
         emit(true)
     }
 
-    val uiState: StateFlow<LoginUiState> = kotlinx.coroutines.flow.combine(authRepository.authState, startupGraceOver) { state, graceOver -> state to graceOver }
+    val uiState: StateFlow<LoginUiState> = combine(authRepository.authState, startupGraceOver) { state, graceOver -> state to graceOver }
         .map { (state, graceOver) ->
-            when (state) {
-                is TdApi.AuthorizationStateWaitTdlibParameters ->
-                    if (authRepository.isApiConfigured() && !graceOver) LoginUiState.Loading else LoginUiState.InitialSetup
-                is TdApi.AuthorizationStateWaitPhoneNumber -> LoginUiState.InitialSetup
-                is TdApi.AuthorizationStateWaitCode -> LoginUiState.EnteringCode
-                is TdApi.AuthorizationStateWaitPassword -> LoginUiState.EnteringPassword
-                is TdApi.AuthorizationStateReady -> LoginUiState.Success
-                null -> {
-                    if (!authRepository.isApiConfigured()) LoginUiState.InitialSetup
-                    else LoginUiState.Loading
-                }
-                else -> LoginUiState.Loading
-            }
+            LoginStateMapper.map(state, authRepository.isApiConfigured(), graceOver)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LoginUiState.Loading)
 
@@ -108,14 +111,16 @@ class LoginViewModel @Inject constructor(
             }
         }
 
-        // Stop loading indicator and clear any stale error once state transitions to OTP / Password / Ready
+        // Stop loading indicator and clear any stale error once state transitions to next step
         viewModelScope.launch {
             authRepository.authState.collect { state ->
                 if (state is TdApi.AuthorizationStateWaitCode ||
                     state is TdApi.AuthorizationStateWaitPassword ||
+                    state is TdApi.AuthorizationStateWaitRegistration ||
+                    state is TdApi.AuthorizationStateWaitPhoneNumber ||
                     state is TdApi.AuthorizationStateReady
                 ) {
-                    _isProcessing.value = false
+                    stopProcessing()
                     authRepository.setLocalError(null)
                 }
             }
@@ -125,10 +130,29 @@ class LoginViewModel @Inject constructor(
         viewModelScope.launch {
             authRepository.authError.collect { error ->
                 if (!isBenignNotice(error)) {
-                    _isProcessing.value = false
+                    stopProcessing()
                 }
             }
         }
+    }
+
+    private fun startProcessingWithTimeout() {
+        _isProcessing.value = true
+        submitTimeoutJob?.cancel()
+        submitTimeoutJob = viewModelScope.launch {
+            delay(SUBMIT_TIMEOUT_MS)
+            if (_isProcessing.value) {
+                _isProcessing.value = false
+                authRepository.clearInFlightSubmissions()
+                authRepository.setLocalError(TIMEOUT_SENTINEL)
+            }
+        }
+    }
+
+    private fun stopProcessing() {
+        submitTimeoutJob?.cancel()
+        submitTimeoutJob = null
+        _isProcessing.value = false
     }
 
     fun selectCountry(country: CountryDialCode) {
@@ -171,7 +195,7 @@ class LoginViewModel @Inject constructor(
             return
         }
 
-        _isProcessing.value = true
+        startProcessingWithTimeout()
         authRepository.submitCredentialsAndPhone(
             apiId = id,
             apiHash = cleanHash,
@@ -196,32 +220,56 @@ class LoginViewModel @Inject constructor(
     }
 
     fun cancelAddNewAccount(): Boolean {
-        _isProcessing.value = false
+        stopProcessing()
         authRepository.setLocalError(null)
         return authRepository.cancelAddNewAccount()
     }
 
     fun onResetApi() {
-        _isProcessing.value = false
+        stopProcessing()
         authRepository.clearApiCredentials()
+    }
+
+    fun onRestartLogin() {
+        stopProcessing()
+        authRepository.restartLoginFlow()
     }
 
     fun onCodeSubmit(code: String) {
         if (_isProcessing.value) return
         val clean = code.trim()
         if (clean.isEmpty()) return
-        _isProcessing.value = true
+        startProcessingWithTimeout()
         authRepository.checkAuthenticationCode(clean)
+    }
+
+    fun onResendCode() {
+        if (_isProcessing.value) return
+        startProcessingWithTimeout()
+        authRepository.resendAuthenticationCode()
+    }
+
+    fun onRegisterSubmit(firstName: String, lastName: String) {
+        if (_isProcessing.value) return
+        val cleanFirst = firstName.trim()
+        if (cleanFirst.isEmpty()) {
+            authRepository.setLocalError(context.getString(R.string.login_register_first_name_required))
+            return
+        }
+        startProcessingWithTimeout()
+        authRepository.registerUser(cleanFirst, lastName.trim())
     }
 
     fun onPasswordSubmit(password: String) {
         if (_isProcessing.value) return
         if (password.isEmpty()) return
-        _isProcessing.value = true
+        startProcessingWithTimeout()
         authRepository.checkPassword(password)
     }
 
     private companion object {
         const val STARTUP_GRACE_MS = 8_000L
+        const val SUBMIT_TIMEOUT_MS = 60_000L
+        const val TIMEOUT_SENTINEL = "__LOGIN_TIMEOUT__"
     }
 }

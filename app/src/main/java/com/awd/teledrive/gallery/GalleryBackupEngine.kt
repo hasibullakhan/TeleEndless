@@ -647,28 +647,51 @@ class GalleryBackupEngine @Inject constructor(
         }
     }
 
+    /** Outcome of checking Telegram for an existing backup copy by SHA-256 (#28). */
+    enum class ServerSearchOutcome { FOUND, NOT_FOUND, UNKNOWN }
+
     /**
      * Searches every Gallery place on Telegram's side for messages whose caption carries [sha], adds
-     * what it finds to the index and returns true when something was found. Best effort: a failed
-     * search simply returns false.
+     * what it finds to the index, and distinguishes a confirmed miss ([ServerSearchOutcome.NOT_FOUND])
+     * from a failed/timed-out search ([ServerSearchOutcome.UNKNOWN]) so network errors never trigger
+     * blind duplicate uploads (#28).
      */
-    private suspend fun findCopyOnServer(slot: String, sha: String, length: Long): Boolean {
+    private suspend fun findCopyOnServer(slot: String, sha: String, length: Long): ServerSearchOutcome {
         val s = clean(slot)
         val settings = settingsStore.read(s)
         val chats = LinkedHashSet<Long>()
         telegram.savedMessagesChatId(s)?.let { chats += it }
         if (settings.galleryChatId != 0L) chats += settings.galleryChatId
+        if (chats.isEmpty()) return ServerSearchOutcome.UNKNOWN
         var found = false
+        var anyUnknown = false
         val refreshId = System.currentTimeMillis()
         for (chatId in chats) {
-            val messages = runCatching { telegram.searchByText(s, chatId, sha) }.getOrNull().orEmpty()
-            val rows = messages.mapNotNull { toRemote(chatId, it, refreshId) }.filter { it.sha256 == sha && it.byteLength == length }
-            if (rows.isNotEmpty()) {
-                lock(indexLocks, s).withLock { dao(s).upsertRemote(rows) }
-                found = true
+            val result = try {
+                telegram.searchByText(s, chatId, sha)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                GalleryTelegram.SearchResult.Unknown(e.message ?: e.javaClass.simpleName)
+            }
+            when (result) {
+                is GalleryTelegram.SearchResult.Found -> {
+                    val rows = result.messages.mapNotNull { toRemote(chatId, it, refreshId) }
+                        .filter { it.sha256 == sha && it.byteLength == length }
+                    if (rows.isNotEmpty()) {
+                        lock(indexLocks, s).withLock { dao(s).upsertRemote(rows) }
+                        found = true
+                    }
+                }
+                GalleryTelegram.SearchResult.NotFound -> Unit
+                is GalleryTelegram.SearchResult.Unknown -> anyUnknown = true
             }
         }
-        return found
+        return when {
+            found -> ServerSearchOutcome.FOUND
+            anyUnknown -> ServerSearchOutcome.UNKNOWN
+            else -> ServerSearchOutcome.NOT_FOUND
+        }
     }
 
     // ---- duplicate copies -----------------------------------------------------------------------
@@ -1175,11 +1198,29 @@ class GalleryBackupEngine @Inject constructor(
 
             // 2b. Not in the local index: ask Telegram itself (search by the file's SHA-256 in every
             // Gallery place) so a copy that the index missed is never uploaded a second time.
-            if (findCopyOnServer(slot, staged.sha256, staged.length)) {
-                completeCopy(dao, staged.sha256, staged.length)?.let { (copyChat, ids) ->
+            val serverOutcome = findCopyOnServer(slot, staged.sha256, staged.length)
+            val completeAfterSearch = if (serverOutcome == ServerSearchOutcome.FOUND) completeCopy(dao, staged.sha256, staged.length) else null
+            when (GalleryServerDedupDecision.decide(serverOutcome, hasCompleteCopy = completeAfterSearch != null)) {
+                GalleryServerDedupDecision.Action.MARK_DONE -> {
+                    val (copyChat, ids) = completeAfterSearch!!
                     dao.upsertQueue(row.copy(status = GalleryStatus.DONE, sha256 = staged.sha256, remoteChatId = copyChat, remoteMessageIds = ids.joinToString(","), uploadedAt = System.currentTimeMillis(), lastError = null, updatedAt = System.currentTimeMillis()))
                     return GalleryStopReason.NONE
                 }
+                GalleryServerDedupDecision.Action.DEFER_RETRY -> {
+                    // Search failed/timed out: keep PENDING with a later retry without incrementing attempts (#28).
+                    val retryNow = System.currentTimeMillis()
+                    dao.upsertQueue(
+                        row.copy(
+                            status = GalleryStatus.PENDING,
+                            sha256 = staged.sha256,
+                            nextAttemptAt = retryNow + 5 * 60_000L,
+                            lastError = "server_search_unknown",
+                            updatedAt = retryNow
+                        )
+                    )
+                    return GalleryStopReason.NONE
+                }
+                GalleryServerDedupDecision.Action.UPLOAD -> Unit
             }
 
             // 3. Capture date and preview (from the copy, never from upload time).

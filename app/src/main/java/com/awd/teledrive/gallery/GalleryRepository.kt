@@ -681,23 +681,52 @@ class GalleryRepository @Inject constructor(
 
     /**
      * Copies a phone photo/video to a private staging file, so Drive can upload it. Old staged
-     * files (older than a day) are cleaned up first.
+     * files (older than a day) are cleaned up first. Throws [com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException]
+     * when the phone has too little free space.
      */
-    suspend fun stagePhoneFile(uri: android.net.Uri, name: String): File? = withContext(Dispatchers.IO) {
+    suspend fun stagePhoneFile(uri: android.net.Uri, name: String, expectedBytes: Long = 0L): File? = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "gallery_to_drive").apply { mkdirs() }
         val dayAgo = System.currentTimeMillis() - 24 * 3_600_000L
         dir.listFiles()?.forEach { if (it.lastModified() < dayAgo) it.deleteRecursively() }
-        val target = File(File(dir, System.nanoTime().toString()).apply { mkdirs() }, name.replace('/', '_'))
-        runCatching {
+        val requiredBytes = expectedBytes.takeIf { it > 0L } ?: runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+        if (requiredBytes > 0L) {
+            com.awd.teledrive.core.utils.FileUtils.requireSpace(requiredBytes, dir)
+        }
+        val targetDir = File(dir, System.nanoTime().toString()).apply { mkdirs() }
+        val target = File(targetDir, name.replace('/', '_'))
+        try {
             // The exact original (with its location data) when the app may read it, like the backup.
             val source = if (Build.VERSION.SDK_INT >= 29 && mediaStore.hasOriginalAccess()) {
                 runCatching { MediaStore.setRequireOriginal(uri) }.getOrDefault(uri)
             } else uri
-            (runCatching { context.contentResolver.openInputStream(source) }.getOrNull() ?: context.contentResolver.openInputStream(uri))?.use { input -> target.outputStream().use { input.copyTo(it, 256 * 1024) } }
-                ?: return@withContext null
+            val input = runCatching { context.contentResolver.openInputStream(source) }.getOrNull()
+                ?: context.contentResolver.openInputStream(uri)
+                ?: run {
+                    targetDir.deleteRecursively()
+                    return@withContext null
+                }
+            input.use { ins -> target.outputStream().use { ins.copyTo(it, 256 * 1024) } }
             target
-        }.getOrElse {
-            target.delete()
+        } catch (e: com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException) {
+            targetDir.deleteRecursively()
+            throw e
+        } catch (e: java.io.IOException) {
+            targetDir.deleteRecursively()
+            if (e.message?.contains("ENOSPC", ignoreCase = true) == true ||
+                e.message?.contains("No space", ignoreCase = true) == true
+            ) {
+                throw com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException(
+                    needed = requiredBytes + com.awd.teledrive.core.utils.FileUtils.SPACE_RESERVE,
+                    free = com.awd.teledrive.core.utils.FileUtils.freeBytes(dir)
+                )
+            }
+            null
+        } catch (_: Exception) {
+            targetDir.deleteRecursively()
             null
         }
     }

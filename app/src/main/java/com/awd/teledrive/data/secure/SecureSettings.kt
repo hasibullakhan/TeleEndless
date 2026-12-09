@@ -28,7 +28,21 @@ class SecureSettings @Inject constructor(
         context.getSharedPreferences("teledrive_lock_state", Context.MODE_PRIVATE)
 
     init {
-        sharedPreferences = try {
+        sharedPreferences = initEncryptedPreferences()
+            ?: initEncryptedPreferences()
+            ?: run {
+                Log.e(TAG, "Failed to initialize EncryptedSharedPreferences after retry; secrets stay in memory only")
+                isEncryptedStorage = false
+                context.getSharedPreferences("fallback_settings", Context.MODE_PRIVATE)
+            }
+        if (isEncryptedStorage) {
+            // Keystore recovered: reset any previous fallback dismissal so future glitches warn again.
+            lockMarkerPrefs.edit().remove(FALLBACK_WARNING_DISMISSED_KEY).apply()
+        }
+    }
+
+    private fun initEncryptedPreferences(): SharedPreferences? {
+        return try {
             val masterKey = MasterKey.Builder(context)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
@@ -41,14 +55,35 @@ class SecureSettings @Inject constructor(
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             ).also { isEncryptedStorage = true }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize EncryptedSharedPreferences; secrets stay in memory only", e)
-            isEncryptedStorage = false
-            context.getSharedPreferences("fallback_settings", Context.MODE_PRIVATE)
+            Log.w(TAG, "EncryptedSharedPreferences init attempt failed: ${e.message}")
+            null
         }
     }
 
-    private fun isSensitiveKey(key: String): Boolean =
-        key == "master_password_raw" || key == "api_hash" || key.startsWith("api_hash_")
+    val isUsingFallbackStorage: Boolean
+        get() = !isEncryptedStorage
+
+    private val _showFallbackWarning = MutableStateFlow(
+        !isEncryptedStorage && !lockMarkerPrefs.getBoolean(FALLBACK_WARNING_DISMISSED_KEY, false)
+    )
+    val showFallbackWarning: StateFlow<Boolean> = _showFallbackWarning.asStateFlow()
+
+    fun dismissFallbackWarning() {
+        lockMarkerPrefs.edit().putBoolean(FALLBACK_WARNING_DISMISSED_KEY, true).apply()
+        _showFallbackWarning.value = false
+    }
+
+    private fun isSensitiveKey(key: String): Boolean = Companion.isSensitiveKey(key)
+
+    companion object {
+        private const val FALLBACK_WARNING_DISMISSED_KEY = "secure_storage_fallback_warning_dismissed"
+
+        fun isSensitiveKey(key: String): Boolean =
+            key == "master_password_raw" ||
+                key == "api_hash" ||
+                key.startsWith("api_hash_") ||
+                key.startsWith("drive_keys_v1_")
+    }
 
     private val _themeModeFlow = MutableStateFlow<Boolean?>(readSavedThemeMode())
     val themeModeFlow: StateFlow<Boolean?> = _themeModeFlow.asStateFlow()

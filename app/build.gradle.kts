@@ -14,8 +14,8 @@ android {
     applicationId = "com.awd.teledrive"
     minSdk = 24
     targetSdk = 36
-    versionCode = 80
-    versionName = "3.15.1-beta"
+    versionCode = 81
+    versionName = "3.15.2-beta"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
@@ -86,6 +86,9 @@ android {
 
 kapt {
   correctErrorTypes = true
+  arguments {
+    arg("room.schemaLocation", "$projectDir/schemas")
+  }
 }
 
 dependencies {
@@ -108,8 +111,6 @@ dependencies {
 
   // Telegram and Security
   implementation(libs.tdlibx)
-  implementation(libs.lazysodium.android)
-  implementation(libs.jna)
 
   // Media & Image
   implementation(libs.coilCompose)
@@ -121,7 +122,6 @@ dependencies {
   implementation(libs.androidx.room.runtime)
   implementation(libs.androidx.room.ktx)
   kapt(libs.androidx.room.compiler)
-  implementation(libs.sqlcipher)
 
   // Security & Crypto
   implementation(libs.androidx.security.crypto)

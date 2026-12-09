@@ -30,6 +30,7 @@ class AccountDatabaseManager @Inject constructor(
 ) {
     private val databases = ConcurrentHashMap<String, TeleDriveDatabase>()
     private val galleryDatabases = ConcurrentHashMap<String, com.awd.teledrive.gallery.data.GalleryDatabase>()
+    private val driveDbResetSlots = ConcurrentHashMap.newKeySet<String>()
     private val prefs = context.getSharedPreferences("teledrive_accounts_store", Context.MODE_PRIVATE)
 
     private val _activeSlotId = MutableStateFlow(
@@ -37,39 +38,9 @@ class AccountDatabaseManager @Inject constructor(
     )
     val activeSlotId: StateFlow<String> = _activeSlotId.asStateFlow()
 
-    private val migration5To6 = object : Migration(5, 6) {
-        override fun migrate(db: SupportSQLiteDatabase) {
-            try {
-                db.execSQL("ALTER TABLE drive_items ADD COLUMN isTrashed INTEGER NOT NULL DEFAULT 0")
-            } catch (_: Exception) {}
-            try {
-                db.execSQL("ALTER TABLE drive_items ADD COLUMN trashedAt INTEGER")
-            } catch (_: Exception) {}
-            try {
-                db.execSQL("ALTER TABLE drive_items ADD COLUMN isOffline INTEGER NOT NULL DEFAULT 0")
-            } catch (_: Exception) {}
-            try {
-                db.execSQL("ALTER TABLE drive_items ADD COLUMN offlinePath TEXT")
-            } catch (_: Exception) {}
-        }
-    }
-
-    private val migration6To7 = object : Migration(6, 7) {
-        override fun migrate(db: SupportSQLiteDatabase) {
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_folder_lookup` ON `drive_items` (`parentChatId`, `virtualParentId`, `isTrashed`, `createdAt`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_type_trash_date` ON `drive_items` (`isFolder`, `isTrashed`, `createdAt`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_remote_uid` ON `drive_items` (`remoteUniqueId`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_thumb_uid` ON `drive_items` (`thumbnailRemoteUniqueId`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_virtual_id` ON `drive_items` (`virtualId`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_virtual_parent` ON `drive_items` (`virtualParentId`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_starred` ON `drive_items` (`isStarred`, `isTrashed`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_offline` ON `drive_items` (`isOffline`, `isTrashed`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_drive_items_split_group` ON `drive_items` (`splitGroupId`, `parentChatId`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_transfers_file_id` ON `transfers` (`fileId`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_transfers_local_path` ON `transfers` (`localPath`)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS `idx_transfers_status` ON `transfers` (`status`)")
-        }
-    }
+    /** Returns true once after a slot's Drive database had to be backed up and recreated. */
+    fun consumeNeedsFreshDriveSync(slotId: String = _activeSlotId.value): Boolean =
+        driveDbResetSlots.remove(slotId.ifBlank { "default" })
 
     private fun getDatabaseName(slotId: String): String {
         val clean = slotId.ifBlank { "default" }
@@ -81,14 +52,35 @@ class AccountDatabaseManager @Inject constructor(
         val clean = slotId.ifBlank { "default" }
         databases[clean]?.let { return it }
         val dbName = getDatabaseName(clean)
+        val dbFile = context.getDatabasePath(dbName)
+        if (com.awd.teledrive.data.local.DatabaseBackupHelper.prepareBeforeOpen(
+                dbFile,
+                TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS
+            )
+        ) {
+            android.util.Log.w(
+                "AccountDatabaseManager",
+                "Backed up incompatible/corrupt Drive DB '$dbName' to '${dbName}.bak' and recreating clean DB"
+            )
+            driveDbResetSlots.add(clean)
+        }
         val built = Room.databaseBuilder(
             context,
             TeleDriveDatabase::class.java,
             dbName
         )
             .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            .addMigrations(migration5To6, migration6To7)
-            .fallbackToDestructiveMigration(true)
+            .addMigrations(TeleDriveDatabase.MIGRATION_5_6, TeleDriveDatabase.MIGRATION_6_7)
+            .addCallback(object : androidx.room.RoomDatabase.Callback() {
+                override fun onDestructiveMigration(db: SupportSQLiteDatabase) {
+                    android.util.Log.w(
+                        "AccountDatabaseManager",
+                        "Drive DB '$dbName' underwent destructive migration; scheduling fresh Drive sync"
+                    )
+                    driveDbResetSlots.add(clean)
+                }
+            })
+            .fallbackToDestructiveMigrationOnDowngrade(true)
             .build()
         databases[clean] = built
         return built
@@ -112,19 +104,38 @@ class AccountDatabaseManager @Inject constructor(
     fun getGalleryDatabase(slotId: String = _activeSlotId.value): com.awd.teledrive.gallery.data.GalleryDatabase {
         val clean = slotId.ifBlank { "default" }
         galleryDatabases[clean]?.let { return it }
+        val dbFile = getGalleryDatabaseFile(clean)
+        if (com.awd.teledrive.data.local.DatabaseBackupHelper.prepareBeforeOpen(
+                dbFile,
+                com.awd.teledrive.gallery.data.GalleryDatabase.SUPPORTED_MIGRATION_VERSIONS
+            )
+        ) {
+            android.util.Log.w(
+                "AccountDatabaseManager",
+                "Backed up incompatible/corrupt Gallery DB '${dbFile.name}' to '${dbFile.name}.bak'; resetting cloud index bookkeeping"
+            )
+            com.awd.teledrive.gallery.GallerySettingsStore.resetIndexBookkeeping(context, clean)
+        }
         val built = Room.databaseBuilder(
             context,
             com.awd.teledrive.gallery.data.GalleryDatabase::class.java,
-            getGalleryDatabaseFile(clean).absolutePath
+            dbFile.absolutePath
         )
             .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .addMigrations(
                 com.awd.teledrive.gallery.data.GalleryDatabase.MIGRATION_1_2,
                 com.awd.teledrive.gallery.data.GalleryDatabase.MIGRATION_2_3
             )
-            // Only a local cache: the cloud index is rebuilt from the Gallery channel and the
-            // queue from the phone's media, so a schema reset loses nothing that matters.
-            .fallbackToDestructiveMigration(true)
+            .addCallback(object : androidx.room.RoomDatabase.Callback() {
+                override fun onDestructiveMigration(db: SupportSQLiteDatabase) {
+                    android.util.Log.w(
+                        "AccountDatabaseManager",
+                        "Gallery DB '${dbFile.name}' underwent destructive migration; resetting cloud index bookkeeping"
+                    )
+                    com.awd.teledrive.gallery.GallerySettingsStore.resetIndexBookkeeping(context, clean)
+                }
+            })
+            .fallbackToDestructiveMigrationOnDowngrade(true)
             .build()
         galleryDatabases[clean] = built
         return built

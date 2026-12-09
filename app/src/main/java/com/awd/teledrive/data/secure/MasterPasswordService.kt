@@ -55,14 +55,10 @@ class MasterPasswordService @Inject constructor(
      */
     fun legacyDefaultPassword(): String = LEGACY_DEFAULT_PASSWORD
 
-    private companion object {
-        const val LEGACY_DEFAULT_PASSWORD = "TeleDrive_Default_Master_Key_2026"
-    }
-
     fun verifyPassword(password: String): Boolean {
         val saltHex = secureSettings.getString(saltKey) ?: return false
         val storedHash = secureSettings.getString(hashKey) ?: return false
-        val salt = hexToBytes(saltHex)
+        val salt = hexToBytes(saltHex) ?: return false
         val computedHash = when {
             storedHash.startsWith("pbkdf2$") -> pbkdf2Fallback(password, salt)
             storedHash.startsWith("\$argon2") -> hashPassword(password, salt) ?: pbkdf2Fallback(password, salt)
@@ -76,31 +72,6 @@ class MasterPasswordService @Inject constructor(
             secureSettings.saveString(rawKey, password)
         }
         return matched
-    }
-
-    private fun constantTimeEquals(a: String, b: String): Boolean =
-        java.security.MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
-
-    private fun legacySha256Fallback(password: String, salt: ByteArray): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        digest.update(salt)
-        val hashed = digest.digest(password.toByteArray(Charsets.UTF_8))
-        return bytesToHex(hashed)
-    }
-
-    private fun pbkdf2Fallback(password: String, salt: ByteArray): String {
-        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
-        val keyBytes = password.toByteArray(Charsets.UTF_8)
-        mac.init(javax.crypto.spec.SecretKeySpec(if (keyBytes.isEmpty()) ByteArray(1) else keyBytes, "HmacSHA256"))
-        mac.update(salt)
-        mac.update(byteArrayOf(0, 0, 0, 1))
-        var u = mac.doFinal()
-        val result = u.copyOf()
-        for (i in 1 until 100_000) {
-            u = mac.doFinal(u)
-            for (j in result.indices) result[j] = (result[j].toInt() xor u[j].toInt()).toByte()
-        }
-        return "pbkdf2$" + bytesToHex(result)
     }
 
     private fun sha256Fallback(password: String, salt: ByteArray): String = pbkdf2Fallback(password, salt)
@@ -129,16 +100,46 @@ class MasterPasswordService @Inject constructor(
         return salt
     }
 
-    private fun bytesToHex(bytes: ByteArray): String {
-        return bytes.joinToString("") { "%02x".format(it) }
-    }
+    internal companion object {
+        const val LEGACY_DEFAULT_PASSWORD = "TeleDrive_Default_Master_Key_2026"
 
-    private fun hexToBytes(hex: String): ByteArray {
-        if (hex.isEmpty()) return ByteArray(0)
-        val bytes = ByteArray(hex.length / 2)
-        for (i in 0 until hex.length step 2) {
-            bytes[i / 2] = hex.substring(i, i + 2).toInt(16).toByte()
+        fun constantTimeEquals(a: String, b: String): Boolean =
+            java.security.MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+        fun legacySha256Fallback(password: String, salt: ByteArray): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            digest.update(salt)
+            val hashed = digest.digest(password.toByteArray(Charsets.UTF_8))
+            return bytesToHex(hashed)
         }
-        return bytes
+
+        fun pbkdf2Fallback(password: String, salt: ByteArray): String {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            val keyBytes = password.toByteArray(Charsets.UTF_8)
+            mac.init(javax.crypto.spec.SecretKeySpec(if (keyBytes.isEmpty()) ByteArray(1) else keyBytes, "HmacSHA256"))
+            mac.update(salt)
+            mac.update(byteArrayOf(0, 0, 0, 1))
+            var u = mac.doFinal()
+            val result = u.copyOf()
+            for (i in 1 until 100_000) {
+                u = mac.doFinal(u)
+                for (j in result.indices) result[j] = (result[j].toInt() xor u[j].toInt()).toByte()
+            }
+            return "pbkdf2$" + bytesToHex(result)
+        }
+
+        fun bytesToHex(bytes: ByteArray): String =
+            bytes.joinToString("") { "%02x".format(it) }
+
+        fun hexToBytes(hex: String): ByteArray? {
+            if (hex.isEmpty()) return ByteArray(0)
+            if (hex.length % 2 != 0) return null
+            val bytes = ByteArray(hex.length / 2)
+            for (i in 0 until hex.length step 2) {
+                val parsed = hex.substring(i, i + 2).toIntOrNull(16) ?: return null
+                bytes[i / 2] = parsed.toByte()
+            }
+            return bytes
+        }
     }
 }

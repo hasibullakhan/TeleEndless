@@ -55,7 +55,8 @@ class HomeViewModel @Inject constructor(
     private val connectivityObserver: ConnectivityObserver,
     private val masterPasswordService: MasterPasswordService,
     private val secureSessionManager: SecureSessionManager,
-    private val cloudUsageRepository: com.awd.teledrive.data.repository.CloudUsageRepository
+    private val cloudUsageRepository: com.awd.teledrive.data.repository.CloudUsageRepository,
+    @param:dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context
 ) : ViewModel() {
     companion object {
         /** Queues uploads independently of the screen (shared by every HomeViewModel instance). */
@@ -604,6 +605,10 @@ class HomeViewModel @Inject constructor(
 
     /** Forwards [file] from its own chat (never the open folder: Recent, Offline and search mix chats). */
     fun shareFileToPhone(phoneNumber: String, file: DriveItem.File, onResult: (Boolean, String?) -> Unit) {
+        if (file.splitGroupId != null || file.totalParts > 1) {
+            onResult(false, context.getString(com.awd.teledrive.R.string.share_split_file_unsupported))
+            return
+        }
         val chatId = file.parentChatId.takeIf { it != 0L } ?: driveRepository.getSavedMessagesChatId()
         if (chatId == 0L) { onResult(false, "Chat not found"); return }
         shareRepository.shareFileToPhone(phoneNumber, file.id, chatId, onResult)

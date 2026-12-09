@@ -169,6 +169,7 @@ class SharpPreviewManager @Inject constructor(
         }
 
         val fileId = known.id
+        val downloadSlot = telegramClient.activeSlotId.value.ifBlank { "default" }
         var ok = false
         var networkFailed = false
         try {
@@ -185,7 +186,7 @@ class SharpPreviewManager @Inject constructor(
         } finally {
             // The file was fetched only for this preview: remove it again so it takes no space,
             // unless the user opened, downloaded or kept this file meanwhile.
-            withContext(NonCancellable) { releaseDownload(fileId, file.remoteUniqueId) }
+            withContext(NonCancellable) { releaseDownload(downloadSlot, fileId, file.remoteUniqueId) }
         }
         if (!ok) {
             failLater(file, if (networkFailed) RETRY_SHORT_MS else RETRY_LONG_MS)
@@ -205,11 +206,11 @@ class SharpPreviewManager @Inject constructor(
     private suspend fun makeFrom(file: DriveItem.File, kind: PreviewImages.Kind, source: File, target: File): Boolean =
         if (file.isEncrypted) writeEncryptedPreview(file, kind, source, target) else PreviewImages.write(kind, source, target)
 
-    private suspend fun releaseDownload(fileId: Int, uniqueId: String) {
+    private suspend fun releaseDownload(slot: String, fileId: Int, uniqueId: String) {
         // The user opened or downloaded this file meanwhile (Drive, Gallery viewer): leave it.
         if (driveRepository.isUserRequestedFile(fileId) || UserRequestedFiles.contains(fileId)) return
-        telegramClient.send(TdApi.CancelDownloadFile(fileId, false)) {}
-        telegramClient.send(TdApi.DeleteFile(fileId)) {}
+        telegramClient.sendToSlot(slot, TdApi.CancelDownloadFile(fileId, false)) {}
+        telegramClient.sendToSlot(slot, TdApi.DeleteFile(fileId)) {}
         driveRepository.forgetTemporaryDownload(uniqueId)
     }
 

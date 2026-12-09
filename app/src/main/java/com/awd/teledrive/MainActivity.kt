@@ -233,6 +233,18 @@ class MainActivity : AppCompatActivity() {
                 safeFileName
             }
 
+            val queriedSize = try {
+                resolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (c.moveToFirst() && idx >= 0 && !c.isNull(idx)) c.getLong(idx) else 0L
+                } ?: 0L
+            } catch (_: Exception) {
+                0L
+            }
+            if (queriedSize > 0L) {
+                com.awd.teledrive.core.utils.FileUtils.requireSpace(queriedSize, applicationContext.cacheDir)
+            }
+
             val stageDir = java.io.File(applicationContext.cacheDir, "stage_${System.nanoTime()}").apply { mkdirs() }
             incompleteStage = stageDir
             val tempFile = java.io.File(stageDir, finalFileName.takeUnless { it == "." || it == ".." } ?: "File")
@@ -249,6 +261,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            fun isNoSpace(e: Throwable): Boolean =
+                e is com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException ||
+                    e.message?.contains("ENOSPC", ignoreCase = true) == true ||
+                    e.message?.contains("No space", ignoreCase = true) == true
+
             var copied = false
             try {
                 resolver.openInputStream(uri)?.use { input ->
@@ -257,7 +274,14 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                if (isNoSpace(error)) {
+                    throw (error as? com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException)
+                        ?: com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException(
+                            queriedSize + com.awd.teledrive.core.utils.FileUtils.SPACE_RESERVE,
+                            com.awd.teledrive.core.utils.FileUtils.freeBytes(applicationContext.cacheDir)
+                        )
+                }
                 copied = false
             }
 
@@ -271,7 +295,14 @@ class MainActivity : AppCompatActivity() {
                     }
                 } catch (error: CancellationException) {
                     throw error
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    if (isNoSpace(error)) {
+                        throw (error as? com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException)
+                            ?: com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException(
+                                queriedSize + com.awd.teledrive.core.utils.FileUtils.SPACE_RESERVE,
+                                com.awd.teledrive.core.utils.FileUtils.freeBytes(applicationContext.cacheDir)
+                            )
+                    }
                     copied = false
                 }
             }
@@ -283,6 +314,8 @@ class MainActivity : AppCompatActivity() {
                 null
             }
         } catch (error: CancellationException) {
+            throw error
+        } catch (error: com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException) {
             throw error
         } catch (error: Exception) {
             android.util.Log.w("MainActivity", "Could not stage shared file", error)
@@ -337,14 +370,30 @@ class MainActivity : AppCompatActivity() {
             sharedStagingJob = sharedStagingScope.launch(start = CoroutineStart.LAZY) {
                 val staged = mutableListOf<Pair<java.io.File, String>>()
                 var delivered = false
+                var noSpaceError: com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException? = null
                 try {
                     withContext(Dispatchers.IO) {
                         for (uri in urisList) {
                             ensureActive()
-                            copyUriToTempFile(uri) { ensureActive() }?.let(staged::add)
+                            try {
+                                copyUriToTempFile(uri) { ensureActive() }?.let(staged::add)
+                            } catch (e: com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException) {
+                                noSpaceError = e
+                                break
+                            }
                         }
                     }
-                    if (staged.size != urisList.size) {
+                    if (noSpaceError != null) {
+                        android.widget.Toast.makeText(
+                            applicationContext,
+                            getString(
+                                R.string.not_enough_space,
+                                com.awd.teledrive.core.utils.FileUtils.formatSize(noSpaceError!!.needed),
+                                com.awd.teledrive.core.utils.FileUtils.formatSize(noSpaceError!!.free)
+                            ),
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    } else if (staged.size != urisList.size) {
                         android.widget.Toast.makeText(
                             applicationContext,
                             getString(R.string.upload_unreadable_files, urisList.size - staged.size),
@@ -451,10 +500,14 @@ class MainActivity : AppCompatActivity() {
                     // App lock: re-lock after 1 minute in the background (see SecurityViewModel).
                     Lifecycle.Event.ON_START -> {
                         securityViewModel.onAppStarted(); vaultSession.onAppStarted()
+                        try { cacheJanitor.setAppInForeground(true) } catch (_: Exception) {}
                         // A big upload that paused (app was in the background or closed) continues now.
                         try { driveRepository.resumeSplitUploads() } catch (_: Exception) {}
                     }
-                    Lifecycle.Event.ON_STOP -> { securityViewModel.onAppStopped(); vaultSession.onAppStopped() }
+                    Lifecycle.Event.ON_STOP -> {
+                        securityViewModel.onAppStopped(); vaultSession.onAppStopped()
+                        try { cacheJanitor.setAppInForeground(false) } catch (_: Exception) {}
+                    }
                     Lifecycle.Event.ON_RESUME -> title = "TeleEndless"
                     else -> Unit
                 }
@@ -557,8 +610,10 @@ fun GlobalUpdateDialog(
                 onDismiss()
             }
             is UpdateState.Error -> {
-                android.widget.Toast.makeText(context, context.getString(R.string.err_update_check, updateState.message), android.widget.Toast.LENGTH_SHORT).show()
-                onDismiss()
+                if (updateState.fallbackUrl.isNullOrBlank()) {
+                    android.widget.Toast.makeText(context, context.getString(R.string.err_update_check, updateState.message), android.widget.Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                }
             }
             else -> {}
         }
@@ -685,6 +740,35 @@ fun GlobalUpdateDialog(
                 },
                 confirmButton = {}
             )
+        }
+        is UpdateState.Error -> {
+            val url = updateState.fallbackUrl
+            if (!url.isNullOrBlank()) {
+                AlertDialog(
+                    onDismissRequest = onDismiss,
+                    title = { Text(stringResource(R.string.update_checksum_missing_title)) },
+                    text = { Text(updateState.message) },
+                    confirmButton = {
+                        Button(onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                            onDismiss()
+                        }) {
+                            Text(stringResource(R.string.update_open_release_page))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = onDismiss) {
+                            Text(stringResource(R.string.close))
+                        }
+                    }
+                )
+            }
         }
         else -> {}
     }

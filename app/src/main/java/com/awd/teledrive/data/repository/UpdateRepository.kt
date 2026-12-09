@@ -7,8 +7,10 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.awd.teledrive.R
 import com.awd.teledrive.core.utils.VersionUtils
 import com.awd.teledrive.data.model.GitHubRelease
+import com.awd.teledrive.data.model.GitHubReleaseAsset
 import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -32,7 +34,7 @@ sealed class UpdateState {
     data class NewVersionAvailable(val release: GitHubRelease) : UpdateState()
     data class Downloading(val release: GitHubRelease, val progress: Float) : UpdateState()
     object UpToDate : UpdateState()
-    data class Error(val message: String) : UpdateState()
+    data class Error(val message: String, val fallbackUrl: String? = null) : UpdateState()
 }
 
 @Singleton
@@ -86,18 +88,14 @@ class UpdateRepository @Inject constructor(
                 if (connection.responseCode == 200) {
                     val responseBody = connection.inputStream.bufferedReader().readText()
                     val latestRelease: GitHubRelease? = if (isBetaChannel) {
-                        json.decodeFromString<List<GitHubRelease>>(responseBody)
-                            .filter { !it.draft && it.tag_name.isNotBlank() }
-                            .fold<GitHubRelease, GitHubRelease?>(null) { best, candidate ->
-                                if (best == null || isNewerVersion(candidate.tag_name, best.tag_name)) candidate else best
-                            }
+                        UpdateVersionLogic.pickBestBetaRelease(json.decodeFromString<List<GitHubRelease>>(responseBody))
                     } else {
                         json.decodeFromString<GitHubRelease>(responseBody)
                     }
 
                     val ignoredTag = secureSettings.getString(KEY_IGNORED_UPDATE_TAG, "") ?: ""
 
-                    if (latestRelease != null && isNewerVersion(latestRelease.tag_name, currentVersion)) {
+                    if (latestRelease != null && UpdateVersionLogic.isNewerVersion(latestRelease.tag_name, currentVersion)) {
                         if (!manual && ignoredTag.equals(latestRelease.tag_name, ignoreCase = true)) {
                             _updateState.value = UpdateState.Idle
                         } else {
@@ -148,6 +146,50 @@ class UpdateRepository @Inject constructor(
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
+    private fun openWithRedirects(initialUrl: String): HttpURLConnection {
+        var currentUrl = initialUrl
+        var redirects = 0
+        while (true) {
+            val conn = URL(currentUrl).openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 15000
+            conn.readTimeout = 30000
+            conn.setRequestProperty("User-Agent", "TeleNest-Android")
+            val code = conn.responseCode
+            if (code in 300..399 && redirects < 5) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (!loc.isNullOrBlank()) {
+                    currentUrl = loc
+                    redirects++
+                    continue
+                }
+            }
+            return conn
+        }
+    }
+
+    /** Resolves expected SHA-256 from GitHub's `digest` field or fallback `.apk.sha256` release asset (#30). */
+    private fun resolveExpectedSha256(release: GitHubRelease, apkAsset: GitHubReleaseAsset): String? {
+        UpdateVersionLogic.parseSha256Hex(apkAsset.digest)?.let { return it }
+        val shaAsset = UpdateVersionLogic.findSha256Asset(release, apkAsset) ?: return null
+        val conn = openWithRedirects(shaAsset.browser_download_url)
+        return try {
+            if (conn.responseCode != 200) return null
+            val text = conn.inputStream.bufferedReader().use { reader ->
+                val buf = CharArray(512)
+                val read = reader.read(buf)
+                if (read > 0) String(buf, 0, read) else ""
+            }
+            UpdateVersionLogic.parseSha256Hex(text)
+        } catch (e: Exception) {
+            Log.w("UpdateRepository", "Could not fetch .sha256 asset: ${e.message}")
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun downloadAndInstallUpdate(release: GitHubRelease) {
         val apkAsset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
         val apkUrl = apkAsset?.browser_download_url?.takeIf { it.isNotBlank() }
@@ -170,10 +212,20 @@ class UpdateRepository @Inject constructor(
                 val targetApk = File(updatesDir, "TeleEndless-$safeTag.apk")
                 val expectedSize = apkAsset.size
 
-                val expectedSha = apkAsset.digest?.takeIf { it.startsWith("sha256:", ignoreCase = true) }
-                    ?.substringAfter(':')?.lowercase()?.takeIf { it.length == 64 }
-                if (targetApk.exists() && ((expectedSize > 0L && targetApk.length() == expectedSize) || (expectedSize <= 0L && targetApk.length() > 10_000_000L)) &&
-                    (expectedSha == null || sha256Hex(targetApk) == expectedSha)) {
+                // #30: Refuse in-app install unless a verified SHA-256 checksum exists (digest or .apk.sha256).
+                val expectedSha = resolveExpectedSha256(release, apkAsset)
+                if (expectedSha == null) {
+                    _updateState.value = UpdateState.Error(
+                        message = context.getString(R.string.update_checksum_missing),
+                        fallbackUrl = release.html_url.takeIf { it.isNotBlank() }
+                    )
+                    return@launch
+                }
+
+                if (targetApk.exists() &&
+                    ((expectedSize > 0L && targetApk.length() == expectedSize) || (expectedSize <= 0L && targetApk.length() > 10_000_000L)) &&
+                    sha256Hex(targetApk) == expectedSha
+                ) {
                     _updateState.value = UpdateState.Idle
                     withContext(Dispatchers.Main) {
                         launchApkInstaller(targetApk)
@@ -186,69 +238,53 @@ class UpdateRepository @Inject constructor(
 
                 _updateState.value = UpdateState.Downloading(release, 0f)
 
-                var currentUrl = apkUrl
-                var redirects = 0
-                var conn: HttpURLConnection
-                while (true) {
-                    conn = URL(currentUrl).openConnection() as HttpURLConnection
-                    conn.instanceFollowRedirects = true
-                    conn.connectTimeout = 15000
-                    conn.readTimeout = 30000
-                    conn.setRequestProperty("User-Agent", "TeleNest-Android")
-                    val code = conn.responseCode
-                    if (code in 300..399 && redirects < 5) {
-                        val loc = conn.getHeaderField("Location")
-                        conn.disconnect()
-                        if (!loc.isNullOrBlank()) {
-                            currentUrl = loc
-                            redirects++
-                            continue
-                        }
+                val conn = openWithRedirects(apkUrl)
+                try {
+                    if (conn.responseCode != 200) {
+                        _updateState.value = UpdateState.Error("Download failed (HTTP ${conn.responseCode})")
+                        return@launch
                     }
-                    break
-                }
 
-                if (conn.responseCode != 200) {
-                    _updateState.value = UpdateState.Error("Download failed (HTTP ${conn.responseCode})")
-                    return@launch
-                }
+                    val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSize
+                    var downloadedBytes = 0L
+                    val buffer = ByteArray(64 * 1024)
 
-                val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSize
-                var downloadedBytes = 0L
-                val buffer = ByteArray(64 * 1024)
-
-                conn.inputStream.use { input ->
-                    FileOutputStream(tempApk).use { output ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloadedBytes += read
-                            if (totalBytes > 0L) {
-                                val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                _updateState.value = UpdateState.Downloading(release, progress)
+                    conn.inputStream.use { input ->
+                        FileOutputStream(tempApk).use { output ->
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                downloadedBytes += read
+                                if (totalBytes > 0L) {
+                                    val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                    _updateState.value = UpdateState.Downloading(release, progress)
+                                }
                             }
+                            output.flush()
                         }
-                        output.flush()
                     }
-                }
 
-                if (downloadedBytes == 0L || (expectedSize > 0 && downloadedBytes != expectedSize) ||
-                    (totalBytes > 0 && downloadedBytes != totalBytes)) {
-                    tempApk.delete()
-                    throw java.io.IOException("Incomplete APK download")
-                }
-                // The file GitHub published, byte for byte (Android then checks the signature).
-                if (expectedSha != null && sha256Hex(tempApk) != expectedSha) {
-                    tempApk.delete()
-                    throw java.io.IOException("Downloaded APK is damaged (checksum mismatch)")
-                }
-                if (targetApk.exists()) targetApk.delete()
-                if (!tempApk.renameTo(targetApk)) throw java.io.IOException("Could not save downloaded APK")
+                    if (downloadedBytes == 0L || (expectedSize > 0 && downloadedBytes != expectedSize) ||
+                        (totalBytes > 0 && downloadedBytes != totalBytes)
+                    ) {
+                        tempApk.delete()
+                        throw java.io.IOException("Incomplete APK download")
+                    }
+                    // The file GitHub published, byte for byte (Android then checks the signature).
+                    if (sha256Hex(tempApk) != expectedSha) {
+                        tempApk.delete()
+                        throw java.io.IOException("Downloaded APK is damaged (checksum mismatch)")
+                    }
+                    if (targetApk.exists()) targetApk.delete()
+                    if (!tempApk.renameTo(targetApk)) throw java.io.IOException("Could not save downloaded APK")
 
-                _updateState.value = UpdateState.Idle
-                withContext(Dispatchers.Main) {
-                    launchApkInstaller(targetApk)
+                    _updateState.value = UpdateState.Idle
+                    withContext(Dispatchers.Main) {
+                        launchApkInstaller(targetApk)
+                    }
+                } finally {
+                    conn.disconnect()
                 }
             } catch (e: Exception) {
                 Log.e("UpdateRepository", "Failed to download APK update", e)
@@ -289,24 +325,5 @@ class UpdateRepository @Inject constructor(
                 }
             }
         }
-    }
-
-    private fun isNewerVersion(latestTag: String, currentVersion: String): Boolean {
-        // "3.6.0-beta" -> numbers [3, 6, 0] plus a pre-release flag; a final release beats its beta.
-        fun parse(v: String): Pair<List<Int>, Boolean> {
-            val clean = v.trim().removePrefix("v")
-            val core = clean.substringBefore("-")
-            return core.split(".").map { it.toIntOrNull() ?: 0 } to clean.contains("-")
-        }
-        val (latest, latestPre) = parse(latestTag)
-        val (current, currentPre) = parse(currentVersion)
-
-        for (i in 0 until maxOf(latest.size, current.size)) {
-            val l = latest.getOrElse(i) { 0 }
-            val c = current.getOrElse(i) { 0 }
-            if (l > c) return true
-            if (l < c) return false
-        }
-        return currentPre && !latestPre
     }
 }

@@ -291,7 +291,13 @@ class GalleryViewModel @Inject constructor(
         data object Idle : BatchUi()
         data class Running(val kind: BatchKind, val done: Int, val total: Int) : BatchUi()
         /** [ok] items handled, [skipped] left out (not in the cloud, split, or failed). */
-        data class Done(val kind: BatchKind, val ok: Int, val skipped: Int) : BatchUi()
+        data class Done(
+            val kind: BatchKind,
+            val ok: Int,
+            val skipped: Int,
+            val noSpaceNeeded: Long? = null,
+            val noSpaceFree: Long? = null
+        ) : BatchUi()
     }
 
     private val _batch = MutableStateFlow<BatchUi>(BatchUi.Idle)
@@ -365,17 +371,24 @@ class GalleryViewModel @Inject constructor(
             }
             val chatId = destination.targetChatId.takeUnless { destination.isRoot || it == 0L }
             val virtualId = if (destination.isVirtual && !destination.isRoot) destination.targetVirtualId.ifBlank { "0" } else "0"
+            var noSpaceNeeded: Long? = null
+            var noSpaceFree: Long? = null
             local.forEachIndexed { i, item ->
-                val staged = repository.stagePhoneFile(item.uri, item.displayName)
-                if (staged != null) {
-                    runCatching {
-                        driveRepository.uploadFile(staged.absolutePath, item.displayName, chatId, virtualId)
-                        ok++
+                try {
+                    val staged = repository.stagePhoneFile(item.uri, item.displayName, item.row.sizeBytes)
+                    if (staged != null) {
+                        runCatching {
+                            driveRepository.uploadFile(staged.absolutePath, item.displayName, chatId, virtualId)
+                            ok++
+                        }
                     }
+                } catch (e: com.awd.teledrive.core.utils.FileUtils.NotEnoughSpaceException) {
+                    noSpaceNeeded = e.needed
+                    noSpaceFree = e.free
                 }
                 _batch.value = BatchUi.Running(BatchKind.COPY, cloud.size + i + 1, total)
             }
-            _batch.value = BatchUi.Done(BatchKind.COPY, ok, total - ok)
+            _batch.value = BatchUi.Done(BatchKind.COPY, ok, total - ok, noSpaceNeeded, noSpaceFree)
         }
     }
 

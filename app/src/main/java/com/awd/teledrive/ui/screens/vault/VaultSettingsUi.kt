@@ -200,7 +200,7 @@ internal fun VaultSettings(viewModel: VaultViewModel) {
     val saveKeyFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         viewModel.holdLock(false)
         if (uri != null) {
-            message = if (manager.writeKeyBackupTo(uri)) R.string.vault_notice_key_saved else R.string.vault_notice_key_not_saved
+            manager.exportKeyBackupToUri(uri)
         }
     }
 

@@ -67,11 +67,8 @@ fun CacheDetailsScreen(
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        // Recount every few seconds while the screen is open (uploads end, the limit trims ...).
-        while (true) {
-            viewModel.refreshCacheUsage()
-            delay(4000)
-        }
+        // Refresh once on open; clear actions trigger their own refresh upon completion.
+        viewModel.refreshCacheUsage()
     }
 
     if (showConfirmDialog != null || showClearAllConfirm) {

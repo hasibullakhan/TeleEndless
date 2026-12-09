@@ -123,7 +123,7 @@ sequenceDiagram
     OS->>App: process start
     Note over App: Hilt graph, Coil image loader
     OS->>Main: onCreate
-    Main->>Main: cancel work queued by old versions, plan the 6-hour refresh
+    Main->>Main: cancel work queued by old versions, start CacheJanitor
     Main->>Auth: start the active account slot
     Auth->>TD: send TDLib parameters
     TD-->>Auth: authorization state
@@ -540,7 +540,9 @@ stateDiagram-v2
     WaitParameters --> WaitPhone: parameters sent
     WaitPhone --> WaitCode: number accepted
     WaitCode --> WaitPassword: account has 2-step verification
+    WaitCode --> WaitRegistration: new phone number (user enters name)
     WaitCode --> Ready: code accepted
+    WaitRegistration --> Ready: account created
     WaitPassword --> Ready: password accepted
     Ready --> LoggingOut: user logs out or removes the account
     LoggingOut --> [*]
@@ -555,9 +557,9 @@ stateDiagram-v2
 |:--|:--|:--|:--|
 | Drive transfers | `TransferService` (foreground, `specialUse` on Android 14+, `dataSync` before) | While files are queued or a big upload runs | Uploads and downloads with a progress notification; a big upload holds it between parts |
 | Gallery backup | WorkManager expedited job + in-process run | Back up now, settings change, scheduled retry | One backup pass with a foreground notification |
-| Drive refresh | `BackupWorker`, periodic 6 hours | In the background | Refreshes the Drive list so the cache is current |
 | Gallery media observer | `ContentObserver` on `content://media` | While the app process lives | Notices files deleted on the phone within seconds |
-| Legacy workers | `MediaBackupWorker` no-op stub | Jobs queued by old versions | Does nothing; cancelled at start |
+| Cache trim | `CacheJanitor` coroutine loop | 3 min foreground/active, 15 min idle background | Enforces cache size limit; oldest cached files removed first |
+| Legacy workers | `MediaBackupWorker` no-op stub | Jobs queued by old versions | Does nothing; old unique works (`media_backup_worker`, `manual_backup_worker`, `core_refresh_worker`) cancelled at start |
 
 ### 12.2 Permissions
 
@@ -598,9 +600,9 @@ There are no ads, no analytics and no tracking SDKs.
 | Drive and Gallery files | Telegram's own encryption and account security | Not end-to-end: anyone in the Telegram account can see them |
 | Drive optional encryption, old Secure Storage | AES-256-GCM, file names its key | Since 3.12.0 a random key per account (`DriveKeyRing`, key file `#TNDRIVEKEY1` in Saved Messages). Anyone in the Telegram account can use it; files from before 3.12.0 keep the old shared key |
 | Telegram session | Stays on the phone; Android backup and device transfer are off | |
-| Local databases | Private app storage | Room cache is not encrypted |
-| Feedback | Anon key can only insert (row-level security) | Content is read by the developer |
-| Releases | APK signed with the project key, built by GitHub Actions from the repository | The signing key lives only in GitHub Actions Secrets |
+| Local databases | Private app storage; Room schemas exported (`app/schemas/`); corrupt/incompatible DBs backed up once to `.bak` | Room cache is not encrypted |
+| Feedback | Anon key can only insert (row-level security); bounded screenshot reads and draft-deduplicated retries | Content is read by the developer |
+| Releases | APK signed with the project key, built by GitHub Actions with `.apk.sha256` sidecar; in-app installer enforces SHA-256 verification | The signing key lives only in GitHub Actions Secrets |
 
 Report problems privately, see [SECURITY.md](../SECURITY.md).
 

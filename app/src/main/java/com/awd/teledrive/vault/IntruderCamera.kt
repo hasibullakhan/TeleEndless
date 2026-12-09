@@ -34,24 +34,29 @@ object IntruderCamera {
                     provider.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, imageCapture)
                     // A short pause lets the camera set its exposure.
                     Handler(Looper.getMainLooper()).postDelayed({
+                        if (!owner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                            try { provider.unbindAll() } catch (_: Exception) {}
+                            onResult(null)
+                            return@postDelayed
+                        }
                         try {
                             imageCapture.takePicture(
                                 ContextCompat.getMainExecutor(context),
                                 object : ImageCapture.OnImageCapturedCallback() {
                                     override fun onCaptureSuccess(image: ImageProxy) {
-                                        val bytes: ByteArray?
                                         val rotation = image.imageInfo.rotationDegrees
-                                        try {
+                                        val bytes: ByteArray? = try {
                                             val buffer = image.planes[0].buffer
-                                            bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
+                                            ByteArray(buffer.remaining()).also { buffer.get(it) }
                                         } catch (_: Exception) {
-                                            image.close()
-                                            try { provider.unbindAll() } catch (_: Exception) {}
-                                            onResult(null)
-                                            return
+                                            null
                                         } finally {
                                             image.close()
                                             try { provider.unbindAll() } catch (_: Exception) {}
+                                        }
+                                        if (bytes == null) {
+                                            onResult(null)
+                                            return
                                         }
                                         val mainHandler = Handler(Looper.getMainLooper())
                                         Thread {

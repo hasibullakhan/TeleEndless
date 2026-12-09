@@ -22,7 +22,8 @@ import javax.inject.Inject
 class StarredViewModel @Inject constructor(
     private val driveRepository: DriveRepository,
     private val shareRepository: ShareRepository,
-    private val secureSessionManager: SecureSessionManager
+    private val secureSessionManager: SecureSessionManager,
+    @param:dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context
 ) : ViewModel() {
 
     private val isSecureModeActive = secureSessionManager.decryptedPassword.map { it != null }
@@ -80,6 +81,10 @@ class StarredViewModel @Inject constructor(
 
     /** Forwards exactly the file that was tapped, from its own chat (message ids repeat across chats). */
     fun shareFileToPhone(phoneNumber: String, file: DriveItem.File, onResult: (Boolean, String?) -> Unit) {
+        if (file.splitGroupId != null || file.totalParts > 1) {
+            onResult(false, context.getString(com.awd.teledrive.R.string.share_split_file_unsupported))
+            return
+        }
         val chatId = file.parentChatId.takeIf { it != 0L } ?: driveRepository.getSavedMessagesChatId()
         if (chatId == 0L) { onResult(false, "Chat not found"); return }
         shareRepository.shareFileToPhone(phoneNumber, file.id, chatId, onResult)

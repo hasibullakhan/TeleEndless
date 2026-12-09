@@ -233,8 +233,15 @@ class GalleryTelegram @Inject constructor(
         return false
     }
 
+    /** Result of searching a Telegram chat by SHA-256 text (#28). */
+    sealed class SearchResult {
+        data class Found(val messages: List<TdApi.Message>) : SearchResult()
+        data object NotFound : SearchResult()
+        data class Unknown(val reason: String) : SearchResult()
+    }
+
     /** Document messages of [chatId] whose text matches [query] (Telegram's own search, up to 300). */
-    suspend fun searchByText(slot: String, chatId: Long, query: String): List<TdApi.Message> {
+    suspend fun searchByText(slot: String, chatId: Long, query: String): SearchResult {
         val out = ArrayList<TdApi.Message>()
         var fromId = 0L
         repeat(3) {
@@ -245,13 +252,22 @@ class GalleryTelegram @Inject constructor(
             req.offset = 0
             req.limit = 100
             req.filter = TdApi.SearchMessagesFilterDocument()
-            val res = send(slot, req) as? TdApi.FoundChatMessages ?: return out
-            if (res.messages.isEmpty()) return out
+            val obj = send(slot, req)
+            val res = obj as? TdApi.FoundChatMessages
+                ?: return if (out.isNotEmpty()) {
+                    SearchResult.Found(out)
+                } else {
+                    val reason = (obj as? TdApi.Error)?.let { "${it.code}:${it.message}" } ?: "timeout_or_null"
+                    SearchResult.Unknown(reason)
+                }
+            if (res.messages.isEmpty()) {
+                return if (out.isEmpty()) SearchResult.NotFound else SearchResult.Found(out)
+            }
             out += res.messages
-            if (res.nextFromMessageId == 0L) return out
+            if (res.nextFromMessageId == 0L) return SearchResult.Found(out)
             fromId = res.nextFromMessageId
         }
-        return out
+        return if (out.isEmpty()) SearchResult.NotFound else SearchResult.Found(out)
     }
 
     /** Deletes messages in chunks of 100. Returns the ids Telegram confirmed (answer Ok). */

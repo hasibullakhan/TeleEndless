@@ -237,10 +237,7 @@ private fun BrowserMain(
         val file = pendingExport
         pendingExport = null
         if (uri != null && file != null) {
-            scope.launch {
-                val out = try { context.contentResolver.openOutputStream(uri) } catch (_: Exception) { null }
-                if (out != null) manager.exportFile(file, out)
-            }
+            manager.exportFileToUri(file, uri)
         }
     }
 

@@ -89,7 +89,7 @@ data class VaultTransfer(
 
 enum class VaultNotice {
     OFFLINE_LIST, UPLOAD_FAILED, TOO_BIG, NO_SPACE, ACTION_FAILED, OPEN_FAILED, EXPORT_DONE, EXPORT_FAILED,
-    KEY_NOT_SAVED, KEY_SAVED, KEY_FILE_INVALID, ALREADY_EXISTS
+    KEY_NOT_SAVED, KEY_SAVED, KEY_FILE_INVALID, ALREADY_EXISTS, UPLOADS_CANCELLED_ACCOUNT_SWITCH
 }
 
 /**
@@ -197,6 +197,7 @@ class VaultManager @Inject constructor(
                     first = false
                 } else {
                     // Another Telegram account: its vault is a different one.
+                    val hadActiveUploads = _transfers.value.any { it.isActive }
                     session.lock()
                     _entries.value = emptyList()
                     // Wipe keys and cancel any queued uploads from the previous account so secret filenames
@@ -210,6 +211,7 @@ class VaultManager @Inject constructor(
                     _transfers.value = emptyList()
                     recentAdds.clear()
                     noThumb.clear()
+                    if (hadActiveUploads) emit(VaultNotice.UPLOADS_CANCELLED_ACCOUNT_SWITCH)
                     _state.value = VaultState.Loading
                     refreshStatus()
                 }
@@ -493,16 +495,40 @@ class VaultManager @Inject constructor(
     /** The key file bytes, to let the owner save a backup copy. */
     fun keyBackupBytes(): ByteArray? = store.readBlob(slot())
 
-    /** Saves the key file into a file the owner picked. */
-    fun writeKeyBackupTo(uri: Uri): Boolean = try {
-        val bytes = keyBackupBytes()
-        if (bytes == null) {
+    /** Saves the key file into a SAF document the owner picked, deleting empty/broken docs on failure (#19). */
+    fun writeKeyBackupTo(uri: Uri): Boolean {
+        val resolver = context.contentResolver
+        val ok = try {
+            val bytes = keyBackupBytes()
+            if (bytes == null) {
+                false
+            } else {
+                val out = resolver.openOutputStream(uri)
+                if (out == null) {
+                    false
+                } else {
+                    out.use {
+                        it.write(bytes)
+                        it.flush()
+                    }
+                    true
+                }
+            }
+        } catch (_: Exception) {
             false
-        } else {
-            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } != null
         }
-    } catch (_: Exception) {
-        false
+        if (!ok) {
+            runCatching { android.provider.DocumentsContract.deleteDocument(resolver, uri) }
+        }
+        return ok
+    }
+
+    /** Runs key backup export on [VaultManager]'s scope so leaving the screen cannot cut it off (#19). */
+    fun exportKeyBackupToUri(uri: Uri) {
+        scope.launch {
+            val ok = writeKeyBackupTo(uri)
+            emit(if (ok) VaultNotice.KEY_SAVED else VaultNotice.KEY_NOT_SAVED)
+        }
     }
 
     /** Reads a key backup file the owner picked (a key file is only a few hundred bytes). */
@@ -1106,13 +1132,17 @@ class VaultManager @Inject constructor(
         }
     }
 
-    /** Decrypts a file into [output] (a copy saved to the phone's storage). Closes [output]. */
+    /** Decrypts a file into [output] (a copy saved to the phone's storage). Flushes and closes [output]. */
     suspend fun exportFile(entry: VaultEntry.File, output: java.io.OutputStream): Boolean = withContext(Dispatchers.IO) {
         val liveKeys = session.currentKeys() ?: return@withContext false
         val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
         try {
             val ok = try {
-                output.use { out -> downloadAndDecrypt(localKeys, entry, out) }
+                output.use { out ->
+                    val done = downloadAndDecrypt(localKeys, entry, out)
+                    if (done) out.flush()
+                    done
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1122,6 +1152,48 @@ class VaultManager @Inject constructor(
             ok
         } finally {
             localKeys.wipe()
+        }
+    }
+
+    /**
+     * Decrypts and exports [entry] to SAF [uri] inside [VaultManager]'s own scope so screen navigation
+     * or auto-lock cannot leave a half-written file behind. Deletes [uri] on any failure or cancellation (#19).
+     */
+    fun exportFileToUri(entry: VaultEntry.File, uri: Uri) {
+        val liveKeys = session.currentKeys()
+        if (liveKeys == null) {
+            runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            emit(VaultNotice.EXPORT_FAILED)
+            return
+        }
+        val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
+        scope.launch {
+            val resolver = context.contentResolver
+            var ok = false
+            try {
+                val out = try { resolver.openOutputStream(uri) } catch (_: Exception) { null }
+                if (out != null) {
+                    ok = try {
+                        out.use { stream ->
+                            val done = downloadAndDecrypt(localKeys, entry, stream)
+                            if (done) stream.flush()
+                            done
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            } finally {
+                localKeys.wipe()
+                if (!ok) {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { android.provider.DocumentsContract.deleteDocument(resolver, uri) }
+                    }
+                }
+            }
+            emit(if (ok) VaultNotice.EXPORT_DONE else VaultNotice.EXPORT_FAILED)
         }
     }
 

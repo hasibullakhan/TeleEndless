@@ -89,6 +89,12 @@ class SettingsViewModel @Inject constructor(
     private val _showCacheWarning = MutableStateFlow(false)
     val showCacheWarning = _showCacheWarning.asStateFlow()
 
+    val showSecureStorageWarning: StateFlow<Boolean> = secureSettings.showFallbackWarning
+
+    fun dismissSecureStorageWarning() {
+        secureSettings.dismissFallbackWarning()
+    }
+
     val userProfile = authRepository.userProfile
     val savedAccounts = authRepository.savedAccounts
     val activeSlotId = authRepository.activeSlotId

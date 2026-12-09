@@ -619,7 +619,15 @@ private fun BatchDialog(batch: GalleryViewModel.BatchUi, onDismiss: () -> Unit) 
                 val lines = buildList {
                     if (batch.kind == GalleryViewModel.BatchKind.SAVE && batch.ok > 0) add(stringResource(R.string.gallery_batch_saved_where))
                     if (batch.kind == GalleryViewModel.BatchKind.COPY && batch.ok > 0) add(stringResource(R.string.gallery_batch_copied_note))
-                    if (batch.skipped > 0) {
+                    if (batch.noSpaceNeeded != null && batch.noSpaceFree != null) {
+                        add(
+                            stringResource(
+                                R.string.not_enough_space,
+                                com.awd.teledrive.core.utils.FileUtils.formatSize(batch.noSpaceNeeded),
+                                com.awd.teledrive.core.utils.FileUtils.formatSize(batch.noSpaceFree)
+                            )
+                        )
+                    } else if (batch.skipped > 0) {
                         add(
                             stringResource(
                                 when (batch.kind) {

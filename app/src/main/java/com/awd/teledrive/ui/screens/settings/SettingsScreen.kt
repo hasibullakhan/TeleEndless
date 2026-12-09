@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Phonelink
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -187,6 +188,7 @@ fun SettingsScreen(
     val updateState by viewModel.updateState.collectAsState()
     val isThumbnailAutoDownloadEnabled by viewModel.isThumbnailAutoDownloadEnabled.collectAsState()
     val showCacheWarning by viewModel.showCacheWarning.collectAsState()
+    val showSecureStorageWarning by viewModel.showSecureStorageWarning.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
 
     val context = LocalContext.current
@@ -289,6 +291,8 @@ fun SettingsScreen(
         onSetThumbnailAutoDownload = viewModel::setThumbnailAutoDownloadEnabled,
         showCacheWarning = showCacheWarning,
         onDismissCacheWarning = viewModel::dismissCacheWarning,
+        showSecureStorageWarning = showSecureStorageWarning,
+        onDismissSecureStorageWarning = viewModel::dismissSecureStorageWarning,
     )
 }
 
@@ -319,6 +323,8 @@ fun SettingsContent(
     onSetCacheSizeLimit: (Long) -> Unit,
     onSetThumbnailAutoDownload: (Boolean) -> Unit,
     onDismissCacheWarning: () -> Unit,
+    showSecureStorageWarning: Boolean = false,
+    onDismissSecureStorageWarning: () -> Unit = {},
 ) {
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showLanguageRestartConfirm by remember { mutableStateOf(false) }
@@ -632,6 +638,51 @@ fun SettingsContent(
                 .onGloballyPositioned { scrollContentCoords = it }
         ) {
             TelegramProfileCardRow(userProfile = uiState.userProfile, onClick = onNavigateToProfile)
+
+            if (showSecureStorageWarning) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = stringResource(R.string.secure_storage_fallback_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(R.string.secure_storage_fallback_msg),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = onDismissSecureStorageWarning) {
+                                Text(
+                                    text = stringResource(R.string.close),
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             SettingsSection(title = stringResource(R.string.settings_section_appearance)) {
                 ThemeModeSelector(themeMode = uiState.themeMode, onSetDarkMode = onSetDarkMode)

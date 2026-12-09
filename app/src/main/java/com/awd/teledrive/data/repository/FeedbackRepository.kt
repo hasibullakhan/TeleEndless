@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
@@ -46,18 +47,38 @@ class FeedbackRepository @Inject constructor(
         0L
     }
 
-    suspend fun send(message: String, contact: String?, screenshots: List<Uri>): Result = withContext(Dispatchers.IO) {
+    /**
+     * Sends feedback with optional screenshots.
+     * [uploadedPaths] remembers already-uploaded storage paths for this draft so retrying after a
+     * transient network error reuses the same files instead of uploading orphan duplicates (#26).
+     */
+    suspend fun send(
+        message: String,
+        contact: String?,
+        screenshots: List<Uri>,
+        draftId: String = UUID.randomUUID().toString(),
+        uploadedPaths: MutableMap<Uri, String> = mutableMapOf()
+    ): Result = withContext(Dispatchers.IO) {
         try {
             val picked = screenshots
             if (picked.sumOf { sizeOf(it) } > MAX_TOTAL_BYTES) {
                 return@withContext Result.Failed(TOO_LARGE)
             }
-            val paths = picked.map { uri ->
-                val upload = prepare(uri) ?: return@withContext Result.Failed("Could not read a screenshot")
-                val path = "screenshots/${UUID.randomUUID()}.${upload.extension}"
-                val code = post("$BASE_URL/storage/v1/object/feedback/$path", upload.mimeType, upload.bytes)
-                if (code !in 200..299) return@withContext Result.Failed("Screenshot upload failed ($code)")
-                path
+            val paths = picked.mapIndexed { idx, uri ->
+                val already = uploadedPaths[uri]
+                if (already != null) {
+                    already
+                } else {
+                    val upload = prepare(uri) ?: return@withContext Result.Failed("Could not read a screenshot")
+                    val path = "screenshots/${draftId}_${idx}.${upload.extension}"
+                    val code = post("$BASE_URL/storage/v1/object/feedback/$path", upload.mimeType, upload.bytes)
+                    // 409 means this exact draft object already landed on an earlier attempt (#26).
+                    if (code !in 200..299 && code != 409) {
+                        return@withContext Result.Failed("Screenshot upload failed ($code)")
+                    }
+                    uploadedPaths[uri] = path
+                    path
+                }
             }
 
             val body = buildJsonObject {
@@ -99,7 +120,7 @@ class FeedbackRepository @Inject constructor(
 
     /**
      * Shrinks the image to a small JPEG. If the phone cannot decode it (rare formats), the original
-     * file is sent as it is, as long as it is a JPEG, PNG or WebP under the 5 MB server limit.
+     * file is read with a strict [MAX_SERVER_FILE_BYTES] cap so huge files cannot cause OOM (#26).
      */
     private fun prepare(uri: Uri): Upload? {
         compress(uri)?.let { return Upload(it, "image/jpeg", "jpg") }
@@ -110,8 +131,8 @@ class FeedbackRepository @Inject constructor(
             "image/webp" -> "webp"
             else -> return null
         }
-        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        if (raw.isEmpty() || raw.size > MAX_SERVER_FILE_BYTES) return null
+        val raw = context.contentResolver.openInputStream(uri)?.use { readBounded(it, MAX_SERVER_FILE_BYTES) } ?: return null
+        if (raw.isEmpty()) return null
         return Upload(raw, if (ext == "jpg") "image/jpeg" else mime, ext)
     }
 
@@ -156,10 +177,28 @@ class FeedbackRepository @Inject constructor(
         /** All screenshots of one feedback together may be at most 10 MB (checked on the originals). */
         const val MAX_TOTAL_BYTES = 10L * 1024 * 1024
         const val TOO_LARGE = "too_large"
-        private const val MAX_SERVER_FILE_BYTES = 5 * 1024 * 1024
+        const val MAX_SERVER_FILE_BYTES = 5 * 1024 * 1024
         private const val MAX_SIDE = 1600
         private const val BASE_URL = "https://tqanubznkcxaniotccmr.supabase.co"
         private const val ANON_KEY =
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRxYW51Ynpua2N4YW5pb3RjY21yIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzMzYwMjAsImV4cCI6MjExMTkxMjAyMH0.rQ6yggau8BfWgAI6Ppuj2qahZd0FoEO7eBKW4LFyECI"
+
+        /**
+         * Reads at most [maxBytes] from [input]; returns null immediately if the stream exceeds
+         * [maxBytes] without buffering the entire file in memory (#26).
+         */
+        fun readBounded(input: InputStream, maxBytes: Int): ByteArray? {
+            val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
     }
 }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import javax.inject.Inject
 
 data class FeedbackUiState(
@@ -30,6 +31,10 @@ class FeedbackViewModel @Inject constructor(
 
     private val _state = MutableStateFlow(FeedbackUiState())
     val state = _state.asStateFlow()
+
+    /** Stable draft id and already-uploaded screenshot paths so retries never create orphan uploads (#26). */
+    private var draftId: String = UUID.randomUUID().toString()
+    private val uploadedPaths = mutableMapOf<Uri, String>()
 
     fun setMessage(value: String) = _state.update { it.copy(message = value.take(5000)) }
 
@@ -58,11 +63,16 @@ class FeedbackViewModel @Inject constructor(
         }
     }
 
-    fun removeScreenshot(uri: Uri) = _state.update { it.copy(screenshots = it.screenshots - uri) }
+    fun removeScreenshot(uri: Uri) {
+        uploadedPaths.remove(uri)
+        _state.update { it.copy(screenshots = it.screenshots - uri) }
+    }
 
     fun clearError() = _state.update { it.copy(error = null, tooLarge = false) }
 
     fun reset() {
+        draftId = UUID.randomUUID().toString()
+        uploadedPaths.clear()
         _state.value = FeedbackUiState()
     }
 
@@ -71,8 +81,20 @@ class FeedbackViewModel @Inject constructor(
         if (current.sending || current.message.isBlank()) return
         _state.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
-            when (val result = repository.send(current.message.trim(), current.contact, current.screenshots)) {
-                FeedbackRepository.Result.Sent -> _state.update { it.copy(sending = false, sent = true) }
+            when (
+                val result = repository.send(
+                    message = current.message.trim(),
+                    contact = current.contact,
+                    screenshots = current.screenshots,
+                    draftId = draftId,
+                    uploadedPaths = uploadedPaths
+                )
+            ) {
+                FeedbackRepository.Result.Sent -> {
+                    draftId = UUID.randomUUID().toString()
+                    uploadedPaths.clear()
+                    _state.update { it.copy(sending = false, sent = true) }
+                }
                 is FeedbackRepository.Result.Failed -> _state.update {
                     if (result.reason == FeedbackRepository.TOO_LARGE) it.copy(sending = false, tooLarge = true)
                     else it.copy(sending = false, error = result.reason)

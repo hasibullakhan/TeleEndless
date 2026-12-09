@@ -149,8 +149,8 @@ class DriveRepository @Inject constructor(
     private var lastFullSyncTimeMs: Long = 0L
     @Volatile
     private var virtualFolderSyncJob: kotlinx.coroutines.Job? = null
-    private val liveFileUploadBytes = java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() // fileId -> (uploaded, total)
-    private val liveFileDownloadBytes = java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() // fileId -> (downloaded, total)
+    private val liveFileUploadBytes = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, Pair<Long, Long>>() // (slot, fileId) -> (uploaded, total)
+    private val liveFileDownloadBytes = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, Pair<Long, Long>>() // (slot, fileId) -> (downloaded, total)
     private val activeSyncUploads = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Long, Int>>() // syncKey -> (chatId, tempMsgId, tdFileId)
     private val activeSyncDownloadFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     // Files the user opened, downloaded, synced or kept offline. Sharp grid previews never delete these.
@@ -259,17 +259,18 @@ class DriveRepository @Inject constructor(
             }
         }
         scope.launch {
-            telegramClient.allSlotFileUpdates.collect { (slot, update) ->
+            telegramClient.allSlotFileUpdates.collect { (rawSlot, update) ->
+                val slot = rawSlot.ifBlank { "default" }
                 val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
                 val file = update.file
                 val uniqueId = file.remote.uniqueId
                 val path = file.local.path
                 val totalExpected = maxOf(file.expectedSize, file.size)
                 if (file.remote.isUploadingActive || file.remote.isUploadingCompleted || file.remote.uploadedSize > 0L) {
-                    liveFileUploadBytes[file.id] = file.remote.uploadedSize to totalExpected
+                    liveFileUploadBytes[slot to file.id] = file.remote.uploadedSize to totalExpected
                 }
                 if (file.local.isDownloadingActive || file.local.isDownloadingCompleted || file.local.downloadedSize > 0L) {
-                    liveFileDownloadBytes[file.id] = file.local.downloadedSize to totalExpected
+                    liveFileDownloadBytes[slot to file.id] = file.local.downloadedSize to totalExpected
                 }
                 if (slot == activeSlot && file.local.isDownloadingCompleted && uniqueId.isNotEmpty() && path.isNotEmpty()) {
                     if (completedFilePathCache[uniqueId] != path) {
@@ -2093,6 +2094,7 @@ class DriveRepository @Inject constructor(
 
     fun fetchFiles(chatId: Long? = null, forceRefresh: Boolean = false) {
         scope.launch { cleanupRecoveredFoldersInDb() }
+        val effectiveForce = forceRefresh || accountDatabaseManager.consumeNeedsFreshDriveSync()
         val targetChatId = chatId ?: savedMessagesChatId
         if (targetChatId == 0L) {
             telegramClient.send(TdApi.GetMe()) { result ->
@@ -2110,12 +2112,12 @@ class DriveRepository @Inject constructor(
             val now = System.currentTimeMillis()
             val lastChatFetch = lastChatFetchTimeMs[targetChatId] ?: 0L
             val lastFullSync = lastFullSyncTimeMs
-            if (!forceRefresh && now - lastChatFetch < 45_000L && now - lastFullSync < 60_000L) {
+            if (!effectiveForce && now - lastChatFetch < 45_000L && now - lastFullSync < 60_000L) {
                 // Already synced recently; local Room cache serves the folder instantaneously without redundant network/chat scans
                 return
             }
             lastChatFetchTimeMs[targetChatId] = now
-            if (forceRefresh || now - lastFullSync >= 60_000L) {
+            if (effectiveForce || now - lastFullSync >= 60_000L) {
                 lastFullSyncTimeMs = now
                 fetchCloudManifest { syncFolders { loadAllDriveItems(targetChatId) } }
             } else {
@@ -2168,14 +2170,15 @@ class DriveRepository @Inject constructor(
         fromMessageId: Long,
         allFetchedIds: MutableList<Long>,
         seenMessages: java.util.concurrent.atomic.AtomicInteger,
-        attempt: Int = 0
+        attempt: Int = 0,
+        paginationGuard: HistoryPaginationGuard = HistoryPaginationGuard()
     ) {
         telegramClient.send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false)) { result ->
             if (result !is TdApi.Messages) {
                 if (attempt < 4) {
                     scope.launch {
                         kotlinx.coroutines.delay(1_500L * (attempt + 1))
-                        fetchHistoryRecursively(chatId, fromMessageId, allFetchedIds, seenMessages, attempt + 1)
+                        fetchHistoryRecursively(chatId, fromMessageId, allFetchedIds, seenMessages, attempt + 1, paginationGuard)
                     }
                 } else {
                     Log.w("DriveRepo", "History read of $chatId stopped: ${(result as? TdApi.Error)?.message}")
@@ -2192,6 +2195,13 @@ class DriveRepository @Inject constructor(
                         recentlyCreatedMessageIds.entries.removeIf { now - it.value > 600_000L }
                         val keepIds = (allFetchedIds + recentlyCreatedMessageIds.keys + pendingSendMetaMap.keys).distinct()
                         driveDao.deleteFilesByChatNotInList(chatId, keepIds)
+                    } else {
+                        // #24: First page came back empty. Confirm via GetChat that the chat is genuinely
+                        // empty (readable chat with lastMessage == null) before clearing stale file rows.
+                        val chatObj = withTimeoutOrNull(15_000L) { sendTdSuspend(TdApi.GetChat(chatId)) }
+                        if (chatObj is TdApi.Chat && chatObj.lastMessage == null) {
+                            driveDao.deleteFilesByChatNotInList(chatId, emptyList())
+                        }
                     }
                     reconcileTrashStatesInDb()
                     onChatHistoryComplete(chatId)
@@ -2215,12 +2225,16 @@ class DriveRepository @Inject constructor(
                 allFetchedIds.addAll(entities.map { it.id })
                 driveDao.insertItemsPreservingStarred(entities)
 
-                if (seenMessages.get() < MAX_HISTORY_MESSAGES) {
-                    fetchHistoryRecursively(chatId, batchMessages.last().id, allFetchedIds, seenMessages)
-                } else {
-                    // The history was not read to the end, so files older than this point were
-                    // simply not fetched: they must not be removed from the list.
-                    reconcileTrashStatesInDb()
+                // #29: No arbitrary 200k cap — paginate until Telegram runs out or loop guard trips.
+                when (val step = paginationGuard.nextStep(batchMessages.lastOrNull()?.id)) {
+                    is HistoryPaginationGuard.Step.Continue -> {
+                        fetchHistoryRecursively(chatId, step.nextFromId, allFetchedIds, seenMessages, 0, paginationGuard)
+                    }
+                    HistoryPaginationGuard.Step.Stop -> {
+                        Log.w("DriveRepo", "History pagination stopped by loop guard for chat $chatId")
+                        reconcileTrashStatesInDb()
+                        onChatHistoryComplete(chatId)
+                    }
                 }
             }
         }
@@ -2605,7 +2619,7 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    private val MAX_HISTORY_MESSAGES = 200_000
+    // History pagination is now bounded by HistoryPaginationGuard instead of a fixed message cap (#29).
 
     private val appCaptionFileNamePattern = Regex("^[^\\n\\r]{1,255}\\.[A-Za-z0-9]{1,10}$")
 
@@ -3514,20 +3528,22 @@ class DriveRepository @Inject constructor(
         temporaryId: Long,
         deferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>,
         fileId: Int = 0,
-        cancel: kotlinx.coroutines.Deferred<Unit>? = null
+        cancel: kotlinx.coroutines.Deferred<Unit>? = null,
+        slot: String = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
     ): SendOutcome {
         fun ended(message: TdApi.Message?): SendOutcome =
             if (message != null) SendOutcome.Sent(message) else SendOutcome.Failed(failedSendErrors.remove(temporaryId))
+        val normSlot = slot.ifBlank { "default" }
         var lastCheck = System.currentTimeMillis()
         var lastTick = lastCheck
-        var lastBytes = if (fileId != 0) liveFileUploadBytes[fileId]?.first ?: 0L else 0L
+        var lastBytes = if (fileId != 0) liveFileUploadBytes[normSlot to fileId]?.first ?: 0L else 0L
         var quietMs = 0L
         while (true) {
             kotlinx.coroutines.withTimeoutOrNull(2_000L) { deferred.await() }
             if (deferred.isCompleted) return ended(deferred.await())
             if (cancel?.isCompleted == true) return SendOutcome.Cancelled
             val now = System.currentTimeMillis()
-            val live = if (fileId != 0) liveFileUploadBytes[fileId] else null
+            val live = if (fileId != 0) liveFileUploadBytes[normSlot to fileId] else null
             val bytes = live?.first ?: lastBytes
             if (bytes != lastBytes) {
                 lastBytes = bytes
@@ -4589,8 +4605,8 @@ class DriveRepository @Inject constructor(
      * by their caption and time in the chat. Null when Telegram did not answer.
      */
     private suspend fun findUploadCopies(job: UploadJob): List<SentCopy>? {
-        val caption = job.sentCaption ?: return emptyList() // never sent
-        val since = (maxOf(job.sentAt, job.createdAt) / 1000L) - 3600L
+        if (job.sentCaption == null) return emptyList() // never sent
+        val since = UploadResumePlan.searchCutoffSec(job)
         val out = ArrayList<SentCopy>()
         var from = 0L
         for (page in 0 until 5) {
@@ -4599,13 +4615,9 @@ class DriveRepository @Inject constructor(
             val msgs = res.messages.orEmpty().filterNotNull()
             if (msgs.isEmpty()) break
             for (m in msgs) {
-                if (m.date < since) continue
-                if (messageCaptionText(m) != caption) continue
-                if (!job.encrypt) {
-                    val size = (m.content as? TdApi.MessageDocument)?.document?.document?.size
-                        ?: (m.content as? TdApi.MessageVideo)?.video?.video?.size
-                    if (size != null && size > 0L && size != job.size) continue
-                }
+                val size = (m.content as? TdApi.MessageDocument)?.document?.document?.size
+                    ?: (m.content as? TdApi.MessageVideo)?.video?.video?.size
+                if (!UploadResumePlan.matchesCopy(job, m.date.toLong(), messageCaptionText(m).orEmpty(), size)) continue
                 out += when (m.sendingState) {
                     null -> SentCopy.Sent(m.id)
                     is TdApi.MessageSendingStateFailed -> SentCopy.Failed(m.id)
@@ -4865,16 +4877,7 @@ class DriveRepository @Inject constructor(
                             is TdApi.MessageAudio -> content.caption.text
                             else -> ""
                         }
-                        val tagRegex = Regex("\\[(ENC|TD_SPLIT|VF:|OTIME:|ID:|PART:|NAME:).*?\\]")
-                        val tags = tagRegex.findAll(currentCaption).map { it.value }.toList()
-                        val updatedTags = tags.map { tag ->
-                            if (tag.startsWith("[TD_SPLIT|") && tag.contains("NAME:")) tag.replace(Regex("NAME:.*?(?=\\]|\\|)"), "NAME:$newName")
-                            else tag
-                        }
-                        val newCaptionText = if (updatedTags.isNotEmpty()) {
-                            if (updatedTags.any { it.startsWith("[TD_SPLIT") }) updatedTags.joinToString("")
-                            else "$newName ${updatedTags.joinToString("")}"
-                        } else newName
+                        val newCaptionText = SplitCaption.renameCaption(currentCaption, newName)
                         telegramClient.send(TdApi.EditMessageCaption(item.parentChatId, item.id, null, TdApi.FormattedText(newCaptionText, emptyArray()), false)) { editResult ->
                             if (editResult is TdApi.Message) scope.launch { driveDao.renameItem(item.id, item.parentChatId, newName) }
                         }
@@ -5562,28 +5565,13 @@ class DriveRepository @Inject constructor(
         targetVirtualFolderId: String,
         isEncrypted: Boolean,
         originalTimestamp: Long = 0L
-    ): String {
-        val splitMatch = Regex("\\[TD_SPLIT\\|.*?\\]").find(existingCaption)?.value
-        val otimeMatch = Regex("\\[OTIME:\\d+\\]").find(existingCaption)?.value
-            ?: if (originalTimestamp > 0L) "[OTIME:$originalTimestamp]" else null
-        val vfTag = if (targetVirtualFolderId != "0" && targetVirtualFolderId.isNotBlank()) "[VF:$targetVirtualFolderId]" else ""
-        val encTag = if (isEncrypted) "[ENC]" else ""
-        return if (splitMatch != null) {
-            buildString {
-                append(splitMatch)
-                if (vfTag.isNotEmpty()) append(vfTag)
-                if (otimeMatch != null) append(" ").append(otimeMatch)
-                if (encTag.isNotEmpty()) append(" ").append(encTag)
-            }.trim()
-        } else {
-            buildString {
-                append(fileName)
-                if (vfTag.isNotEmpty()) append(" ").append(vfTag)
-                if (otimeMatch != null) append(" ").append(otimeMatch)
-                if (encTag.isNotEmpty()) append(" ").append(encTag)
-            }.trim()
-        }
-    }
+    ): String = SplitCaption.buildTargetCaption(
+        existingCaption = existingCaption,
+        fileName = fileName,
+        targetVirtualFolderId = targetVirtualFolderId,
+        isEncrypted = isEncrypted,
+        originalTimestamp = originalTimestamp
+    )
 
     fun moveOrCopyItems(
         itemsToProcess: List<DriveItem>,
@@ -6123,13 +6111,13 @@ class DriveRepository @Inject constructor(
     }
 
     fun getInternalCacheSize(): Flow<Long> = kotlinx.coroutines.flow.flow {
-        // Initial emit
+        // Initial emit on IO dispatcher, then refresh every 30 s while Settings is open (#27).
         emit(calculateTotalStorage())
         while (true) {
-            kotlinx.coroutines.delay(10000)
+            kotlinx.coroutines.delay(30_000L)
             emit(calculateTotalStorage())
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     private fun calculateTotalStorage(): Long {
         return calculateDirectorySize(context.cacheDir) + 
@@ -6266,34 +6254,14 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    private fun parseSplitMetadata(caption: String): SplitMetadata? {
-        if (!caption.contains("[TD_SPLIT|")) return null
-        val id = caption.substringAfter("ID:").substringBefore("|")
-        val partInfo = caption.substringAfter("PART:").substringBefore("|")
-        val partIndex = partInfo.substringBefore("/").toIntOrNull() ?: 0
-        val totalParts = partInfo.substringAfter("/").toIntOrNull() ?: 1
-        val originalName = caption.substringAfter("NAME:").substringBefore("]")
-        return SplitMetadata(id, partIndex, totalParts, originalName)
-    }
+    private fun parseSplitMetadata(caption: String): SplitMetadata? =
+        SplitCaption.parseSplitMetadata(caption)?.let { SplitMetadata(it.groupId, it.partIndex, it.totalParts, it.originalName) }
 
-    private fun parseOriginalTimestampTag(caption: String): Long? {
-        val startTag = "[OTIME:"
-        val startIndex = caption.indexOf(startTag)
-        if (startIndex == -1) return null
-        val endIndex = caption.indexOf("]", startIndex)
-        if (endIndex == -1) return null
-        return caption.substring(startIndex + startTag.length, endIndex).toLongOrNull()
-    }
+    private fun parseOriginalTimestampTag(caption: String): Long? =
+        SplitCaption.parseOriginalTimestampTag(caption)
 
-    private fun parseVirtualFolderTag(caption: String): String? {
-        val startTag = "[VF:"
-        val endTag = "]"
-        val startIndex = caption.indexOf(startTag)
-        if (startIndex == -1) return null
-        val endIndex = caption.indexOf(endTag, startIndex)
-        if (endIndex == -1) return null
-        return caption.substring(startIndex + startTag.length, endIndex)
-    }
+    private fun parseVirtualFolderTag(caption: String): String? =
+        SplitCaption.parseVirtualFolderTag(caption)
 
     private fun cleanEncryptedFileName(fileName: String): String {
         return fileName.replace(Regex("^enc_\\d+_"), "").replace(Regex("^enc_"), "")
@@ -6862,7 +6830,8 @@ class DriveRepository @Inject constructor(
 
                 // Report live byte progress
                 if (tdFileId != 0) {
-                    val (upBytes, totalBytes) = liveFileUploadBytes[tdFileId] ?: (0L to fileLength)
+                    val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                    val (upBytes, totalBytes) = liveFileUploadBytes[activeSlot to tdFileId] ?: (0L to fileLength)
                     val denom = if (totalBytes > 0L) totalBytes else fileLength
                     if (upBytes > lastObservedBytes) {
                         lastObservedBytes = upBytes
@@ -6936,7 +6905,8 @@ class DriveRepository @Inject constructor(
 
             finalMsg = if (msgDeferred.isCompleted) msgDeferred.getCompleted() else null
             activeSyncUploads.remove(tempId)
-            if (tdFileId != 0) liveFileUploadBytes.remove(tdFileId)
+            val endSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            if (tdFileId != 0) liveFileUploadBytes.remove(endSlot to tdFileId)
 
             if (finalMsg != null) {
                 saveLocalFileOriginalTime(finalMsg.id, finalMsg.chatId, origTs)
@@ -6984,7 +6954,8 @@ class DriveRepository @Inject constructor(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             // Immediate TDLib abort when user cancels sync!
             activeSyncUploads.remove(tempId)
-            if (tdFileId != 0) liveFileUploadBytes.remove(tdFileId)
+            val cancelSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            if (tdFileId != 0) liveFileUploadBytes.remove(cancelSlot to tdFileId)
             if (tempMsgId != 0L) {
                 pendingSendMetaMap.remove(tempMsgId)
                 pendingMessageSends.remove(tempMsgId)?.cancel()
@@ -7005,7 +6976,8 @@ class DriveRepository @Inject constructor(
         } catch (e: Exception) {
             Log.e("DriveRepo", "Sync upload failed for ${localFile.name}: ${e.message}")
             activeSyncUploads.remove(tempId)
-            if (tdFileId != 0) liveFileUploadBytes.remove(tdFileId)
+            val errSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            if (tdFileId != 0) liveFileUploadBytes.remove(errSlot to tdFileId)
             transferRepository.removeTransfer(activeUniqueId)
             if (activeUniqueId != tempId) transferRepository.removeTransfer(tempId)
             return null
@@ -7083,7 +7055,8 @@ class DriveRepository @Inject constructor(
                 throw ce
             } finally {
                 activeSyncDownloadFileIds.remove(fileId)
-                liveFileDownloadBytes.remove(fileId)
+                val dlSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                liveFileDownloadBytes.remove(dlSlot to fileId)
             }
         }
 

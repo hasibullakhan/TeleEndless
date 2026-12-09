@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Login & Auth (#18, #32) -->
+    <string name="login_timeout_error">Telegram সময়মতো উত্তর দেয়নি। Internet connection দেখে আবার চেষ্টা করো।</string>
+    <string name="login_register_first_name_required">নতুন Telegram account খুলতে প্রথম নাম লিখতে হবে।</string>
+    <string name="login_register_title">নতুন Telegram account খোলো</string>
+    <string name="login_register_desc">এই phone number দিয়ে এখনো Telegram account খোলা হয়নি। Account তৈরি করতে তোমার নাম লেখো।</string>
+    <string name="login_register_first_name">প্রথম নাম</string>
+    <string name="login_register_last_name">শেষ নাম (ঐচ্ছিক)</string>
+    <string name="login_register_create_account">Account তৈরি করো</string>
+    <string name="login_code_sent_telegram">কোড তোমার অন্য device-এর Telegram app-এ পাঠানো হয়েছে।</string>
+    <string name="login_code_sent_sms">কোড SMS-এ পাঠানো হয়েছে।</string>
+    <string name="login_code_sent_call">Telegram কল করে কোড জানাবে।</string>
+    <string name="login_code_sent_fragment">কোড Fragment-এর মাধ্যমে পাঠানো হয়েছে।</string>
+    <string name="login_resend_code">আবার কোড পাঠাও</string>
+    <string name="login_resend_code_wait">%1$d সেকেন্ড পর আবার কোড পাঠানো যাবে</string>
+    <string name="login_start_over">আবার শুরু করো</string>
+    <string name="login_unsupported_state_title">এই sign-in ধাপটি সাপোর্ট করে না</string>
+    <string name="login_unsupported_state_msg">Telegram এমন একটি sign-in ধাপ (%1$s) চেয়েছে যা এখানে সাপোর্ট করে না। আবার শুরু করে phone number দিয়ে sign in করো।</string>
+
+    <!-- Share split file (Follow-up 3) -->
+    <string name="share_split_file_unsupported">বড় split ফাইল সরাসরি একটি ফাইল হিসেবে share করা যায় না। আগে ফাইলটা phone-এ download করো, তারপর phone থেকে share করো।</string>
+
+    <!-- Vault account switch notice (A6.2) -->
+    <string name="vault_notice_uploads_cancelled_account_switch">Account বদলানোর কারণে চলতে থাকা Vault upload গুলো বন্ধ করা হয়েছে।</string>
+
+    <!-- Updater checksum enforcement (#30) -->
+    <string name="update_checksum_missing_title">Update-টি নিজে থেকে যাচাই করা যাচ্ছে না</string>
+    <string name="update_checksum_missing">এই release-এ SHA-256 checksum নেই, তাই নিরাপত্তার জন্য app-এর ভেতর থেকে install বন্ধ রাখা হয়েছে। চাইলে browser-এ official release page খুলে দেখতে পারো।</string>
+    <string name="update_open_release_page">Browser-এ release page খোলো</string>
+
+    <!-- Secure storage fallback warning (A5/#16) -->
+    <string name="secure_storage_fallback_title">Phone-এর secure storage চালু হয়নি</string>
+    <string name="secure_storage_fallback_msg">এই phone-এ Android Keystore খোলা যাচ্ছে না। গোপন key গুলো শুধু memory-তে রাখা হচ্ছে, app বন্ধ করলে সেভ থাকবে না। Phone restart করলে সাধারণত এটা ঠিক হয়ে যায়।</string>
+</resources>
