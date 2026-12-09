@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="not_enough_space">Phone-এ যথেষ্ট জায়গা নেই: লাগবে %1$s, খালি আছে %2$s।</string>
+    <string name="upload_flood_wait">%1$d সেকেন্ড অপেক্ষা (Telegram একটু থামতে বলেছে)</string>
+    <string name="upload_stalled">Upload আটকে গেছে: ৫ মিনিট কোনো অগ্রগতি নেই</string>
+    <string name="upload_source_gone">ফাইলটা phone-এ আর নেই। আবার বেছে নাও।</string>
+    <string name="upload_resuming">App বন্ধ হওয়ার পর আবার চলছে</string>
+    <string name="upload_duplicate_skipped">%1$dটা ফাইল এই ফোল্ডারে আগে থেকেই আপলোড হচ্ছে, তাই বাদ দেওয়া হলো।</string>
+</resources>

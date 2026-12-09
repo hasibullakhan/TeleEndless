@@ -491,13 +491,20 @@ fun HomeContent(
         preparationJob = scope.launch {
             val prepared = mutableListOf<Pair<File, String>>()
             var handedOff = false
+            // 3.15.0: a full phone is said plainly (it used to look like "unreadable files").
+            var noSpace: FileUtils.NotEnoughSpaceException? = null
             try {
                 withContext(Dispatchers.IO) {
                     val buffer = ByteArray(64 * 1024)
                     uris.forEachIndexed { index, uri ->
                         ensureActive()
+                        if (noSpace != null) return@forEachIndexed
                         var partialStage: File? = null
                         try {
+                            val knownSize = runCatching {
+                                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                            }.getOrNull() ?: -1L
+                            if (knownSize > 0L) FileUtils.requireSpace(knownSize, context.cacheDir)
                             val stageDir = File.createTempFile("stage_", ".tmp", context.cacheDir)
                             partialStage = stageDir
                             val name = File(FileUtils.resolveUriFileName(context, uri)).name
@@ -520,15 +527,33 @@ fun HomeContent(
                         } catch (error: kotlinx.coroutines.CancellationException) {
                             partialStage?.deleteRecursively()
                             throw error
-                        } catch (_: Exception) {
+                        } catch (error: FileUtils.NotEnoughSpaceException) {
                             partialStage?.deleteRecursively()
+                            noSpace = error
+                        } catch (error: Exception) {
+                            partialStage?.deleteRecursively()
+                            val msg = error.message.orEmpty()
+                            if (msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true)) {
+                                noSpace = FileUtils.NotEnoughSpaceException(0L, FileUtils.freeBytes(context.cacheDir))
+                            }
                         }
                         if (index == uris.lastIndex || (index + 1) % 8 == 0) {
                             withContext(Dispatchers.Main) { preparationProgress = index + 1 to uris.size }
                         }
                     }
                 }
-                if (prepared.size != uris.size) {
+                val spaceError = noSpace
+                if (spaceError != null) {
+                    Toast.makeText(
+                        context,
+                        context.getString(
+                            R.string.not_enough_space,
+                            android.text.format.Formatter.formatShortFileSize(context, spaceError.needed),
+                            android.text.format.Formatter.formatShortFileSize(context, spaceError.free)
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else if (prepared.size != uris.size) {
                     Toast.makeText(
                         context,
                         context.getString(R.string.upload_unreadable_files, uris.size - prepared.size),

@@ -135,6 +135,27 @@ object FileUtils {
         }
     }
 
+    /** Thrown when a copy needs more free space than the phone has ([needed] and [free] in bytes). */
+    class NotEnoughSpaceException(val needed: Long, val free: Long) : java.io.IOException("Not enough free space")
+
+    /** Free bytes where [dir] lives, or Long.MAX_VALUE when Android cannot tell. */
+    fun freeBytes(dir: File): Long = try {
+        dir.mkdirs()
+        StatFs(dir.absolutePath).availableBytes
+    } catch (_: Exception) {
+        Long.MAX_VALUE
+    }
+
+    /** Throws [NotEnoughSpaceException] unless [requiredBytes] fit into [dir] with a small reserve left. */
+    fun requireSpace(requiredBytes: Long, dir: File) {
+        val free = freeBytes(dir)
+        val needed = requiredBytes + SPACE_RESERVE
+        if (free < needed) throw NotEnoughSpaceException(needed, free)
+    }
+
+    /** Kept free so Android and Telegram's database never run completely out of space. */
+    const val SPACE_RESERVE: Long = 32L * 1024L * 1024L
+
     fun hasEnoughSpace(context: Context, requiredBytes: Long, dir: File = context.cacheDir): Boolean {
         return try {
             dir.mkdirs()

@@ -6,11 +6,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
-import javax.crypto.CipherOutputStream
 import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
@@ -31,8 +27,8 @@ import javax.inject.Singleton
  */
 @Singleton
 class EncryptionManager @Inject constructor() {
-    private val ALGORITHM = "AES/GCM/NoPadding"
-    private val TAG_LENGTH_BIT = 128
+    private val TAG_LENGTH_BYTE = 16
+    private val BUFFER_SIZE = 256 * 1024
     private val IV_LENGTH_BYTE = 12
     private val SALT_LENGTH_BYTE = 16
     private val KEY_LENGTH_BIT = 256
@@ -142,9 +138,8 @@ class EncryptionManager @Inject constructor() {
         val iv = ByteArray(IV_LENGTH_BYTE).also { random.nextBytes(it) }
 
         val key = deriveKey(password, salt, iterations)
-        val cipher = Cipher.getInstance(ALGORITHM)
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH_BIT, iv))
-        cipher.updateAAD(header)
+        // Streaming GCM: the same bytes as AES/GCM/NoPadding without keeping the file in memory.
+        val gcm = StreamingGcm(key, iv, header, encrypt = true)
 
         val totalSize = inputFile.length()
         var processedBytes = 0L
@@ -155,27 +150,27 @@ class EncryptionManager @Inject constructor() {
             fos.write(salt)
             fos.write(iv)
 
-            CipherOutputStream(fos, cipher).use { cos ->
-                inputFile.inputStream().use { fis ->
-                    val buffer = ByteArray(65536)
-                    var bytesRead = fis.read(buffer)
-                    while (bytesRead != -1) {
-                        cos.write(buffer, 0, bytesRead)
-                        processedBytes += bytesRead
+            inputFile.inputStream().use { fis ->
+                val buffer = ByteArray(BUFFER_SIZE)
+                var bytesRead = fis.read(buffer)
+                while (bytesRead != -1) {
+                    fos.write(gcm.update(buffer, 0, bytesRead))
+                    processedBytes += bytesRead
 
-                        if (totalSize > 0) {
-                            val currentProgress = processedBytes.toFloat() / totalSize.toFloat()
-                            // Only callback every 2% to reduce overhead during fast processing
-                            if (currentProgress - lastReportedProgress >= 0.02f || currentProgress >= 1f) {
-                                onProgress(currentProgress)
-                                lastReportedProgress = currentProgress
-                                kotlinx.coroutines.yield()
-                            }
+                    if (totalSize > 0) {
+                        val currentProgress = processedBytes.toFloat() / totalSize.toFloat()
+                        // Only callback every 2% to reduce overhead during fast processing
+                        if (currentProgress - lastReportedProgress >= 0.02f || currentProgress >= 1f) {
+                            onProgress(currentProgress)
+                            lastReportedProgress = currentProgress
+                            kotlinx.coroutines.yield()
                         }
-                        bytesRead = fis.read(buffer)
                     }
+                    bytesRead = fis.read(buffer)
                 }
             }
+            fos.write(gcm.finalOutput())
+            fos.write(gcm.tag())
         }
     }
 
@@ -217,34 +212,40 @@ class EncryptionManager @Inject constructor() {
             }
 
             val iv = readFully(fis, IV_LENGTH_BYTE) ?: throw Exception("Invalid IV in encrypted file")
-            val totalSize = encryptedFile.length() - headerBytes - SALT_LENGTH_BYTE - IV_LENGTH_BYTE
+
+            val cipherTextLength = encryptedFile.length() - headerBytes - SALT_LENGTH_BYTE - IV_LENGTH_BYTE - TAG_LENGTH_BYTE
+            if (cipherTextLength < 0) throw Exception("Invalid encrypted file")
+            val totalSize = cipherTextLength
 
             val key = deriveKey(password, salt, iterations)
-            val cipher = Cipher.getInstance(ALGORITHM)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH_BIT, iv))
-            if (header != null) cipher.updateAAD(header)
+            // Streaming GCM: plaintext goes to a temporary file and is kept only when the tag matches.
+            val gcm = StreamingGcm(key, iv, header ?: ByteArray(0), encrypt = false)
 
             val temporary = File.createTempFile("decrypt_", ".tmp", outputFile.absoluteFile.parentFile)
             try {
-                CipherInputStream(fis, cipher).use { cis ->
-                    FileOutputStream(temporary).use { fos ->
-                        val buffer = ByteArray(65536)
-                        var bytesRead = cis.read(buffer)
-                        while (bytesRead != -1) {
-                            fos.write(buffer, 0, bytesRead)
-                            processedBytes += bytesRead
+                FileOutputStream(temporary).use { fos ->
+                    val buffer = ByteArray(BUFFER_SIZE)
+                    var remaining = cipherTextLength
+                    while (remaining > 0) {
+                        val want = minOf(buffer.size.toLong(), remaining).toInt()
+                        val bytesRead = fis.read(buffer, 0, want)
+                        if (bytesRead < 0) throw Exception("Encrypted file is cut short")
+                        fos.write(gcm.update(buffer, 0, bytesRead))
+                        remaining -= bytesRead
+                        processedBytes += bytesRead
 
-                            if (totalSize > 0) {
-                                val currentProgress = processedBytes.toFloat() / totalSize.toFloat()
-                                if (currentProgress - lastReportedProgress >= 0.02f || currentProgress >= 1f) {
-                                    onProgress(currentProgress)
-                                    lastReportedProgress = currentProgress
-                                    kotlinx.coroutines.yield()
-                                }
+                        if (totalSize > 0) {
+                            val currentProgress = processedBytes.toFloat() / totalSize.toFloat()
+                            if (currentProgress - lastReportedProgress >= 0.02f || currentProgress >= 1f) {
+                                onProgress(currentProgress)
+                                lastReportedProgress = currentProgress
+                                kotlinx.coroutines.yield()
                             }
-                            bytesRead = cis.read(buffer)
                         }
                     }
+                    fos.write(gcm.finalOutput())
+                    val tag = readFully(fis, TAG_LENGTH_BYTE) ?: throw Exception("Encrypted file is cut short")
+                    gcm.verify(tag)
                 }
                 // Same-directory rename replaces the destination only after tag verification succeeds.
                 if (!temporary.renameTo(outputFile)) throw java.io.IOException("Could not save decrypted file")

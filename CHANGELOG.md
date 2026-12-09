@@ -3,6 +3,17 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.15.0-beta (2026-12-09)
+
+**Uploads that never get lost or stuck (test version)**
+- Many files at once: when Telegram asks the app to slow down, the upload shows "Waiting N s" and continues by itself instead of failing.
+- Cancel really stops an upload: the half-sent message is removed, nothing keeps uploading in the background.
+- An upload that stops moving for 5 minutes (while online) is sent again once, then marked failed, so it never blocks the files after it.
+- If Android closes the app during uploads, the files that were not finished continue when the app runs again. The app first checks what Telegram already has, so no file is sent twice.
+- Big encrypted files no longer need the whole file in memory to encrypt or open (same file format, older versions still read them).
+- A full phone now says "Not enough free space" instead of "unreadable file". The same file picked twice for the same folder is uploaded once.
+- Telegram's updates are never dropped when the app is busy (a lost "sent" update used to make uploads look stuck).
+
 ## 3.14.3-beta (2026-12-08)
 
 **Big files that really work (test version)**
