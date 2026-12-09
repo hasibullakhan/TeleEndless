@@ -309,15 +309,29 @@ sequenceDiagram
 
     U->>H: select files, tap upload
     H->>D: uploadFile for each file (submission scope, one at a time)
+    Note over D: duplicate guard (chat, folder, name, size), free space check
+    D->>D: UploadJobStore: move the staged copy into upload_jobs/key, write job.json
     D->>T: enqueueTransfer
     Note over T: one active transfer, the next starts when this one ends
     T->>TD: SendMessage document
-    TD-->>D: UpdateMessageSendSucceeded
-    Note over D,TD: no answer in 2 min means failed, a lost result is checked every 30 s
-    D->>R: store item with its virtual folder
-    D->>M: place mark with time, saved after 800 ms
+    alt sent
+        TD-->>D: UpdateMessageSendSucceeded
+        D->>R: store item with its virtual folder
+        D->>M: place mark with time, saved after 800 ms
+        D->>D: delete the job
+    else FLOOD_WAIT or 429
+        TD-->>D: UpdateMessageSendFailed
+        D->>TD: delete the failed copy, wait N s (max 15 min, 10 times), send again
+    else no byte progress for 5 min while connected
+        D->>TD: delete the temp message, send once more, then FAILED
+    else user cancel
+        D->>TD: DeleteMessages temp message (stops TDLib)
+    end
     T-->>U: progress and notification
 ```
+
+- After an app kill, `resumeUploadJobs` (same triggers as split uploads) reads the local history for a copy with the same caption: sent = done, still sending = wait, failed or none = send again (max 5 attempts).
+- Encryption streams through `StreamingGcm` (AES-CTR + GHASH, byte-identical to `AES/GCM/NoPadding`), so a big file never sits in memory.
 
 ### 6.1b Big files (over 1.95 GB) since 3.14.3-beta
 
