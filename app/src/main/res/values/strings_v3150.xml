@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="not_enough_space">Not enough free space on the phone: needs %1$s, free %2$s.</string>
+    <string name="upload_flood_wait">Waiting %1$d s (Telegram asked to slow down)</string>
+    <string name="upload_stalled">Upload stalled: no progress for 5 minutes</string>
+    <string name="upload_source_gone">The file is gone from the phone. Pick it again.</string>
+    <string name="upload_resuming">Continuing after the app was closed</string>
+    <string name="upload_duplicate_skipped">%1$d file(s) are already uploading to this folder and were skipped.</string>
+</resources>

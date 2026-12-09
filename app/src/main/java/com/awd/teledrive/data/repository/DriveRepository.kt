@@ -7,6 +7,7 @@ import android.util.Log
 import android.widget.Toast
 import com.awd.teledrive.R
 import com.awd.teledrive.core.utils.FileUtils
+import com.awd.teledrive.core.utils.SafeFileName
 import com.awd.teledrive.data.local.DriveDao
 import com.awd.teledrive.data.local.DriveItemEntity
 import com.awd.teledrive.data.remote.TelegramClient
@@ -68,6 +69,11 @@ class DriveRepository @Inject constructor(
     private val splitUploadMutex = kotlinx.coroutines.sync.Mutex()
     /** Journal of big uploads in parts (on disk, so an interrupted upload can continue). */
     private val splitJobStore by lazy { SplitUploadStore(java.io.File(context.noBackupFilesDir, "split_jobs")) }
+    /** Journals of small uploads, so an upload cut off by Android closing the app continues (3.15.0). */
+    private val uploadJobStore by lazy { UploadJobStore(java.io.File(context.noBackupFilesDir, "upload_jobs")) }
+    /** Upload journals that are queued or running in this process (never started twice). */
+    private val runningUploadJobs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val processStartedAt = System.currentTimeMillis()
     private val activeSplitGroups: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val _splitStatus = MutableStateFlow<Map<String, SplitUploadStatus>>(emptyMap())
     private var savedMessagesChatId: Long = 0
@@ -124,6 +130,10 @@ class DriveRepository @Inject constructor(
     private val pendingMessageSends = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>>()
     private val completedMessageSends = java.util.concurrent.ConcurrentHashMap<Long, TdApi.Message>()
     private val failedMessageSends = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    /** Why a send failed (kept briefly so the uploader can honour a Telegram flood wait). */
+    private val failedSendErrors = java.util.concurrent.ConcurrentHashMap<Long, TdApi.Error>()
+    /** TDLib is connected to Telegram (a stalled upload only counts while it is). */
+    @Volatile private var tdConnectionReady = true
     private val pendingSendMetaMap = java.util.concurrent.ConcurrentHashMap<Long, PendingSendMeta>()
     private val recentlyCreatedMessageIds = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     private val pendingOfflineDownloads = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>() // remoteUniqueId -> (messageId, chatId)
@@ -171,6 +181,13 @@ class DriveRepository @Inject constructor(
         const val RECENT_WINDOW_MS = 7L * 24 * 60 * 60 * 1000L   // 7 Days
         /** How long an upload waits for Telegram's first answer before it fails (and the next one starts). */
         private const val SEND_ANSWER_TIMEOUT_MS = 120_000L
+        /** A send whose file moved no byte this long (while connected) is stalled (3.15.0). */
+        private const val UPLOAD_STALL_MS = 5 * 60_000L
+        /** Telegram flood waits honoured per upload before it fails, each at most [MAX_FLOOD_WAIT_SEC]. */
+        private const val MAX_FLOOD_WAITS = 10
+        private const val MAX_FLOOD_WAIT_SEC = 15 * 60
+        /** Tries of an interrupted small upload (app closed, failed send) before its journal is dropped. */
+        private const val UPLOAD_JOB_MAX_ATTEMPTS = 5
         private const val SPLIT_PART_RETRIES = 3
         private const val SPLIT_RETRY_DELAY_MS = 30_000L
         /** A part download that has not moved for this long is started again. */
@@ -267,8 +284,21 @@ class DriveRepository @Inject constructor(
                 }
             }
         }
+        // The send results are handled one after another by their own worker, so this collector
+        // never holds up the shared TDLib update stream with database and manifest work (3.15.0).
+        val sendResults = kotlinx.coroutines.channels.Channel<TdApi.Object>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         scope.launch {
             telegramClient.updates.collect { update ->
+                when (update) {
+                    is TdApi.UpdateMessageSendSucceeded,
+                    is TdApi.UpdateMessageSendFailed,
+                    is TdApi.UpdateAuthorizationState -> sendResults.trySend(update)
+                    is TdApi.UpdateConnectionState -> { tdConnectionReady = update.state is TdApi.ConnectionStateReady }
+                }
+            }
+        }
+        scope.launch {
+            for (update in sendResults) try {
                 when (update) {
                     is TdApi.UpdateMessageSendSucceeded -> {
                         val msg = update.message
@@ -339,6 +369,7 @@ class DriveRepository @Inject constructor(
                         pendingMessageSends.remove(oldId)?.complete(msg)
                     }
                     is TdApi.UpdateMessageSendFailed -> {
+                        failedSendErrors[update.oldMessageId] = update.error
                         failedMessageSends[update.oldMessageId] = true
                         pendingSendMetaMap.remove(update.oldMessageId)
                         pendingMessageSends.remove(update.oldMessageId)?.complete(null)
@@ -350,6 +381,10 @@ class DriveRepository @Inject constructor(
                         }
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("DriveRepo", "Handling a send result failed", e)
             }
         }
     }
@@ -2807,6 +2842,13 @@ class DriveRepository @Inject constructor(
         val originalTimestampMillis = FileUtils.extractOriginalTimestampMillis(sourceFile)
         val otimeTag = if (originalTimestampMillis > 0L) "[OTIME:$originalTimestampMillis]" else ""
         val shouldEncrypt = encryptFile || isChatSecure(targetChatId) || (virtualFolderId != null && isVirtualFolderSecure(virtualFolderId))
+        // The same file (name + size) already on its way to the same folder is not sent twice (3.15.0).
+        val uploadSignature = "$targetChatId|${virtualFolderId ?: "0"}|$originalFileName|${sourceFile.length()}"
+        if (!inFlightUploads.add(uploadSignature)) {
+            CacheFiles.deleteStagedUploadCopy(context, sourceFile)
+            reportDuplicateSkipped()
+            return
+        }
         if (sourceFile.length() > FileUtils.MAX_FILE_SIZE) {
             startTransferService()
             val uploadSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
@@ -2879,23 +2921,49 @@ class DriveRepository @Inject constructor(
                         }
                     } finally {
                         activeSplitGroups.remove(groupId)
+                        inFlightUploads.remove(uploadSignature)
                     }
                 }
             }
         } else {
             val combinedTags = listOf(vfTag, otimeTag).filter { it.isNotEmpty() }.joinToString("")
-            uploadSinglePart(
-                filePath = filePath,
-                originalFileName = originalFileName,
-                targetChatId = targetChatId,
-                caption = if (combinedTags.isNotEmpty()) "$originalFileName $combinedTags" else originalFileName,
-                virtualFolderId = virtualFolderId,
-                encryptFile = shouldEncrypt,
-                sendAsDirectMedia = sendAsDirectMedia,
-                originalTimestampMillis = originalTimestampMillis
+            val captionText = if (combinedTags.isNotEmpty()) "$originalFileName $combinedTags" else originalFileName
+            val job = createUploadJob(
+                accountDatabaseManager.activeSlotId.value.ifBlank { "default" }, sourceFile, originalFileName,
+                targetChatId, virtualFolderId, shouldEncrypt, sendAsDirectMedia, originalTimestampMillis, captionText
             )
+            val release: (Long?) -> Unit = { inFlightUploads.remove(uploadSignature) }
+            if (job != null) {
+                runningUploadJobs.add(job.key)
+                startJobUpload(job, release)
+            } else {
+                uploadSinglePart(
+                    filePath = filePath,
+                    originalFileName = originalFileName,
+                    targetChatId = targetChatId,
+                    caption = captionText,
+                    virtualFolderId = virtualFolderId,
+                    encryptFile = shouldEncrypt,
+                    sendAsDirectMedia = sendAsDirectMedia,
+                    originalTimestampMillis = originalTimestampMillis,
+                    onUploadFinished = release
+                )
+            }
         }
     }
+
+    /** How one send of an upload's message ended. */
+    private sealed class SendOutcome {
+        data class Sent(val message: TdApi.Message) : SendOutcome()
+        /** Failed; [error] is Telegram's reason when known. */
+        data class Failed(val error: TdApi.Error?) : SendOutcome()
+        /** No byte moved for [UPLOAD_STALL_MS] while connected. */
+        object Stalled : SendOutcome()
+        object Cancelled : SendOutcome()
+    }
+
+    /** The user cancelled this upload while it was being prepared or sent. */
+    private class UploadCancelled : Exception("Cancelled by the user")
 
     private fun uploadSinglePart(
         filePath: String,
@@ -2916,7 +2984,11 @@ class DriveRepository @Inject constructor(
         /** A split part stays on disk when its send failed, so the upload can be resumed. */
         keepSourceOnFailure: Boolean = false,
         /** Gets the transfer key of this upload as soon as it is queued (to tell a user cancel from a failure). */
-        onQueued: ((String) -> Unit)? = null
+        onQueued: ((String) -> Unit)? = null,
+        /** Journal of a small upload ([UploadJobStore]); it is finished or kept here (3.15.0). */
+        jobKey: String? = null,
+        /** Where working copies (exact name, encrypted) are made; default: the app cache. */
+        workDir: java.io.File? = null
     ) {
         startTransferService()
         val isSecure = encryptFile || isChatSecure(targetChatId) || (virtualFolderId != null && isVirtualFolderSecure(virtualFolderId))
@@ -2935,7 +3007,9 @@ class DriveRepository @Inject constructor(
         val reportFinished: (Long?) -> Unit = { id ->
             if (finishReported.compareAndSet(false, true)) runCatching { onUploadFinished?.invoke(id) }
         }
-        
+        val cancelSignal = transferRepository.cancelSignal(tempId)
+        val baseDir = workDir ?: jobKey?.let { uploadJobStore.jobDir(it) } ?: context.cacheDir
+
         transferRepository.enqueueTransfer(
             fileId = 0,
             remoteUniqueId = tempId,
@@ -2943,21 +3017,42 @@ class DriveRepository @Inject constructor(
             isDownload = false,
             totalSize = File(filePath).length(),
             localPath = if (isSecure) null else filePath, // Track by path if not encrypting
-            onDropped = { reportFinished(null) }
+            onDropped = {
+                // Taken out of the queue before it ran (cancel): the journal goes with it.
+                jobKey?.let { uploadJobStore.delete(it); runningUploadJobs.remove(it) }
+                transferRepository.releaseUpload(tempId)
+                reportFinished(null)
+            }
         ) {
             var finishedMessageId: Long? = null
+            var cancelled = false
+            var failReason: String? = null
+            /** The failure will not go away by trying again (the journal is dropped). */
+            var permanentFailure = false
+            var tempEncFile: java.io.File? = null
+            var tempStageFile: java.io.File? = null
+            fun checkCancel() {
+                if (cancelSignal.isCompleted) throw UploadCancelled()
+            }
             try {
             var finalPath = filePath
             var finalCaption = caption ?: originalFileName
-            var tempEncFile: java.io.File? = null
-            var tempStageFile: java.io.File? = null
-            
+
             // Ensure the file on disk has the exact originalFileName so TDLib preserves 100% original filename & metadata
             val sourceDiskFile = java.io.File(filePath)
+            if (!sourceDiskFile.isFile) {
+                failReason = context.getString(R.string.upload_source_gone)
+                permanentFailure = true
+                return@enqueueTransfer
+            }
             val resolvedOrigTs = if (originalTimestampMillis > 0L) originalTimestampMillis else FileUtils.extractOriginalTimestampMillis(sourceDiskFile)
-            if (!isSecure && !deleteSourceAfter && sourceDiskFile.exists() && sourceDiskFile.name != originalFileName) {
+            checkCancel()
+            // A copy with the exact name only when it fits; otherwise the file is sent as it is.
+            if (!isSecure && !deleteSourceAfter && sourceDiskFile.name != originalFileName &&
+                FileUtils.freeBytes(baseDir) > sourceDiskFile.length() + FileUtils.SPACE_RESERVE
+            ) {
                 try {
-                    val exactNameDir = java.io.File(context.cacheDir, "exact_${System.nanoTime()}").apply { mkdirs() }
+                    val exactNameDir = java.io.File(baseDir, "exact_${System.nanoTime()}").apply { mkdirs() }
                     val exactFile = java.io.File(exactNameDir, originalFileName)
                     sourceDiskFile.copyTo(exactFile, overwrite = true)
                     exactFile.setLastModified(resolvedOrigTs)
@@ -2968,39 +3063,37 @@ class DriveRepository @Inject constructor(
 
             // Set initial status to waiting/preparing
             transferRepository.updateTransferManual(tempId, 0f, context.getString(R.string.status_waiting))
-            
+
             if (isSecure && password != null) {
+                val originalFile = java.io.File(filePath)
+                // The encrypted copy is as big as the file (+ a few bytes): check before writing it.
+                FileUtils.requireSpace(originalFile.length() + 1024L * 1024L, baseDir)
                 try {
-                    val originalFile = java.io.File(filePath)
-                    val encDir = java.io.File(context.cacheDir, "enc_${System.nanoTime()}").apply { mkdirs() }
+                    val encDir = java.io.File(baseDir, "enc_${System.nanoTime()}").apply { mkdirs() }
                     tempEncFile = java.io.File(encDir, originalFileName)
-                    
+
                     // Update status in UI with throttling enabled; cap progress at 0.99f so encryption never looks like 100% upload completion
                     // The account's own key (since 3.12.0), not the old shared password.
-                    driveKeyRing.encryptFile(originalFile, tempEncFile) { progress ->
+                    driveKeyRing.encryptFile(originalFile, tempEncFile!!) { progress ->
+                        if (cancelSignal.isCompleted) throw UploadCancelled()
                         val scaledProgress = (progress * 0.99f).coerceIn(0f, 0.99f)
                         transferRepository.updateTransferManual(
-                            tempId, 
-                            scaledProgress, 
+                            tempId,
+                            scaledProgress,
                             context.getString(R.string.encrypting_perc, (progress * 100).toInt()),
                             throttled = true
                         )
                     }
-                    finalPath = tempEncFile.absolutePath
+                    finalPath = tempEncFile!!.absolutePath
                     finalCaption = if (caption != null) "$caption [ENC]" else "$originalFileName [ENC]"
-                    
-                    // Reset progress to 0f and status to UPLOADING before starting Telegram upload
-                    transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.UPLOADING)
                 } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    if (e is kotlinx.coroutines.CancellationException || e is UploadCancelled) throw e
                     Log.e("DriveRepo", "Encryption failed", e)
-                    val reason = if (e is com.awd.teledrive.data.secure.DriveKeyRing.KeyUnavailableException) context.getString(R.string.drive_key_unavailable) else "Encryption failed"
-                    transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + (reason))
-                    try { tempEncFile?.parentFile?.deleteRecursively() } catch (_: Exception) {}
-                    if (!deleteSourceAfter) CacheFiles.deleteStagedUploadCopy(context, java.io.File(filePath))
-                    return@enqueueTransfer 
+                    failReason = if (e is com.awd.teledrive.data.secure.DriveKeyRing.KeyUnavailableException) context.getString(R.string.drive_key_unavailable) else "Encryption failed"
+                    return@enqueueTransfer
                 }
             }
+            checkCancel()
 
             // Synchronously bind finalPath to the active transfer BEFORE calling SendMessage so 0%->100% UpdateFile events always match
             transferRepository.updateTransferBindingSync(tempId, tempId, 0, finalPath)
@@ -3018,10 +3111,11 @@ class DriveRepository @Inject constructor(
             }
 
             val formattedCaption = TdApi.FormattedText(finalCaption, emptyArray())
-            val inputMessageContent: TdApi.InputMessageContent = when {
+            val sendPath = finalPath
+            fun buildContent(): TdApi.InputMessageContent = when {
                 !isSecure && sendAsDirectMedia && mimeType.startsWith("video/") -> {
                     TdApi.InputMessageVideo().apply {
-                        video = TdApi.InputFileLocal(finalPath)
+                        video = TdApi.InputFileLocal(sendPath)
                         thumbnail = tdInputThumb
                         addedStickerFileIds = intArrayOf()
                         supportsStreaming = true
@@ -3031,182 +3125,245 @@ class DriveRepository @Inject constructor(
                 else -> {
                     // Always set disableContentTypeDetection = true for lossless documents so Telegram
                     // never re-encodes, alters headers, or strips metadata from any uploaded file.
-                    TdApi.InputMessageDocument(TdApi.InputFileLocal(finalPath), tdInputThumb, true, formattedCaption)
+                    TdApi.InputMessageDocument(TdApi.InputFileLocal(sendPath), tdInputThumb, true, formattedCaption)
                 }
             }
 
             val resolvedVfId = virtualFolderId?.takeIf { it.isNotEmpty() } ?: "0"
 
-            // Step 2: Send message to Telegram (this starts the upload) and wait for initial response
-            val sendAck = kotlinx.coroutines.CompletableDeferred<Pair<String, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>?>>()
-            var temporaryMessageId = 0L
-            telegramClient.send(TdApi.SendMessage(targetChatId, null, null, null, null, inputMessageContent)) { result ->
-                if (sendAck.isCompleted) return@send
-                if (result is TdApi.Message) {
-                    temporaryMessageId = result.id
-                    onMessageSent(result.id)
-                    val content = result.content
-                    val file = when (content) {
-                        is TdApi.MessageDocument -> content.document.document
-                        is TdApi.MessagePhoto -> content.photo.sizes.lastOrNull()?.photo
-                        is TdApi.MessageVideo -> content.video.video
-                        is TdApi.MessageAudio -> content.audio.audio
-                        else -> null
-                    }
-                    
-                    if (resolvedVfId != "0") {
-                        synchronized(manifestLock) {
-                            val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                            updatedMappings[result.id.toString()] = resolvedVfId
-                            currentManifest = currentManifest.copy(fileMappings = updatedMappings)
-                            saveLocalManifest()
+            /** Sends the message once and waits for its end (sent, failed, stalled or cancelled). */
+            suspend fun sendOnce(): Pair<String, SendOutcome> {
+                val sendAck = kotlinx.coroutines.CompletableDeferred<Pair<String, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>?>>()
+                var temporaryMessageId = 0L
+                var sentFileId = 0
+                var sendError: TdApi.Error? = null
+                telegramClient.send(TdApi.SendMessage(targetChatId, null, null, null, null, buildContent())) { result ->
+                    if (sendAck.isCompleted) return@send
+                    if (result is TdApi.Message) {
+                        temporaryMessageId = result.id
+                        onMessageSent(result.id)
+                        val content = result.content
+                        val file = when (content) {
+                            is TdApi.MessageDocument -> content.document.document
+                            is TdApi.MessagePhoto -> content.photo.sizes.lastOrNull()?.photo
+                            is TdApi.MessageVideo -> content.video.video
+                            is TdApi.MessageAudio -> content.audio.audio
+                            else -> null
                         }
-                    }
+                        sentFileId = file?.id ?: 0
+                        transferRepository.registerActiveSend(tempId, TransferRepository.ActiveSend(targetChatId, result.id, sentFileId))
 
-                    val exactOriginalSize = if (!isSecure && sourceDiskFile.exists() && sourceDiskFile.length() > 0L) {
-                        sourceDiskFile.length()
-                    } else null
-                    saveLocalFileOriginalTime(result.id, targetChatId, resolvedOrigTs)
-                    pendingSendMetaMap[result.id] = PendingSendMeta(
-                        fileName = originalFileName,
-                        virtualFolderId = resolvedVfId,
-                        isEncrypted = isSecure,
-                        thumbnailPath = generatedThumbInfo?.first,
-                        localPath = if (isSecure) null else filePath,
-                        originalTimestamp = resolvedOrigTs
-                    )
-                    // Insert provisional item immediately so user sees the file in the folder right away
-                    scope.launch {
-                        val provisionalEntity = mapMessageToEntity(targetChatId, result)
-                        if (provisionalEntity != null) {
+                        if (resolvedVfId != "0") {
+                            synchronized(manifestLock) {
+                                val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                                updatedMappings[result.id.toString()] = resolvedVfId
+                                currentManifest = currentManifest.copy(fileMappings = updatedMappings)
+                                saveLocalManifest()
+                            }
+                        }
+
+                        val exactOriginalSize = if (!isSecure && sourceDiskFile.exists() && sourceDiskFile.length() > 0L) {
+                            sourceDiskFile.length()
+                        } else null
+                        saveLocalFileOriginalTime(result.id, targetChatId, resolvedOrigTs)
+                        pendingSendMetaMap[result.id] = PendingSendMeta(
+                            fileName = originalFileName,
+                            virtualFolderId = resolvedVfId,
+                            isEncrypted = isSecure,
+                            thumbnailPath = generatedThumbInfo?.first,
+                            localPath = if (isSecure) null else filePath,
+                            originalTimestamp = resolvedOrigTs
+                        )
+                        // Insert provisional item immediately so user sees the file in the folder right away
+                        scope.launch {
+                            val provisionalEntity = mapMessageToEntity(targetChatId, result)
+                            if (provisionalEntity != null) {
+                                driveDao.insertItemsPreservingStarred(
+                                    listOf(
+                                        provisionalEntity.copy(
+                                            name = originalFileName,
+                                            size = exactOriginalSize ?: provisionalEntity.size,
+                                            virtualParentId = resolvedVfId,
+                                            isEncrypted = isSecure,
+                                            createdAt = resolvedOrigTs,
+                                            thumbnailPath = provisionalEntity.thumbnailPath ?: generatedThumbInfo?.first
+                                        )
+                                    )
+                                )
+                            }
+                        }
+
+                        val messageSendDeferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>? = if (result.sendingState != null) {
+                            val alreadyDone = completedMessageSends.remove(result.id)
+                            if (alreadyDone != null) {
+                                kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(alreadyDone)
+                            } else if (failedMessageSends.remove(result.id) == true) {
+                                // The failure arrived before this answer.
+                                kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(null)
+                            } else {
+                                pendingMessageSends.getOrPut(result.id) { kotlinx.coroutines.CompletableDeferred() }
+                            }
+                        } else {
+                            kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(result)
+                        }
+
+                        if (file != null) {
+                            val realUniqueId: String = file.remote.uniqueId.ifEmpty { tempId }
+                            transferRepository.updateRemoteUniqueId(tempId, realUniqueId, file.id, finalPath)
+                            sendAck.complete(Pair(realUniqueId, messageSendDeferred))
+                        } else {
+                            sendAck.complete(Pair(tempId, messageSendDeferred))
+                        }
+                    } else {
+                        sendError = result as? TdApi.Error
+                        sendAck.complete(Pair(tempId, null))
+                    }
+                }
+
+                // No answer at all (Telegram not running for this account): the file fails visibly
+                // instead of holding up every file queued after it.
+                val ack = kotlinx.coroutines.withTimeoutOrNull(SEND_ANSWER_TIMEOUT_MS) { sendAck.await() }
+                    ?: Pair(tempId, null).also { sendAck.complete(it) }
+                val (activeUniqueId, messageSendDeferred) = ack
+                if (messageSendDeferred == null) {
+                    return activeUniqueId to SendOutcome.Failed(sendError ?: TdApi.Error(0, "No answer from Telegram"))
+                }
+                val outcome = awaitSendOutcome(targetChatId, temporaryMessageId, messageSendDeferred, sentFileId, cancelSignal)
+                if (outcome !is SendOutcome.Sent && temporaryMessageId != 0L) {
+                    // This copy is not going to arrive: delete it (this also stops TDLib's upload) and
+                    // forget it, so a new send starts clean and no half message stays in the chat.
+                    runCatching { sendTdSuspend(TdApi.DeleteMessages(targetChatId, longArrayOf(temporaryMessageId), true)) }
+                    pendingMessageSends.remove(temporaryMessageId)
+                    pendingSendMetaMap.remove(temporaryMessageId)
+                    runCatching { driveDao.deleteItemCompletely(temporaryMessageId, targetChatId) }
+                }
+                transferRepository.clearActiveSend(tempId)
+                return activeUniqueId to outcome
+            }
+
+            var floodWaits = 0
+            var stallResends = 0
+            while (true) {
+                checkCancel()
+                jobKey?.let { k -> uploadJobStore.update(k) { it.copy(sentCaption = finalCaption, sentAt = System.currentTimeMillis()) } }
+                val (activeUniqueId, outcome) = sendOnce()
+                when (outcome) {
+                    is SendOutcome.Sent -> {
+                        val sentMsg = outcome.message
+                        finishedMessageId = sentMsg.id
+                        val exactOriginalSize = if (!isSecure && sourceDiskFile.exists() && sourceDiskFile.length() > 0L) {
+                            sourceDiskFile.length()
+                        } else null
+                        val mapped = mapMessageToEntity(sentMsg.chatId, sentMsg)
+                        if (mapped != null) {
+                            // The sharp grid preview is made right now from the file on the phone, so the new
+                            // file never looks blurry and never has to be downloaded again for its preview.
+                            makeUploadPreview(mapped.remoteUniqueId, originalFileName, java.io.File(filePath), isSecure, deleteSourceAfter)
+                            saveLocalFileOriginalTime(sentMsg.id, sentMsg.chatId, resolvedOrigTs)
+                            val workingCopy = tempEncFile != null || tempStageFile != null
                             driveDao.insertItemsPreservingStarred(
                                 listOf(
-                                    provisionalEntity.copy(
+                                    mapped.copy(
                                         name = originalFileName,
-                                        size = exactOriginalSize ?: provisionalEntity.size,
+                                        size = exactOriginalSize ?: mapped.size,
                                         virtualParentId = resolvedVfId,
                                         isEncrypted = isSecure,
                                         createdAt = resolvedOrigTs,
-                                        thumbnailPath = provisionalEntity.thumbnailPath ?: generatedThumbInfo?.first
+                                        thumbnailPath = mapped.thumbnailPath ?: generatedThumbInfo?.first,
+                                        // The working copy is deleted below: never point the item at it.
+                                        localPath = if (workingCopy) null else mapped.localPath
                                     )
                                 )
                             )
                         }
-                    }
-
-                    val messageSendDeferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>? = if (result.sendingState != null) {
-                        val alreadyDone = completedMessageSends.remove(result.id)
-                        if (alreadyDone != null) {
-                            kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(alreadyDone)
-                        } else if (failedMessageSends.remove(result.id) == true) {
-                            // The failure arrived before this answer.
-                            kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(null)
-                        } else {
-                            pendingMessageSends.getOrPut(result.id) { kotlinx.coroutines.CompletableDeferred() }
+                        transferRepository.updateTransferManual(activeUniqueId, 1.0f, TransferRepository.Status.COMPLETED)
+                        if (activeUniqueId != tempId) {
+                            transferRepository.updateTransferManual(tempId, 1.0f, TransferRepository.Status.COMPLETED)
                         }
-                    } else {
-                        kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(result)
+                        break
                     }
-
-                    if (file != null) {
-                        val realUniqueId: String = file.remote.uniqueId.ifEmpty { tempId }
-                        transferRepository.updateRemoteUniqueId(tempId, realUniqueId, file.id, finalPath)
-                        
-                        if (file.remote.isUploadingCompleted && result.sendingState == null) {
-                            transferRepository.updateTransferManual(realUniqueId, 1.0f, TransferRepository.Status.COMPLETED)
+                    is SendOutcome.Cancelled -> throw UploadCancelled()
+                    is SendOutcome.Stalled -> {
+                        if (stallResends < 1) {
+                            stallResends++
+                            Log.w("DriveRepo", "Upload of $originalFileName stalled; sending it again")
+                            transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.UPLOADING)
+                            continue
                         }
-                        sendAck.complete(Pair(realUniqueId, messageSendDeferred))
-                    } else {
-                        transferRepository.updateTransferManual(tempId, 1.0f, TransferRepository.Status.COMPLETED)
-                        sendAck.complete(Pair(tempId, messageSendDeferred))
+                        failReason = context.getString(R.string.upload_stalled)
+                        break
                     }
-                } else {
-                    transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + ("SendMessage failed"))
-                    sendAck.complete(Pair(tempId, null))
+                    is SendOutcome.Failed -> {
+                        val wait = outcome.error?.let { com.awd.teledrive.core.TdErrors.retryAfterSec(it.code, it.message) }
+                        if (wait != null && floodWaits < MAX_FLOOD_WAITS) {
+                            // Telegram asked to slow down: wait as long as it said, then send again
+                            // (not counted as a failure; Gallery and Vault already did this).
+                            floodWaits++
+                            val waitSec = (wait + 1).coerceAtMost(MAX_FLOOD_WAIT_SEC)
+                            transferRepository.updateTransferManual(tempId, 0f, context.getString(R.string.upload_flood_wait, waitSec))
+                            kotlinx.coroutines.withTimeoutOrNull(waitSec * 1000L) { cancelSignal.await() }
+                            checkCancel()
+                            transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.UPLOADING)
+                            continue
+                        }
+                        failReason = outcome.error?.message?.takeIf { it.isNotBlank() } ?: "Send failed"
+                        break
+                    }
                 }
             }
-            
-            // No answer at all (Telegram not running for this account): the file fails visibly
-            // instead of holding up every file queued after it.
-            val ack = kotlinx.coroutines.withTimeoutOrNull(SEND_ANSWER_TIMEOUT_MS) { sendAck.await() }
-                ?: Pair(tempId, null).also {
-                    sendAck.complete(it)
-                    transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + ("No answer from Telegram"))
-                }
-            val (activeUniqueId, messageSendDeferred) = ack
-            if (messageSendDeferred != null) {
-                // Wait until TDLib confirms the message send succeeded (or failed) so tempEncFile is NEVER deleted during upload
-                val sentMsg = awaitMessageSend(targetChatId, temporaryMessageId, messageSendDeferred)
-                if (sentMsg != null) {
-                    finishedMessageId = sentMsg.id
-                    val exactOriginalSize = if (!isSecure && sourceDiskFile.exists() && sourceDiskFile.length() > 0L) {
-                        sourceDiskFile.length()
-                    } else null
-                    val mapped = mapMessageToEntity(sentMsg.chatId, sentMsg)
-                    if (mapped != null) {
-                        // The sharp grid preview is made right now from the file on the phone, so the new
-                        // file never looks blurry and never has to be downloaded again for its preview.
-                        makeUploadPreview(mapped.remoteUniqueId, originalFileName, java.io.File(filePath), isSecure, deleteSourceAfter)
-                        saveLocalFileOriginalTime(sentMsg.id, sentMsg.chatId, resolvedOrigTs)
-                        driveDao.insertItemsPreservingStarred(
-                            listOf(
-                                mapped.copy(
-                                    name = originalFileName,
-                                    size = exactOriginalSize ?: mapped.size,
-                                    virtualParentId = resolvedVfId,
-                                    isEncrypted = isSecure,
-                                    createdAt = resolvedOrigTs,
-                                    thumbnailPath = mapped.thumbnailPath ?: generatedThumbInfo?.first
-                                )
-                            )
-                        )
-                    }
-                    transferRepository.updateTransferManual(activeUniqueId, 1.0f, TransferRepository.Status.COMPLETED)
-                    if (activeUniqueId != tempId) {
-                        transferRepository.updateTransferManual(tempId, 1.0f, TransferRepository.Status.COMPLETED)
-                    }
-                } else {
-                    transferRepository.updateTransferManual(activeUniqueId, 0f, TransferRepository.Status.FAILED)
-                }
-            } else {
-                transferRepository.waitForCompletion(activeUniqueId)
-            }
-            
-            // CRITICAL: Cleanup temp encrypted file ONLY AFTER message send succeeded
-            try {
-                tempEncFile?.let { 
-                    val parent = it.parentFile
-                    if (it.exists()) {
-                        it.delete()
-                        Log.d("DriveRepo", "Cleaned up temp encrypted file: ${it.absolutePath}")
-                    }
-                    if (parent != null && parent != context.cacheDir && parent.name.startsWith("enc_")) {
-                        parent.delete()
-                    }
-                }
-                tempStageFile?.let {
-                    val parent = it.parentFile
-                    if (it.exists()) it.delete()
-                    if (parent != null && parent != context.cacheDir && parent.name.startsWith("exact_")) {
-                        parent.delete()
-                    }
-                }
-                // Cleanup split part if requested
-                if (deleteSourceAfter && (finishedMessageId != null || !keepSourceOnFailure)) {
-                    val sourceFile = java.io.File(filePath)
-                    if (sourceFile.exists()) {
-                        sourceFile.delete()
-                        Log.d("DriveRepo", "Cleaned up source part: $filePath")
-                    }
-                }
-                // The copy staged in the app's cache for this upload (picker, share, camera, Gallery
-                // "copy to Drive") is not needed any more: it must never stay behind as cache.
-                if (!deleteSourceAfter) CacheFiles.deleteStagedUploadCopy(context, java.io.File(filePath))
+            } catch (e: UploadCancelled) {
+                cancelled = true
+            } catch (e: FileUtils.NotEnoughSpaceException) {
+                failReason = context.getString(
+                    R.string.not_enough_space,
+                    android.text.format.Formatter.formatShortFileSize(context, e.needed),
+                    android.text.format.Formatter.formatShortFileSize(context, e.free)
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e("DriveRepo", "Failed to cleanup temp files", e)
-            }
+                Log.e("DriveRepo", "Upload of $originalFileName failed", e)
+                failReason = e.message?.takeIf { it.isNotBlank() } ?: "Upload failed"
             } finally {
-                reportFinished(finishedMessageId)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    if (cancelled) {
+                        transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.CANCELLED)
+                    } else if (finishedMessageId == null) {
+                        transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + (failReason ?: "Upload failed"))
+                    }
+                    // Working copies are never needed again: a later try makes new ones.
+                    try {
+                        tempEncFile?.let { f ->
+                            f.delete()
+                            f.parentFile?.takeIf { it.name.startsWith("enc_") }?.delete()
+                        }
+                        tempStageFile?.let { f ->
+                            f.delete()
+                            f.parentFile?.takeIf { it.name.startsWith("exact_") }?.delete()
+                        }
+                        // Cleanup split part if requested
+                        if (deleteSourceAfter && (finishedMessageId != null || !keepSourceOnFailure)) {
+                            val sourceFile = java.io.File(filePath)
+                            if (sourceFile.exists()) sourceFile.delete()
+                        }
+                        if (jobKey != null) {
+                            val done = finishedMessageId != null || cancelled || permanentFailure
+                            val job = if (done) null else uploadJobStore.update(jobKey) { it.copy(attempts = it.attempts + 1) }
+                            if (done || job == null || job.attempts >= UPLOAD_JOB_MAX_ATTEMPTS) {
+                                uploadJobStore.delete(jobKey)
+                            }
+                            runningUploadJobs.remove(jobKey)
+                        } else if (!deleteSourceAfter) {
+                            // The copy staged in the app's cache for this upload (picker, share, camera, Gallery
+                            // "copy to Drive") is not needed any more: it must never stay behind as cache.
+                            CacheFiles.deleteStagedUploadCopy(context, java.io.File(filePath))
+                        }
+                    } catch (e: Exception) {
+                        Log.e("DriveRepo", "Failed to cleanup temp files", e)
+                    }
+                    transferRepository.releaseUpload(tempId)
+                    reportFinished(finishedMessageId)
+                }
             }
         }
     }
@@ -3224,31 +3381,73 @@ class DriveRepository @Inject constructor(
     }
 
     /**
-     * Waits for the end of a message send (null = failed). The success or failure update can be
-     * missed (for example while Telegram restarts), so the temporary message is checked every 30 s:
-     * a failed send ends the wait, and a message that is gone is looked up as sent (so one lost
-     * update can never hold up the files queued after this one).
+     * Waits for the end of a message send (null = failed, stalled or cancelled). See [awaitSendOutcome].
      */
-    private suspend fun awaitMessageSend(chatId: Long, temporaryId: Long, deferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>): TdApi.Message? {
+    private suspend fun awaitMessageSend(chatId: Long, temporaryId: Long, deferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>): TdApi.Message? =
+        (awaitSendOutcome(chatId, temporaryId, deferred) as? SendOutcome.Sent)?.message
+
+    /**
+     * Waits for the end of a message send. The success or failure update can be missed (for
+     * example while Telegram restarts), so the temporary message is checked every 30 s: a failed
+     * send ends the wait, and a message that is gone is looked up as sent (so one lost update can
+     * never hold up the files queued after this one). Since 3.15.0 a send whose file moved no byte
+     * for [UPLOAD_STALL_MS] while Telegram was connected ends as [SendOutcome.Stalled], and
+     * [cancel] ends it at once.
+     */
+    private suspend fun awaitSendOutcome(
+        chatId: Long,
+        temporaryId: Long,
+        deferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>,
+        fileId: Int = 0,
+        cancel: kotlinx.coroutines.Deferred<Unit>? = null
+    ): SendOutcome {
+        fun ended(message: TdApi.Message?): SendOutcome =
+            if (message != null) SendOutcome.Sent(message) else SendOutcome.Failed(failedSendErrors.remove(temporaryId))
+        var lastCheck = System.currentTimeMillis()
+        var lastTick = lastCheck
+        var lastBytes = if (fileId != 0) liveFileUploadBytes[fileId]?.first ?: 0L else 0L
+        var quietMs = 0L
         while (true) {
-            kotlinx.coroutines.withTimeoutOrNull(30_000L) { deferred.await() }
-            if (deferred.isCompleted) return deferred.await()
-            if (temporaryId == 0L) continue
+            kotlinx.coroutines.withTimeoutOrNull(2_000L) { deferred.await() }
+            if (deferred.isCompleted) return ended(deferred.await())
+            if (cancel?.isCompleted == true) return SendOutcome.Cancelled
+            val now = System.currentTimeMillis()
+            val live = if (fileId != 0) liveFileUploadBytes[fileId] else null
+            val bytes = live?.first ?: lastBytes
+            if (bytes != lastBytes) {
+                lastBytes = bytes
+                quietMs = 0L
+            } else if (tdConnectionReady) {
+                quietMs += now - lastTick
+            }
+            lastTick = now
+            // All bytes are up: Telegram may still need a little time to make the message.
+            val allSent = live != null && live.second > 0L && live.first >= live.second
+            val limit = if (allSent) UPLOAD_STALL_MS * 2 else UPLOAD_STALL_MS
+            // Only a send whose bytes can be watched (or that never got a message id) can stall.
+            if ((fileId != 0 || temporaryId == 0L) && quietMs >= limit) {
+                Log.w("DriveRepo", "Send of $temporaryId made no progress for ${quietMs / 1000} s")
+                return SendOutcome.Stalled
+            }
+            if (temporaryId == 0L || now - lastCheck < 30_000L) continue
+            lastCheck = now
             when (val check = kotlinx.coroutines.withTimeoutOrNull(20_000L) { sendTdSuspend(TdApi.GetMessage(chatId, temporaryId)) }) {
                 is TdApi.Message -> if (check.sendingState is TdApi.MessageSendingStateFailed) {
                     pendingMessageSends.remove(temporaryId)
-                    return null
+                    val reason = (check.sendingState as TdApi.MessageSendingStateFailed).error
+                    failedSendErrors.remove(temporaryId)
+                    return SendOutcome.Failed(reason)
                 }
                 is TdApi.Error -> {
                     // Gone: sent (its update may still arrive) or deleted.
                     kotlinx.coroutines.withTimeoutOrNull(10_000L) { deferred.await() }
-                    if (deferred.isCompleted) return deferred.await()
+                    if (deferred.isCompleted) return ended(deferred.await())
                     pendingMessageSends.remove(temporaryId)
-                    completedMessageSends.remove(temporaryId)?.let { return it }
-                    if (failedMessageSends.remove(temporaryId) == true) return null
+                    completedMessageSends.remove(temporaryId)?.let { return SendOutcome.Sent(it) }
+                    if (failedMessageSends.remove(temporaryId) == true) return SendOutcome.Failed(failedSendErrors.remove(temporaryId))
                     Log.w("DriveRepo", "Send result of $temporaryId was missed; the folder is read again")
                     fetchFiles(if (chatId == savedMessagesChatId) null else chatId, forceRefresh = true)
-                    return null
+                    return SendOutcome.Failed(null)
                 }
                 else -> Unit
             }
@@ -3868,8 +4067,19 @@ class DriveRepository @Inject constructor(
                             completedMessageSends.remove(action.messageId)?.let { deferred.complete(it) }
                             if (failedMessageSends.remove(action.messageId) == true) deferred.complete(null)
                             var userCancelled = false
+                            // The part's file, so a send that stopped moving is noticed (3.15.0).
+                            val partFileId = (kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                                sendForAccount(job.slot, TdApi.GetMessage(job.chatId, action.messageId))
+                            } as? TdApi.Message)?.let { m -> (m.content as? TdApi.MessageDocument)?.document?.document?.id } ?: 0
+                            var stalled = false
                             val sent = kotlinx.coroutines.coroutineScope {
-                                val w = async { awaitMessageSend(job.chatId, action.messageId, deferred) }
+                                val w = async {
+                                    when (val o = awaitSendOutcome(job.chatId, action.messageId, deferred, partFileId)) {
+                                        is SendOutcome.Sent -> o.message
+                                        is SendOutcome.Stalled -> { stalled = true; null }
+                                        else -> null
+                                    }
+                                }
                                 while (w.isActive) {
                                     if (transferRepository.cancelAllPressedSince(runStartedAt)) {
                                         userCancelled = true
@@ -3883,6 +4093,11 @@ class DriveRepository @Inject constructor(
                             if (userCancelled) {
                                 cancelled = true
                                 break
+                            }
+                            if (stalled) {
+                                // Delete the stuck copy: the next round sends this part again.
+                                val gone = deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId))
+                                gone.forEach { driveDao.deleteItemCompletely(it, job.chatId) }
                             }
                             if (sent != null && sent.id != 0L && job.doneIds.size == action.index) {
                                 job = job.withDone(sent.id)
@@ -3917,7 +4132,8 @@ class DriveRepository @Inject constructor(
                                 originalTimestampMillis = job.originalTimestampMillis,
                                 onUploadFinished = { messageId -> finished.complete(messageId) },
                                 keepSourceOnFailure = true,
-                                onQueued = { transferKey = it }
+                                onQueued = { transferKey = it },
+                                workDir = splitJobStore.jobDir(job.groupId)
                             )
                             val messageId = finished.await()
                             if (messageId != null && messageId != 0L) {
@@ -4012,7 +4228,226 @@ class DriveRepository @Inject constructor(
      * Continues big uploads that stopped (app closed, no network, error). Safe to call any time:
      * on Telegram ready, on app start/foreground, after an account switch and by the retry timer.
      */
+    /**
+     * Journal for a small upload: a staged copy is moved into the job folder (never swept as cache),
+     * so the upload can continue after Android closed the app. Null = upload without a journal.
+     */
+    private fun createUploadJob(
+        slot: String,
+        sourceFile: File,
+        fileName: String,
+        chatId: Long,
+        virtualFolderId: String?,
+        encrypt: Boolean,
+        sendAsDirectMedia: Boolean,
+        originalTimestampMillis: Long,
+        caption: String
+    ): UploadJob? = try {
+        val key = "j" + System.nanoTime()
+        val dir = uploadJobStore.jobDir(key)
+        val source = if (CacheFiles.isStagedUploadCopy(context, sourceFile)) {
+            val target = File(File(dir, "f").apply { mkdirs() }, SafeFileName.of(fileName))
+            if (sourceFile.renameTo(target)) {
+                sourceFile.parentFile?.let { d -> if (d.listFiles().isNullOrEmpty()) d.delete() }
+                target
+            } else {
+                dir.deleteRecursively()
+                null
+            }
+        } else {
+            sourceFile
+        }
+        source?.let {
+            UploadJob(
+                key = key,
+                slot = slot,
+                fileName = fileName,
+                chatId = chatId,
+                virtualFolderId = virtualFolderId,
+                encrypt = encrypt,
+                sendAsDirectMedia = sendAsDirectMedia,
+                originalTimestampMillis = originalTimestampMillis,
+                size = it.length(),
+                sourcePath = it.absolutePath,
+                caption = caption,
+                createdAt = System.currentTimeMillis()
+            ).also { job -> uploadJobStore.save(job) }
+        }
+    } catch (e: Exception) {
+        Log.w("DriveRepo", "Upload journal not created", e)
+        null
+    }
+
+    private fun startJobUpload(job: UploadJob, onFinished: ((Long?) -> Unit)? = null) {
+        runningUploadJobs.add(job.key)
+        if (!File(job.sourcePath).isFile) {
+            uploadJobStore.delete(job.key)
+            runningUploadJobs.remove(job.key)
+            runCatching { onFinished?.invoke(null) }
+            transferRepository.addTransfer(
+                0, "upload_gone_" + job.key, job.fileName, false, job.size,
+                status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.upload_source_gone)
+            )
+            return
+        }
+        uploadSinglePart(
+            filePath = job.sourcePath,
+            originalFileName = job.fileName,
+            targetChatId = job.chatId,
+            caption = job.caption,
+            virtualFolderId = job.virtualFolderId,
+            encryptFile = job.encrypt,
+            sendAsDirectMedia = job.sendAsDirectMedia,
+            originalTimestampMillis = job.originalTimestampMillis,
+            onUploadFinished = onFinished,
+            jobKey = job.key
+        )
+    }
+
+    /** Uploads on their way, by chat|folder|name|size (a second pick of the same file is skipped). */
+    private val inFlightUploads: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val skippedDuplicates = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private fun reportDuplicateSkipped() {
+        if (skippedDuplicates.getAndIncrement() != 0) return
+        scope.launch {
+            kotlinx.coroutines.delay(1_500L)
+            val n = skippedDuplicates.getAndSet(0)
+            if (n > 0) kotlinx.coroutines.withContext(Dispatchers.Main) {
+                Toast.makeText(context, context.getString(R.string.upload_duplicate_skipped, n), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val uploadResumeMutex = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * Small uploads that were cut off (the app was closed) continue: what Telegram already has is
+     * checked first, so no file is sent twice (a send TDLib continued by itself is waited for).
+     */
+    fun resumeUploadJobs() {
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        scope.launch {
+            uploadResumeMutex.withLock {
+                val ready = withTimeoutOrNull(15_000L) { sendTdSuspend(TdApi.GetAuthorizationState()) } is TdApi.AuthorizationStateReady
+                if (!ready) return@withLock
+                // A job folder without a journal is what a crash while creating it leaves behind.
+                runCatching { uploadJobStore.orphanDirs().filter { it.lastModified() < processStartedAt }.forEach { it.deleteRecursively() } }
+                val jobs = runCatching { uploadJobStore.loadAll() }.getOrDefault(emptyList())
+                    .filter { it.slot == slot && it.key !in runningUploadJobs }
+                for (job in jobs) {
+                    try {
+                        resumeUploadJob(job)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("DriveRepo", "Resuming upload ${job.key} failed", e)
+                        runningUploadJobs.remove(job.key)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun resumeUploadJob(job: UploadJob) {
+        runningUploadJobs.add(job.key)
+        val copies = findUploadCopies(job)
+        if (copies == null) {
+            runningUploadJobs.remove(job.key) // Telegram did not answer: try again on the next trigger
+            return
+        }
+        val plan = UploadResumePlan.plan(copies)
+        if (plan.deleteIds.isNotEmpty()) {
+            deleteMessagesConfirmed(job.slot, job.chatId, plan.deleteIds).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
+        }
+        when (val action = plan.action) {
+            is UploadResumePlan.Action.Done -> {
+                Log.i("DriveRepo", "Upload ${job.key} had arrived before the app closed")
+                uploadJobStore.delete(job.key)
+                runningUploadJobs.remove(job.key)
+                fetchFiles(if (job.chatId == savedMessagesChatId) null else job.chatId, forceRefresh = true)
+            }
+            is UploadResumePlan.Action.Send -> startJobUpload(job)
+            is UploadResumePlan.Action.Wait -> scope.launch {
+                // TDLib continues this send by itself after the restart: wait for it, never send twice.
+                val rowKey = "resume_" + job.key
+                transferRepository.addTransfer(0, rowKey, job.fileName, false, job.size, status = context.getString(R.string.upload_resuming))
+                startTransferService()
+                transferRepository.holdService(rowKey, job.fileName + " · " + context.getString(R.string.upload_resuming))
+                try {
+                    val deferred = pendingMessageSends.getOrPut(action.messageId) { kotlinx.coroutines.CompletableDeferred() }
+                    completedMessageSends.remove(action.messageId)?.let { deferred.complete(it) }
+                    if (failedMessageSends.remove(action.messageId) == true) deferred.complete(null)
+                    val fileId = (withTimeoutOrNull(20_000L) { sendForAccount(job.slot, TdApi.GetMessage(job.chatId, action.messageId)) } as? TdApi.Message)
+                        ?.let { m -> (m.content as? TdApi.MessageDocument)?.document?.document?.id ?: (m.content as? TdApi.MessageVideo)?.video?.video?.id } ?: 0
+                    val signal = transferRepository.cancelSignal(rowKey)
+                    when (awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal)) {
+                        is SendOutcome.Sent -> {
+                            transferRepository.updateTransferManual(rowKey, 1f, TransferRepository.Status.COMPLETED)
+                            uploadJobStore.delete(job.key)
+                            runningUploadJobs.remove(job.key)
+                        }
+                        is SendOutcome.Cancelled -> {
+                            deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
+                            uploadJobStore.delete(job.key)
+                            runningUploadJobs.remove(job.key)
+                        }
+                        else -> {
+                            // Failed or stuck: remove that copy and send the file again.
+                            deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
+                            transferRepository.removeTransfer(rowKey)
+                            startJobUpload(job)
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("DriveRepo", "Waiting for upload ${job.key} failed", e)
+                    runningUploadJobs.remove(job.key)
+                } finally {
+                    transferRepository.releaseService(rowKey)
+                    transferRepository.releaseUpload(rowKey)
+                }
+            }
+        }
+    }
+
+    /**
+     * The messages of an interrupted upload that Telegram has (sent, still sending, failed), found
+     * by their caption and time in this phone's copy of the chat. Null when Telegram did not answer.
+     */
+    private suspend fun findUploadCopies(job: UploadJob): List<SentCopy>? {
+        val caption = job.sentCaption ?: return emptyList() // never sent
+        val since = (maxOf(job.sentAt, job.createdAt) / 1000L) - 120L
+        val out = ArrayList<SentCopy>()
+        var from = 0L
+        for (page in 0 until 5) {
+            val res = withTimeoutOrNull(30_000L) { sendForAccount(job.slot, TdApi.GetChatHistory(job.chatId, from, 0, 100, true)) }
+                as? TdApi.Messages ?: return if (page == 0) null else out
+            val msgs = res.messages.orEmpty().filterNotNull()
+            if (msgs.isEmpty()) break
+            for (m in msgs) {
+                if (m.date < since) continue
+                if (messageCaptionText(m) != caption) continue
+                if (!job.encrypt) {
+                    val size = (m.content as? TdApi.MessageDocument)?.document?.document?.size
+                        ?: (m.content as? TdApi.MessageVideo)?.video?.video?.size
+                    if (size != null && size > 0L && size != job.size) continue
+                }
+                out += when (m.sendingState) {
+                    null -> SentCopy.Sent(m.id)
+                    is TdApi.MessageSendingStateFailed -> SentCopy.Failed(m.id)
+                    else -> SentCopy.Pending(m.id)
+                }
+            }
+            if (msgs.last().date < since) break
+            from = msgs.last().id
+        }
+        return out
+    }
+
     fun resumeSplitUploads() {
+        resumeUploadJobs()
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         scope.launch {
             val ready = withTimeoutOrNull(15_000L) { sendTdSuspend(TdApi.GetAuthorizationState()) } is TdApi.AuthorizationStateReady

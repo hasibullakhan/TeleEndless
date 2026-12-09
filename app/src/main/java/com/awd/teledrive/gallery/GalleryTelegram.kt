@@ -43,7 +43,7 @@ class GalleryTelegram @Inject constructor(
     class UploadAborted(val reason: String) : Exception(reason)
     class TelegramError(val code: Int, message: String) : Exception(message) {
         /** Seconds Telegram asked to wait ("Too Many Requests: retry after N"), if any. */
-        val retryAfterSec: Int? = Regex("retry after (\\d+)", RegexOption.IGNORE_CASE).find(message)?.groupValues?.get(1)?.toIntOrNull()
+        val retryAfterSec: Int? = com.awd.teledrive.core.TdErrors.retryAfterSec(code, message)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

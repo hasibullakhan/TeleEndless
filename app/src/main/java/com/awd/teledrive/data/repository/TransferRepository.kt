@@ -68,8 +68,8 @@ class TransferRepository @Inject constructor(
     private var activeTransferId: String? = null
     private val completionDeferreds = mutableMapOf<String, CompletableDeferred<Unit>>()
     private val idMigrationMap = mutableMapOf<String, String>()
-    private val lastUpdateMap = mutableMapOf<String, Long>()
-    private val lastProgressMap = mutableMapOf<String, Float>()
+    private val lastUpdateMap = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lastProgressMap = java.util.concurrent.ConcurrentHashMap<String, Float>()
     private val dbMutex = Mutex()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -184,7 +184,10 @@ class TransferRepository @Inject constructor(
                         ?: return@withLock
 
                     val isDownload = entity.isDownload
-                    if (isDownload && isTerminalStatus(entity.status)) return@withLock
+                    // 3.15.0: a cancelled or failed upload stays so; late progress of the stopped send
+                    // used to turn a cancelled row back into "uploading" (and even "completed").
+                    if (isTerminalStatus(entity.status)) return@withLock
+                    if (entity.remoteUniqueId in savingDownloads) return@withLock
                     val isCompleted = if (isDownload) file.local.isDownloadingCompleted else file.remote.isUploadingCompleted
                     val totalSize = when {
                         entity.totalSize > 0L -> entity.totalSize
@@ -195,14 +198,21 @@ class TransferRepository @Inject constructor(
 
                     val currentSize = if (isDownload) file.local.downloadedSize else file.remote.uploadedSize
                     val rawProgress = if (totalSize > 0L) (currentSize.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f) else entity.progress
-                    val isEffectivelyCompleted = isCompleted || (!isDownload && totalSize > 0L && currentSize >= totalSize)
-                    val progress = if (isEffectivelyCompleted) 1.0f else maxOf(entity.progress, rawProgress).coerceAtMost(0.99f)
+                    // 3.15.0: an upload is finished only when Telegram confirms the message (the
+                    // uploader writes COMPLETED); "all bytes sent" alone is 99 %. Encrypted uploads
+                    // have a bigger file than the row's size, so the size test fired too early.
+                    val isEffectivelyCompleted = isDownload && isCompleted
+                    val progress = when {
+                        isEffectivelyCompleted -> 1.0f
+                        !isDownload -> rawProgress.coerceAtMost(0.99f)
+                        else -> maxOf(entity.progress, rawProgress).coerceAtMost(0.99f)
+                    }
                     val effectiveDownloadedSize = if (isEffectivelyCompleted) totalSize else maxOf(currentSize, (progress * totalSize).toLong())
 
                     var status = when {
                         isEffectivelyCompleted -> Status.COMPLETED
                         isDownload && file.local.isDownloadingActive -> Status.DOWNLOADING
-                        !isDownload && (file.remote.isUploadingActive || file.remote.uploadedSize > 0L) -> Status.UPLOADING
+                        !isDownload && (file.remote.isUploadingActive || file.remote.uploadedSize > 0L || isCompleted) -> Status.UPLOADING
                         file.local.canBeDownloaded.not() && isDownload && !file.local.isDownloadingCompleted -> Status.FAILED
                         else -> entity.status
                     }
@@ -220,14 +230,36 @@ class TransferRepository @Inject constructor(
                     }
 
                     if (status == Status.COMPLETED && isDownload && localPath.isNotEmpty()) {
-                        val driveItem = try {
-                            if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
-                        } catch (_: Exception) {
-                            null
+                        // Copying the file to Downloads can take long: it runs outside this collector
+                        // (3.15.0), which kept every other TDLib update waiting while it copied.
+                        savingDownloads += targetUniqueId
+                        transferDao.updateProgress(targetUniqueId, 0.99f, Status.DOWNLOADING, effectiveDownloadedSize)
+                        val savedId = targetUniqueId
+                        val savedName = entity.fileName
+                        scope.launch {
+                            val ok = try {
+                                val driveItem = try {
+                                    if (uniqueId.isNotEmpty()) driveDao.getItemByRemoteUniqueIdOrFileId(uniqueId, 0) else null
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                saveToPublicDownloadsFrom(savedName, driveItem?.createdAt?.takeIf { it > 0 }
+                                    ?: runCatching { com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(File(localPath)) }.getOrDefault(0L)
+                                ) { output -> File(localPath).inputStream().use { it.copyTo(output) } }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.e("TransferRepo", "Saving download failed", e)
+                                false
+                            }
+                            dbMutex.withLock {
+                                savingDownloads -= savedId
+                                val finalStatus = if (ok) Status.COMPLETED else Status.FAILED
+                                transferDao.updateProgress(savedId, if (ok) 1f else 0.99f, finalStatus, effectiveDownloadedSize)
+                                onTransferEndedLocked(uniqueId, entity.remoteUniqueId, savedId, fileId, localPath, finalStatus, true)
+                            }
                         }
-                        if (!saveToPublicDownloads(localPath, entity.fileName, driveItem?.createdAt ?: 0L)) {
-                            status = Status.FAILED
-                        }
+                        return@withLock
                     }
 
                     val isTerminal = status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED
@@ -246,36 +278,52 @@ class TransferRepository @Inject constructor(
                     }
 
                     if (isTerminal) {
-                        lastUpdateMap.remove(targetUniqueId)
-                        lastProgressMap.remove(targetUniqueId)
-
-                        synchronized(queue) {
-                            if (uniqueId.isNotEmpty()) {
-                                completionDeferreds[uniqueId]?.complete(Unit)
-                            }
-                            completionDeferreds[entity.remoteUniqueId]?.complete(Unit)
-                            completionDeferreds[targetUniqueId]?.complete(Unit)
-                            completionDeferreds[fileId.toString()]?.complete(Unit)
-
-                            if (activeTransferId == uniqueId ||
-                                activeTransferId == entity.remoteUniqueId ||
-                                activeTransferId == targetUniqueId ||
-                                activeTransferId == fileId.toString()
-                            ) {
-                                activeTransferId = null
-                                processQueue()
-                            }
-                        }
-
-                        // Only clear localPath in drive_items if it was a temporary encrypted or staging file
-                        if (status == Status.COMPLETED && !isDownload && uniqueId.isNotEmpty()) {
-                            if (localPath.contains("/enc_") || localPath.contains("/exact_")) {
-                                scope.launch {
-                                    driveDao.updateLocalPathByUniqueId(uniqueId, null)
-                                }
-                            }
-                        }
+                        onTransferEndedLocked(uniqueId, entity.remoteUniqueId, targetUniqueId, fileId, localPath, status, isDownload)
                     }
+                }
+            }
+        }
+    }
+
+    /** Downloads whose file is being copied to the public folder right now (keyed by transfer id). */
+    private val savingDownloads: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** Wakes waiters and the queue when a tracked transfer ended. Caller holds [dbMutex]. */
+    private fun onTransferEndedLocked(
+        uniqueId: String,
+        originalId: String,
+        targetUniqueId: String,
+        fileId: Int,
+        localPath: String,
+        status: String,
+        isDownload: Boolean
+    ) {
+        lastUpdateMap.remove(targetUniqueId)
+        lastProgressMap.remove(targetUniqueId)
+
+        synchronized(queue) {
+            if (uniqueId.isNotEmpty()) {
+                completionDeferreds[uniqueId]?.complete(Unit)
+            }
+            completionDeferreds[originalId]?.complete(Unit)
+            completionDeferreds[targetUniqueId]?.complete(Unit)
+            completionDeferreds[fileId.toString()]?.complete(Unit)
+
+            if (activeTransferId == uniqueId ||
+                activeTransferId == originalId ||
+                activeTransferId == targetUniqueId ||
+                activeTransferId == fileId.toString()
+            ) {
+                activeTransferId = null
+                processQueue()
+            }
+        }
+
+        // Only clear localPath in drive_items if it was a temporary encrypted or staging file
+        if (status == Status.COMPLETED && !isDownload && uniqueId.isNotEmpty()) {
+            if (localPath.contains("/enc_") || localPath.contains("/exact_")) {
+                scope.launch {
+                    driveDao.updateLocalPathByUniqueId(uniqueId, null)
                 }
             }
         }
@@ -541,14 +589,20 @@ class TransferRepository @Inject constructor(
     }
 
     /** The current id of a transfer whose id may have changed (several times) since it was queued. */
-    private fun resolveIdLocked(id: String): String {
+    private fun resolveIdLocked(id: String): String = idChainLocked(id).last()
+
+    /** [id] and every id it was renamed to, in order (cycle-safe, at most 32 steps). */
+    private fun idChainLocked(id: String): List<String> {
+        val chain = ArrayList<String>(4)
+        chain += id
         var current = id
-        repeat(8) {
-            val next = idMigrationMap[current] ?: return current
-            if (next == current) return current
+        repeat(32) {
+            val next = idMigrationMap[current] ?: return chain
+            if (next == current || next in chain) return chain
+            chain += next
             current = next
         }
-        return current
+        return chain
     }
 
     private fun isTerminalStatus(status: String): Boolean =
@@ -658,6 +712,60 @@ class TransferRepository @Inject constructor(
         }
     }
 
+    /** A message that is being sent for an upload right now (deleting it is what really stops TDLib). */
+    data class ActiveSend(val chatId: Long, val messageId: Long, val fileId: Int)
+
+    /** Per upload key: completed when the user cancels it (or cancels all). */
+    private val cancelSignals = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val activeSends = java.util.concurrent.ConcurrentHashMap<String, ActiveSend>()
+
+    /** The cancel signal of upload [key] (created on first use; already completed after a cancel all since it was queued). */
+    fun cancelSignal(key: String): CompletableDeferred<Unit> =
+        cancelSignals.getOrPut(key) { CompletableDeferred() }.also { if (key in cancelledKeys) it.complete(Unit) }
+
+    fun releaseUpload(key: String) {
+        cancelSignals.remove(key)
+        activeSends.remove(key)
+    }
+
+    fun registerActiveSend(key: String, send: ActiveSend) {
+        activeSends[key] = send
+        // Cancelled while SendMessage was on its way: stop it now.
+        if (cancelSignals[key]?.isCompleted == true) stopSend(send)
+    }
+
+    fun clearActiveSend(key: String) {
+        activeSends.remove(key)
+    }
+
+    private fun stopSend(send: ActiveSend) {
+        runCatching {
+            telegramClient.send(org.drinkless.tdlib.TdApi.DeleteMessages(send.chatId, longArrayOf(send.messageId), true))
+            if (send.fileId != 0) telegramClient.send(org.drinkless.tdlib.TdApi.CancelPreliminaryUploadFile(send.fileId))
+        }
+    }
+
+    /** Signals every upload whose key is [id] or was renamed to it, and stops its running send. */
+    private fun signalCancel(id: String) {
+        val keys = synchronized(queue) {
+            cancelSignals.keys.filter { it == id || resolveIdLocked(it) == id } + listOf(id)
+        }.distinct()
+        keys.forEach { key ->
+            cancelledKeys.add(key)
+            cancelSignals.getOrPut(key) { CompletableDeferred() }.complete(Unit)
+            activeSends.remove(key)?.let { stopSend(it) }
+        }
+    }
+
+    private fun signalCancelAll() {
+        cancelSignals.forEach { (key, signal) ->
+            cancelledKeys.add(key)
+            signal.complete(Unit)
+        }
+        activeSends.values.forEach { stopSend(it) }
+        activeSends.clear()
+    }
+
     private val cancelledKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     @Volatile private var cancelAllAt = 0L
 
@@ -668,20 +776,12 @@ class TransferRepository @Inject constructor(
     fun wasCancelledByUser(key: String, sinceMs: Long): Boolean {
         if (cancelAllAt >= sinceMs) return true
         if (key in cancelledKeys) return true
-        synchronized(queue) {
-            var current = key
-            repeat(8) {
-                val next = idMigrationMap[current] ?: return false
-                if (next == current) return false
-                if (next in cancelledKeys) return true
-                current = next
-            }
-        }
-        return false
+        return synchronized(queue) { idChainLocked(key).any { it in cancelledKeys } }
     }
 
     fun cancelTransfer(uniqueId: String) {
         cancelledKeys.add(uniqueId)
+        signalCancel(uniqueId)
         if (uniqueId.startsWith("sync_")) {
             _cancelAllEvents.tryEmit(Unit)
         }
@@ -719,6 +819,7 @@ class TransferRepository @Inject constructor(
 
     fun cancelAllTransfers(notifyExternal: Boolean = true) {
         cancelAllAt = System.currentTimeMillis()
+        signalCancelAll()
         if (notifyExternal) {
             _cancelAllEvents.tryEmit(Unit)
         }

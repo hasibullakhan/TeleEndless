@@ -1,0 +1,124 @@
+package com.awd.teledrive.data.repository
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+
+/**
+ * Journal of one small upload (one message, up to [com.awd.teledrive.core.utils.FileUtils.MAX_FILE_SIZE]).
+ * It lives in `noBackupFilesDir/upload_jobs/<key>/` together with the file being sent, so an upload
+ * that was cut off when Android closed the app continues when the app runs again (3.15.0).
+ */
+@Serializable
+data class UploadJob(
+    val key: String,
+    val slot: String,
+    val fileName: String,
+    val chatId: Long,
+    val virtualFolderId: String? = null,
+    val encrypt: Boolean = false,
+    val sendAsDirectMedia: Boolean = false,
+    val originalTimestampMillis: Long = 0L,
+    val size: Long,
+    /** The file to send (inside the job folder when it was a staged copy). */
+    val sourcePath: String,
+    /** Caption without the " [ENC]" mark (that is added when the file is encrypted). */
+    val caption: String,
+    val createdAt: Long,
+    /** The exact caption of the last message sent for this job (with " [ENC]"), null before the first send. */
+    val sentCaption: String? = null,
+    /** When the last send started (messages older than this minute are not this job's). */
+    val sentAt: Long = 0L,
+    val attempts: Int = 0
+)
+
+class UploadJobStore(private val dir: File) {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    fun jobDir(key: String): File = File(dir, key)
+
+    @Synchronized
+    fun save(job: UploadJob) {
+        val d = jobDir(job.key).apply { mkdirs() }
+        val tmp = File(d, "job.json.tmp")
+        tmp.writeText(json.encodeToString(job))
+        val target = File(d, "job.json")
+        if (!tmp.renameTo(target)) {
+            target.delete()
+            if (!tmp.renameTo(target)) {
+                target.writeText(tmp.readText())
+                tmp.delete()
+            }
+        }
+    }
+
+    @Synchronized
+    fun load(key: String): UploadJob? {
+        val file = File(jobDir(key), "job.json")
+        if (!file.exists()) return null
+        return runCatching { json.decodeFromString<UploadJob>(file.readText()) }.getOrNull()
+    }
+
+    @Synchronized
+    fun update(key: String, change: (UploadJob) -> UploadJob): UploadJob? {
+        val job = load(key) ?: return null
+        val changed = change(job)
+        save(changed)
+        return changed
+    }
+
+    fun loadAll(): List<UploadJob> {
+        val folders = dir.listFiles { f -> f.isDirectory } ?: return emptyList()
+        return folders.mapNotNull { f -> load(f.name) }.sortedBy { it.createdAt }
+    }
+
+    @Synchronized
+    fun delete(key: String) {
+        jobDir(key).deleteRecursively()
+    }
+
+    /** Folders with no readable journal (a crash while the job was created). */
+    fun orphanDirs(): List<File> =
+        dir.listFiles { f -> f.isDirectory && !File(f, "job.json").isFile }?.toList() ?: emptyList()
+}
+
+/** A copy of an upload's message that Telegram has right now. */
+sealed class SentCopy {
+    abstract val messageId: Long
+    data class Sent(override val messageId: Long) : SentCopy()
+    data class Pending(override val messageId: Long) : SentCopy()
+    data class Failed(override val messageId: Long) : SentCopy()
+}
+
+/**
+ * What to do with an interrupted upload, from the copies of its message that Telegram has
+ * (pure, unit-tested). Never sends a file twice: a sent copy means done, a copy still being
+ * sent is waited for (TDLib continues it by itself after a restart).
+ */
+object UploadResumePlan {
+    sealed class Action {
+        data class Done(val messageId: Long) : Action()
+        data class Wait(val messageId: Long) : Action()
+        object Send : Action()
+    }
+
+    data class Plan(val action: Action, val deleteIds: List<Long>)
+
+    fun plan(copies: List<SentCopy>): Plan {
+        val sent = copies.filterIsInstance<SentCopy.Sent>().sortedBy { it.messageId }
+        val pending = copies.filterIsInstance<SentCopy.Pending>().sortedBy { it.messageId }
+        val failed = copies.filterIsInstance<SentCopy.Failed>().map { it.messageId }
+        return when {
+            sent.isNotEmpty() -> Plan(
+                Action.Done(sent.first().messageId),
+                failed + pending.map { it.messageId } + sent.drop(1).map { it.messageId }
+            )
+            pending.isNotEmpty() -> Plan(
+                Action.Wait(pending.first().messageId),
+                failed + pending.drop(1).map { it.messageId }
+            )
+            else -> Plan(Action.Send, failed)
+        }
+    }
+}

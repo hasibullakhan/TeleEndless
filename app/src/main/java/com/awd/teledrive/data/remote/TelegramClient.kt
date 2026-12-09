@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,18 +38,38 @@ class TelegramClient @Inject constructor() {
     private val _activeSlotId = MutableStateFlow("default")
     val activeSlotId: StateFlow<String> = _activeSlotId.asStateFlow()
 
-    private val _updates = MutableSharedFlow<TdApi.Object>(extraBufferCapacity = 500)
+    private val _updates = MutableSharedFlow<TdApi.Object>(extraBufferCapacity = 2000)
     val updates = _updates.asSharedFlow()
 
-    private val _slotUpdates = MutableSharedFlow<SlotTdUpdate>(extraBufferCapacity = 500)
+    private val _slotUpdates = MutableSharedFlow<SlotTdUpdate>(extraBufferCapacity = 2000)
     val slotUpdates = _slotUpdates.asSharedFlow()
 
     val fileUpdates = updates.filterIsInstance<TdApi.UpdateFile>()
+
+    /**
+     * TDLib's callback only queues an update here; one pump delivers them in order. A slow collector
+     * now delays updates instead of losing them (tryEmit on a full buffer used to drop them, e.g. a
+     * "send succeeded", and the upload then looked stuck).
+     */
+    private class Queued(val slot: String, val update: TdApi.Object, val active: Boolean)
+    private val inbox = Channel<Queued>(Channel.UNLIMITED)
 
     @Volatile
     private var isNativeLoaded = false
 
     init {
+        scope.launch {
+            for (item in inbox) {
+                try {
+                    _slotUpdates.emit(SlotTdUpdate(item.slot, item.update))
+                    if (item.active) _updates.emit(item.update)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("TelegramClient", "Update delivery failed", e)
+                }
+            }
+        }
         ensureNativeLoaded()
         getOrCreateClient("default")
     }
@@ -81,10 +102,7 @@ class TelegramClient @Inject constructor() {
         return try {
             val newClient = Client.create(
                 { update ->
-                    _slotUpdates.tryEmit(SlotTdUpdate(cleanSlot, update))
-                    if (_activeSlotId.value == cleanSlot) {
-                        _updates.tryEmit(update)
-                    }
+                    inbox.trySend(Queued(cleanSlot, update, _activeSlotId.value == cleanSlot))
                 },
                 null,
                 null
