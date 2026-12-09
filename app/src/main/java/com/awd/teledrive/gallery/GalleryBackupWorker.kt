@@ -57,8 +57,10 @@ class GalleryBackupWorker(
         if (!settings.setupDone || !settings.enabled) return Result.success()
 
         if (kind == KIND_TRIGGER) {
-            // New photos or videos: start (or extend) a run, then wait for the next change.
+            // New photos or videos: start (or extend) a run, then always re-arm for the next change
+            // (using APPEND_OR_REPLACE so WorkManager queues the next trigger right after this one).
             if (!engine.requestRerunIfRunning(slot)) scheduler.runNow(slot)
+            scheduler.armContentTrigger(slot, appendAfterCurrent = true)
             return Result.success()
         }
 
@@ -275,7 +277,7 @@ class GalleryWorkScheduler @Inject constructor(
     }
 
     /** Wakes up when photos or videos are added or changed on the phone. */
-    fun armContentTrigger(slot: String) {
+    fun armContentTrigger(slot: String, appendAfterCurrent: Boolean = false) {
         val s = settingsStore.read(slot)
         if (!s.setupDone || !s.enabled) return
         runCatching {
@@ -287,8 +289,9 @@ class GalleryWorkScheduler @Inject constructor(
                 .build()
             wm.enqueueUniqueWork(
                 triggerName(slot),
-                // Keep an armed trigger; a finished one is replaced by this new one.
-                ExistingWorkPolicy.KEEP,
+                // Keep an already-armed trigger when called from outside; append after the current
+                // trigger worker when re-arming from inside KIND_TRIGGER so the next change isn't missed.
+                if (appendAfterCurrent) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequestBuilder<GalleryBackupWorker>()
                     .setConstraints(constraints)
                     .setInputData(input(slot, GalleryBackupWorker.KIND_TRIGGER))

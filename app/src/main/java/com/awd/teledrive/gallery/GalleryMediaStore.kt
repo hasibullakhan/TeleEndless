@@ -81,6 +81,16 @@ class GalleryMediaStore @Inject constructor(
         }
     }
 
+    /** True when the app has unrestricted read access for the given media kind (not "selected photos only"). */
+    fun hasFullAccessFor(video: Boolean): Boolean {
+        fun granted(p: String) = ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
+        return if (Build.VERSION.SDK_INT >= 33) {
+            if (video) granted(Manifest.permission.READ_MEDIA_VIDEO) else granted(Manifest.permission.READ_MEDIA_IMAGES)
+        } else {
+            granted(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
     /**
      * Android 10+ removes the location from photos and videos unless the app holds
      * ACCESS_MEDIA_LOCATION. Without it the original file cannot be read, so nothing is uploaded.
@@ -195,7 +205,7 @@ class GalleryMediaStore @Inject constructor(
      * "selected photos only" the answer would miss files that are still there) or the query failed.
      */
     fun presentIds(volume: String, video: Boolean): Set<Long>? {
-        if (mediaAccess() != MediaAccess.FULL) return null
+        if (!hasFullAccessFor(video)) return null
         val where = StringBuilder("${MediaStore.MediaColumns.SIZE} > 0")
         if (Build.VERSION.SDK_INT >= 29) where.append(" AND ${MediaStore.MediaColumns.IS_PENDING} = 0")
         if (Build.VERSION.SDK_INT >= 30) where.append(" AND ${MediaStore.MediaColumns.IS_TRASHED} = 0")

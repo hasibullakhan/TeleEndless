@@ -67,7 +67,14 @@ class UpdateRepository @Inject constructor(
         _updateState.value = UpdateState.Checking
 
         try {
-            val url = URL("https://api.github.com/repositories/$GITHUB_REPO_ID/releases/latest")
+            val currentVersion = VersionUtils.getVersionName(context)
+            val isBetaChannel = currentVersion.contains("-")
+            val endpoint = if (isBetaChannel) {
+                "https://api.github.com/repositories/$GITHUB_REPO_ID/releases?per_page=15"
+            } else {
+                "https://api.github.com/repositories/$GITHUB_REPO_ID/releases/latest"
+            }
+            val url = URL(endpoint)
             val connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
             connection.connectTimeout = 10000
@@ -75,24 +82,35 @@ class UpdateRepository @Inject constructor(
             connection.setRequestProperty("Accept", "application/vnd.github.v3+json")
             connection.setRequestProperty("User-Agent", "TeleNest-Android")
 
-            if (connection.responseCode == 200) {
-                val responseBody = connection.inputStream.bufferedReader().readText()
-                val latestRelease = json.decodeFromString<GitHubRelease>(responseBody)
-
-                val currentVersion = VersionUtils.getVersionName(context)
-                val ignoredTag = secureSettings.getString(KEY_IGNORED_UPDATE_TAG, "") ?: ""
-
-                if (isNewerVersion(latestRelease.tag_name, currentVersion)) {
-                    if (!manual && ignoredTag.equals(latestRelease.tag_name, ignoreCase = true)) {
-                        _updateState.value = UpdateState.Idle
+            try {
+                if (connection.responseCode == 200) {
+                    val responseBody = connection.inputStream.bufferedReader().readText()
+                    val latestRelease: GitHubRelease? = if (isBetaChannel) {
+                        json.decodeFromString<List<GitHubRelease>>(responseBody)
+                            .filter { !it.draft && it.tag_name.isNotBlank() }
+                            .fold<GitHubRelease, GitHubRelease?>(null) { best, candidate ->
+                                if (best == null || isNewerVersion(candidate.tag_name, best.tag_name)) candidate else best
+                            }
                     } else {
-                        _updateState.value = UpdateState.NewVersionAvailable(latestRelease)
+                        json.decodeFromString<GitHubRelease>(responseBody)
+                    }
+
+                    val ignoredTag = secureSettings.getString(KEY_IGNORED_UPDATE_TAG, "") ?: ""
+
+                    if (latestRelease != null && isNewerVersion(latestRelease.tag_name, currentVersion)) {
+                        if (!manual && ignoredTag.equals(latestRelease.tag_name, ignoreCase = true)) {
+                            _updateState.value = UpdateState.Idle
+                        } else {
+                            _updateState.value = UpdateState.NewVersionAvailable(latestRelease)
+                        }
+                    } else {
+                        _updateState.value = if (manual) UpdateState.UpToDate else UpdateState.Idle
                     }
                 } else {
-                    _updateState.value = if (manual) UpdateState.UpToDate else UpdateState.Idle
+                    _updateState.value = if (manual) UpdateState.Error("HTTP Error: ${connection.responseCode}") else UpdateState.Idle
                 }
-            } else {
-                _updateState.value = if (manual) UpdateState.Error("HTTP Error: ${connection.responseCode}") else UpdateState.Idle
+            } finally {
+                connection.disconnect()
             }
         } catch (e: Exception) {
             Log.e("UpdateRepository", "Failed to check for updates", e)

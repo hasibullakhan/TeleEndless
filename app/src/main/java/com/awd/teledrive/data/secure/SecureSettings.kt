@@ -20,6 +20,12 @@ class SecureSettings @Inject constructor(
 ) {
     private val TAG = "SecureSettings"
     private var sharedPreferences: SharedPreferences
+    @Volatile
+    private var isEncryptedStorage: Boolean = false
+    private val inMemorySecrets = java.util.concurrent.ConcurrentHashMap<String, String>()
+    // Dedicated fail-closed marker so a temporary Keystore glitch never silently turns App Lock off.
+    private val lockMarkerPrefs: SharedPreferences =
+        context.getSharedPreferences("teledrive_lock_state", Context.MODE_PRIVATE)
 
     init {
         sharedPreferences = try {
@@ -33,12 +39,16 @@ class SecureSettings @Inject constructor(
                 masterKey,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
+            ).also { isEncryptedStorage = true }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize EncryptedSharedPreferences, falling back to plain SharedPreferences", e)
+            Log.e(TAG, "Failed to initialize EncryptedSharedPreferences; secrets stay in memory only", e)
+            isEncryptedStorage = false
             context.getSharedPreferences("fallback_settings", Context.MODE_PRIVATE)
         }
     }
+
+    private fun isSensitiveKey(key: String): Boolean =
+        key == "master_password_raw" || key == "api_hash" || key.startsWith("api_hash_")
 
     private val _themeModeFlow = MutableStateFlow<Boolean?>(readSavedThemeMode())
     val themeModeFlow: StateFlow<Boolean?> = _themeModeFlow.asStateFlow()
@@ -83,10 +93,17 @@ class SecureSettings @Inject constructor(
     }
 
     fun saveString(key: String, value: String) {
+        if (!isEncryptedStorage && isSensitiveKey(key)) {
+            if (value.isEmpty()) inMemorySecrets.remove(key) else inMemorySecrets[key] = value
+            return
+        }
         sharedPreferences.edit().putString(key, value).apply()
     }
 
     fun getString(key: String, defaultValue: String? = null): String? {
+        if (!isEncryptedStorage && isSensitiveKey(key)) {
+            return inMemorySecrets[key] ?: defaultValue
+        }
         return sharedPreferences.getString(key, defaultValue)
     }
 
@@ -134,11 +151,20 @@ class SecureSettings @Inject constructor(
      * and only the owner can switch it on in Settings.
      */
     fun isAppLockEnabled(): Boolean {
-        return getBoolean("app_lock_enabled", false)
+        val enabled = getBoolean("app_lock_enabled", false)
+        if (enabled) {
+            if (!lockMarkerPrefs.getBoolean("app_lock_marker", false)) {
+                lockMarkerPrefs.edit().putBoolean("app_lock_marker", true).apply()
+            }
+            return true
+        }
+        // Fail closed if EncryptedSharedPreferences failed to load while App Lock was previously on.
+        return !isEncryptedStorage && lockMarkerPrefs.getBoolean("app_lock_marker", false)
     }
 
     fun setAppLockEnabled(enabled: Boolean) {
         saveBoolean("app_lock_enabled", enabled)
+        lockMarkerPrefs.edit().putBoolean("app_lock_marker", enabled).apply()
     }
 
     /** How long TeleNest may stay in the background before App lock asks again (default 1 minute). */

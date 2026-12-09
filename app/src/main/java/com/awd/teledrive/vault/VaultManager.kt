@@ -199,6 +199,15 @@ class VaultManager @Inject constructor(
                     // Another Telegram account: its vault is a different one.
                     session.lock()
                     _entries.value = emptyList()
+                    // Wipe keys and cancel any queued uploads from the previous account so secret filenames
+                    // and live keys never leak across accounts.
+                    jobs.values.forEach { oldJob ->
+                        cancelled.add(oldJob.transferId)
+                        oldJob.keys?.wipe()
+                        oldJob.keys = null
+                    }
+                    jobs.clear()
+                    _transfers.value = emptyList()
                     recentAdds.clear()
                     noThumb.clear()
                     _state.value = VaultState.Loading
@@ -329,7 +338,7 @@ class VaultManager @Inject constructor(
 
     suspend fun unlockWithPassword(password: String): UnlockResult = withContext(Dispatchers.Default) {
         val slot = slot()
-        val wait = store.lockedUntil(slot) - System.currentTimeMillis()
+        val wait = store.remainingLockoutMs(slot)
         if (wait > 0) return@withContext UnlockResult.LockedOut(wait)
         val bytes = store.readBlob(slot) ?: return@withContext UnlockResult.Failed
         val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) { return@withContext UnlockResult.Failed }
@@ -344,14 +353,14 @@ class VaultManager @Inject constructor(
         }
         if (key == null) return@withContext wrong(slot)
         store.resetFailures(slot)
-        completeUnlock(key)
+        if (!completeUnlock(key)) return@withContext UnlockResult.Failed
         UnlockResult.Success
     }
 
     /** Forgot the password: the recovery code opens the vault, then a new password is set. */
     suspend fun unlockWithRecovery(codeInput: String, newPassword: String): UnlockResult = withContext(Dispatchers.Default) {
         val slot = slot()
-        val wait = store.lockedUntil(slot) - System.currentTimeMillis()
+        val wait = store.remainingLockoutMs(slot)
         if (wait > 0) return@withContext UnlockResult.LockedOut(wait)
         val bytes = store.readBlob(slot) ?: return@withContext UnlockResult.Failed
         val code = RecoveryCode.normalize(codeInput) ?: return@withContext wrong(slot)
@@ -371,7 +380,7 @@ class VaultManager @Inject constructor(
         store.resetFailures(slot)
         val updated = blob.withNewPassword(key, newPassword, VaultKdf, VaultKdf.passwordParams())
         saveNewBlob(slot, updated)
-        completeUnlock(key)
+        if (!completeUnlock(key)) return@withContext UnlockResult.Failed
         UnlockResult.Success
     }
 
@@ -401,12 +410,12 @@ class VaultManager @Inject constructor(
         completeUnlock(vaultKey)
     }
 
-    private fun completeUnlock(vaultKey: ByteArray) {
+    private fun completeUnlock(vaultKey: ByteArray): Boolean {
         // A fingerprint or password answer that arrives after the owner left the Vault must not
         // open it again in the background (that kept screenshots blocked in the whole app).
         if (!session.isScreenOpen()) {
             vaultKey.fill(0)
-            return
+            return false
         }
         val slot = slot()
         session.unlock(vaultKey)
@@ -419,6 +428,7 @@ class VaultManager @Inject constructor(
             retryPendingKeyUpload(slot)
             refresh()
         }
+        return true
     }
 
     fun lock() {
@@ -968,13 +978,16 @@ class VaultManager @Inject constructor(
                 send(tmp, caption, 0L)
             } else {
                 try {
+                    var sentBeforePart = 0L
                     for (index in 1 until partCount) {
                         val start = index * PART_BYTES
+                        val sliceLen = minOf(PART_BYTES, encryptedSize - start)
                         val slice = File(dir, "tnv-$id.p$index")
                         try {
-                            copyRange(tmp, start, minOf(PART_BYTES, encryptedSize - start), slice)
+                            copyRange(tmp, start, sliceLen, slice)
                             val partCaption = VaultMeta.sealPart(metaKey, VaultPartMeta(entryId, index, partCount))
-                            partIds += send(slice, partCaption, start).id
+                            partIds += send(slice, partCaption, sentBeforePart).id
+                            sentBeforePart += sliceLen
                         } finally {
                             slice.delete()
                         }
@@ -982,8 +995,8 @@ class VaultManager @Inject constructor(
                     val first = File(dir, "tnv-$id.p0")
                     try {
                         copyRange(tmp, 0L, PART_BYTES, first)
-                        // Progress of part 1 is shown after the other parts.
-                        send(first, caption, encryptedSize - PART_BYTES)
+                        // Progress of part 1 continues smoothly after the other parts.
+                        send(first, caption, sentBeforePart)
                     } finally {
                         first.delete()
                     }
@@ -1069,37 +1082,47 @@ class VaultManager @Inject constructor(
 
     /** Decrypts to a temporary file and returns it. The file is deleted when the vault locks. */
     suspend fun openFile(entry: VaultEntry.File): File? = withContext(Dispatchers.IO) {
-        val keys = session.currentKeys() ?: return@withContext null
+        val liveKeys = session.currentKeys() ?: return@withContext null
+        val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
         val dir = File(session.tempDir(), entry.id).also { it.mkdirs() }
         val target = File(dir, VaultMeta.cleanName(entry.name))
-        if (target.isFile && target.length() == entry.size) return@withContext target
-        val ok = try {
-            FileOutputStream(target).use { out -> downloadAndDecrypt(keys, entry, out) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            false
+        try {
+            if (target.isFile && target.length() == entry.size) return@withContext target
+            val ok = try {
+                FileOutputStream(target).use { out -> downloadAndDecrypt(localKeys, entry, out) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            if (!ok || session.currentKeys() == null) {
+                target.delete()
+                if (!ok) emit(VaultNotice.OPEN_FAILED)
+                return@withContext null
+            }
+            target
+        } finally {
+            localKeys.wipe()
         }
-        if (!ok) {
-            target.delete()
-            emit(VaultNotice.OPEN_FAILED)
-            return@withContext null
-        }
-        target
     }
 
     /** Decrypts a file into [output] (a copy saved to the phone's storage). Closes [output]. */
     suspend fun exportFile(entry: VaultEntry.File, output: java.io.OutputStream): Boolean = withContext(Dispatchers.IO) {
-        val keys = session.currentKeys() ?: return@withContext false
-        val ok = try {
-            output.use { out -> downloadAndDecrypt(keys, entry, out) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            false
+        val liveKeys = session.currentKeys() ?: return@withContext false
+        val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
+        try {
+            val ok = try {
+                output.use { out -> downloadAndDecrypt(localKeys, entry, out) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            emit(if (ok) VaultNotice.EXPORT_DONE else VaultNotice.EXPORT_FAILED)
+            ok
+        } finally {
+            localKeys.wipe()
         }
-        emit(if (ok) VaultNotice.EXPORT_DONE else VaultNotice.EXPORT_FAILED)
-        ok
     }
 
     /**
@@ -1107,8 +1130,13 @@ class VaultManager @Inject constructor(
      * older small one that [thumbnail] can replace with a sharp one.
      */
     suspend fun storedThumbnail(entry: VaultEntry.File): Pair<ByteArray, Boolean>? = withContext(Dispatchers.IO) {
-        val keys = session.currentKeys() ?: return@withContext null
-        store.readThumbWithKind(slot(), keys, entry.id)
+        val liveKeys = session.currentKeys() ?: return@withContext null
+        val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
+        try {
+            store.readThumbWithKind(slot(), localKeys, entry.id)
+        } finally {
+            localKeys.wipe()
+        }
     }
 
     /**
@@ -1116,39 +1144,45 @@ class VaultManager @Inject constructor(
      * the cloud copy. With [sharpen], an older small preview is made again from the file, once.
      */
     suspend fun thumbnail(entry: VaultEntry.File, sharpen: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
-        val keys = session.currentKeys() ?: return@withContext null
+        val liveKeys = session.currentKeys() ?: return@withContext null
+        val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
         val slot = slot()
-        val stored = store.readThumbWithKind(slot, keys, entry.id)
-        if (stored != null && (stored.second || !sharpen || entry.id in noThumb)) return@withContext stored.first
-        if (entry.id in noThumb) return@withContext null
-        val eligible = (entry.isImage && entry.size <= VaultThumbnails.MAX_AUTO_IMAGE_BYTES) ||
-            (entry.isVideo && entry.size <= VaultThumbnails.MAX_AUTO_VIDEO_BYTES)
-        if (!eligible) {
-            noThumb.add(entry.id)
-            return@withContext stored?.first
-        }
-        var result: ByteArray? = null
-        thumbGate.withPermit {
-            val dir = File(session.tempDir(), "t_" + entry.id).also { it.mkdirs() }
-            val tmp = File(dir, "p")
-            try {
-                val ok = try {
-                    FileOutputStream(tmp).use { out -> downloadAndDecrypt(keys, entry, out) }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    false
-                }
-                if (ok) {
-                    result = if (entry.isImage) VaultThumbnails.fromImage { tmp.inputStream() } else VaultThumbnails.fromVideoFile(tmp.absolutePath)
-                    result?.let { store.writeThumb(slot, keys, entry.id, it) }
-                }
-            } finally {
-                dir.deleteRecursively()
+        try {
+            val stored = store.readThumbWithKind(slot, localKeys, entry.id)
+            if (stored != null && (stored.second || !sharpen || entry.id in noThumb)) return@withContext stored.first
+            if (entry.id in noThumb) return@withContext null
+            val eligible = (entry.isImage && entry.size <= VaultThumbnails.MAX_AUTO_IMAGE_BYTES) ||
+                (entry.isVideo && entry.size <= VaultThumbnails.MAX_AUTO_VIDEO_BYTES)
+            if (!eligible) {
+                noThumb.add(entry.id)
+                return@withContext stored?.first
             }
+            var result: ByteArray? = null
+            thumbGate.withPermit {
+                if (session.currentKeys() == null) return@withPermit
+                val dir = File(session.tempDir(), "t_" + entry.id).also { it.mkdirs() }
+                val tmp = File(dir, "p")
+                try {
+                    val ok = try {
+                        FileOutputStream(tmp).use { out -> downloadAndDecrypt(localKeys, entry, out) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        false
+                    }
+                    if (ok && session.currentKeys() != null) {
+                        result = if (entry.isImage) VaultThumbnails.fromImage { tmp.inputStream() } else VaultThumbnails.fromVideoFile(tmp.absolutePath)
+                        result?.let { store.writeThumb(slot, localKeys, entry.id, it) }
+                    }
+                } finally {
+                    dir.deleteRecursively()
+                }
+            }
+            if (result == null) noThumb.add(entry.id)
+            // Could not make a sharp one: keep showing the older preview.
+            result ?: stored?.first
+        } finally {
+            localKeys.wipe()
         }
-        if (result == null) noThumb.add(entry.id)
-        // Could not make a sharp one: keep showing the older preview.
-        result ?: stored?.first
     }
 }

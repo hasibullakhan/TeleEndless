@@ -177,8 +177,10 @@ class TdSplitPartReader(
                 rangeStart[part] = offset
                 lastMoveAt = now
             }
-            // Wake up on the next update of this file, or after a short while anyway.
-            withTimeoutOrNull(WAIT_STEP_MS) { telegram.fileUpdates.first { it.file.id == fileId } }
+            // Wake up on the next update of this file on its owning slot, or after a short while anyway.
+            withTimeoutOrNull(WAIT_STEP_MS) {
+                telegram.allSlotFileUpdates.first { (s, u) -> s == slot && u.file.id == fileId }
+            }
         }
         throw IOException("The stream is closed")
     }

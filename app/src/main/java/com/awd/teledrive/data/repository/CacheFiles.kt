@@ -27,6 +27,7 @@ object CacheFiles {
     const val SHARP_DIR = "sharp_previews"
     const val COIL_DIR = "telenest_image_cache"
     const val UPLOAD_THUMBS_DIR = "thumbs"
+    const val JOINED_DIR = "joined"
 
     /** Telegram's folders inside an account's TDLib directory that hold cached files. */
     val TDLIB_CACHE_DIRS = listOf(
@@ -39,9 +40,13 @@ object CacheFiles {
 
     /** Temporary working copies in cacheDir (uploads, encryption, splitting, previews of encrypted files). */
     private val TEMP_PREFIXES = listOf("stage_", "exact_", "enc_", "split_", "export-", "prev_dec_")
-    private val TEMP_DIRS = setOf("manifest_upload", "gallery_to_drive", "gallery_state_upload", "enc_preview_tmp")
+    private val TEMP_DIRS = setOf("manifest_upload", "gallery_to_drive", "gallery_state_upload", "enc_preview_tmp", JOINED_DIR)
 
     fun isTemp(name: String): Boolean = name in TEMP_DIRS || TEMP_PREFIXES.any { name.startsWith(it) }
+
+    fun clearJoinedCache(context: Context) {
+        runCatching { File(context.cacheDir, JOINED_DIR).deleteRecursively() }
+    }
 
     /** True for a file staged only for one upload (safe to delete once that upload has ended). */
     fun isStagedUploadCopy(context: Context, file: File): Boolean {
@@ -91,6 +96,8 @@ object CacheFiles {
             TDLIB_CACHE_DIRS.forEach { sub -> collect(File(dir, sub), slot, sub in TDLIB_PREVIEW_DIRS, out) }
         }
         collect(File(context.cacheDir, SHARP_DIR), "app", true, out)
+        collect(File(context.cacheDir, UPLOAD_THUMBS_DIR), "app", true, out)
+        collect(File(context.cacheDir, JOINED_DIR), "app", false, out)
         return out
     }
 
@@ -101,11 +108,11 @@ object CacheFiles {
         }
     }
 
-    /** Cache that counts against the limit but is capped elsewhere (Coil, upload thumbnails, other cache files). */
+    /** Cache that counts against the limit but is capped elsewhere (Coil, other non-trimmable cache files). */
     fun fixedCacheBytes(context: Context): Long {
         var total = 0L
         context.cacheDir.listFiles()?.forEach { f ->
-            if (!isTemp(f.name) && f.name != SHARP_DIR) total += sizeOf(f)
+            if (!isTemp(f.name) && f.name != SHARP_DIR && f.name != UPLOAD_THUMBS_DIR) total += sizeOf(f)
         }
         context.externalCacheDir?.let { total += sizeOf(it) }
         return total

@@ -32,6 +32,8 @@ class TelegramClient @Inject constructor() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clients = ConcurrentHashMap<String, Client>()
     private val recreatingSlots = ConcurrentHashMap.newKeySet<String>()
+    /** Slots whose old TDLib client is still closing: never spawn a competing client on the same td.binlog. */
+    private val closingSlots = ConcurrentHashMap.newKeySet<String>()
     /** Slots whose files are being deleted (account removal): no new client may start on them until unblocked. */
     private val blockedSlots = ConcurrentHashMap.newKeySet<String>()
 
@@ -45,6 +47,13 @@ class TelegramClient @Inject constructor() {
     val slotUpdates = _slotUpdates.asSharedFlow()
 
     val fileUpdates = updates.filterIsInstance<TdApi.UpdateFile>()
+    /** File progress/completion updates from ALL live account slots (never dropped on account switch). */
+    val allSlotFileUpdates: kotlinx.coroutines.flow.Flow<Pair<String, TdApi.UpdateFile>> = kotlinx.coroutines.flow.flow {
+        slotUpdates.collect { slotUpdate ->
+            val fileUpdate = slotUpdate.update as? TdApi.UpdateFile
+            if (fileUpdate != null) emit(slotUpdate.slotId to fileUpdate)
+        }
+    }
 
     /**
      * TDLib's callback only queues an update here; one pump delivers them in order. A slow collector
@@ -95,8 +104,8 @@ class TelegramClient @Inject constructor() {
         ensureNativeLoaded()
         val cleanSlot = slotId.ifBlank { "default" }
         clients[cleanSlot]?.let { return it }
-        if (cleanSlot in blockedSlots) {
-            Log.w("TelegramClient", "Slot $cleanSlot is being removed; no client is started for it now")
+        if (cleanSlot in blockedSlots || cleanSlot in closingSlots) {
+            Log.w("TelegramClient", "Slot $cleanSlot is closing or being removed; no client is started for it now")
             return null
         }
         return try {
@@ -143,22 +152,29 @@ class TelegramClient @Inject constructor() {
             return
         }
 
-        val oldClient = clients.remove(cleanSlot)
+        val oldClient = synchronized(this) {
+            closingSlots.add(cleanSlot)
+            clients.remove(cleanSlot)
+        }
 
         scope.launch(Dispatchers.IO) {
-            if (oldClient != null) {
-                val closedLatch = CountDownLatch(1)
-                try {
-                    oldClient.send(TdApi.Close()) {
-                        closedLatch.countDown()
+            try {
+                if (oldClient != null) {
+                    val closedLatch = CountDownLatch(1)
+                    try {
+                        oldClient.send(TdApi.Close()) {
+                            closedLatch.countDown()
+                        }
+                        closedLatch.await(700, TimeUnit.MILLISECONDS)
+                    } catch (e: Exception) {
+                        Log.e("TelegramClient", "Error while closing old client on slot $cleanSlot", e)
                     }
-                    closedLatch.await(700, TimeUnit.MILLISECONDS)
-                } catch (e: Exception) {
-                    Log.e("TelegramClient", "Error while closing old client on slot $cleanSlot", e)
                 }
+                // Give native OS file descriptors time to unlock td.binlog
+                delay(150)
+            } finally {
+                closingSlots.remove(cleanSlot)
             }
-            // Give native OS file descriptors time to unlock td.binlog
-            delay(150)
             getOrCreateClient(cleanSlot)
             recreatingSlots.remove(cleanSlot)
             withContext(Dispatchers.Main) {

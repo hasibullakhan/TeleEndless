@@ -49,6 +49,13 @@ class TransferService : Service() {
     private var sawActiveEver = false
     private var sawActiveSinceStart = false
     private var lastForegroundNotification: android.app.Notification? = null
+    private val appLogoBitmap: android.graphics.Bitmap? by lazy {
+        try {
+            android.graphics.BitmapFactory.decodeResource(resources, R.drawable.ic_telenest_logo)
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     companion object {
         const val ACTION_CANCEL_TRANSFER = "com.awd.teledrive.ACTION_CANCEL_TRANSFER"
@@ -76,17 +83,16 @@ class TransferService : Service() {
                 shutDown()
             }
             null -> {
-                // A new transfer was queued via startForegroundService(). Re-assert foreground
-                // so Android's "must call startForeground" rule is always met, even when the
-                // service instance was already running.
-                if (!isStopping) {
-                    sawActiveSinceStart = false
-                    val notification = lastForegroundNotification
-                        ?: createNotification(getString(R.string.preparing), 0f, true)
-                    try {
-                        startForegroundCompat(notification)
-                    } catch (_: Exception) {
-                    }
+                // A new transfer was queued via startForegroundService(). Always re-assert foreground
+                // so Android 12+'s mandatory startForeground() contract is never violated, even if a
+                // previous batch was about to stop the service.
+                isStopping = false
+                sawActiveSinceStart = false
+                val notification = lastForegroundNotification
+                    ?: createNotification(getString(R.string.preparing), 0f, true)
+                try {
+                    startForegroundCompat(notification)
+                } catch (_: Exception) {
                 }
             }
         }
@@ -188,12 +194,13 @@ class TransferService : Service() {
                         notificationManager.notify(COMPLETED_NOTIFICATION_ID, completedNotification)
                         summaryShown = true
                     }
+                    val capturedStartId = latestStartId
                     if (!sawActiveSinceStart) {
                         // A transfer was just requested but is not registered yet (still preparing).
                         // Wait; a new emission cancels this wait through collectLatest.
                         delay(START_GRACE_MS)
                     }
-                    finishIfIdle(notificationManager)
+                    finishIfIdle(notificationManager, capturedStartId)
                 } else {
                     sawActiveEver = true
                     sawActiveSinceStart = true
@@ -272,15 +279,18 @@ class TransferService : Service() {
         }
     }
 
-    private suspend fun finishIfIdle(notificationManager: NotificationManager) {
+    private suspend fun finishIfIdle(notificationManager: NotificationManager, initialStartId: Int) {
+        var stopTargetId = initialStartId
         while (!isStopping) {
-            // Only stop when no newer start request arrived; otherwise keep running for the new batch.
-            if (stopSelfResult(latestStartId)) {
+            // Only stop when no newer start request arrived since we became idle; otherwise keep
+            // running for the new batch.
+            if (stopSelfResult(stopTargetId)) {
                 isStopping = true
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 notificationManager.cancel(NOTIFICATION_ID)
                 return
             }
+            stopTargetId = latestStartId
             val waiting = createNotification(getString(R.string.preparing), 0f, true)
             lastForegroundNotification = waiting
             notificationManager.notify(NOTIFICATION_ID, waiting)
@@ -289,11 +299,6 @@ class TransferService : Service() {
     }
 
     private fun createCompletedSummaryNotification(content: String): android.app.Notification {
-        val appLogoBitmap = try {
-            android.graphics.BitmapFactory.decodeResource(resources, R.drawable.ic_telenest_logo)
-        } catch (_: Exception) {
-            null
-        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(content)
@@ -321,11 +326,6 @@ class TransferService : Service() {
         isMulti: Boolean = false,
         indeterminate: Boolean = false
     ): android.app.Notification {
-        val appLogoBitmap = try {
-            android.graphics.BitmapFactory.decodeResource(resources, R.drawable.ic_telenest_logo)
-        } catch (_: Exception) {
-            null
-        }
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(content)

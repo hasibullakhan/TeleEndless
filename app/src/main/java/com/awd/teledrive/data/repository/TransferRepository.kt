@@ -128,7 +128,7 @@ class TransferRepository @Inject constructor(
                 }
             }
 
-            telegramClient.fileUpdates.collect { update ->
+            telegramClient.allSlotFileUpdates.collect { (_, update) ->
                 val file = update.file
                 val uniqueId = file.remote.uniqueId
                 val fileId = file.id
@@ -439,7 +439,14 @@ class TransferRepository @Inject constructor(
             } else {
                 val uri = if (!custom.isNullOrEmpty()) {
                     val dir = DocumentFile.fromTreeUri(context, android.net.Uri.parse(custom))
-                    requireNotNull(dir?.createFile(mime, name)?.uri)
+                    // Avoid double extensions (e.g. video.mp4.mp4) on SAF providers that append MIME extensions automatically.
+                    val extFromMime = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                    val safeSafName = if (!extFromMime.isNullOrEmpty() && name.endsWith(".$extFromMime", ignoreCase = true)) {
+                        name.dropLast(extFromMime.length + 1).ifEmpty { name }
+                    } else {
+                        name
+                    }
+                    requireNotNull(dir?.createFile(mime, safeSafName)?.uri)
                 } else {
                     val values = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -458,7 +465,16 @@ class TransferRepository @Inject constructor(
                         }
                         check(resolver.update(uri, values, null, null) > 0)
                     }
-                } catch (e: Exception) { runCatching { resolver.delete(uri, null, null) }; throw e }
+                } catch (e: Exception) {
+                    runCatching {
+                        if (!custom.isNullOrEmpty()) {
+                            android.provider.DocumentsContract.deleteDocument(resolver, uri)
+                        } else {
+                            resolver.delete(uri, null, null)
+                        }
+                    }
+                    throw e
+                }
             }
             true
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -499,6 +515,9 @@ class TransferRepository @Inject constructor(
     ) {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val key = if (remoteUniqueId.isNotEmpty()) remoteUniqueId else "temp_${System.currentTimeMillis()}_$fileId"
+            // Starting a fresh transfer for this key clears any previous session cancel poison.
+            cancelledKeys.remove(key)
+            cancelSignals.remove(key)
 
             dbMutex.withLock {
                 val isStartingNewBatch = synchronized(queue) {
@@ -713,19 +732,22 @@ class TransferRepository @Inject constructor(
     }
 
     /** A message that is being sent for an upload right now (deleting it is what really stops TDLib). */
-    data class ActiveSend(val chatId: Long, val messageId: Long, val fileId: Int)
+    data class ActiveSend(val chatId: Long, val messageId: Long, val fileId: Int, val slot: String = "")
+    data class ActiveDownload(val slot: String, val fileId: Int)
 
-    /** Per upload key: completed when the user cancels it (or cancels all). */
+    /** Per upload/special-download key: completed when the user cancels it (or cancels all). */
     private val cancelSignals = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val activeSends = java.util.concurrent.ConcurrentHashMap<String, ActiveSend>()
+    private val activeDownloads = java.util.concurrent.ConcurrentHashMap<String, ActiveDownload>()
 
-    /** The cancel signal of upload [key] (created on first use; already completed after a cancel all since it was queued). */
+    /** The cancel signal of transfer [key] (created on first use; already completed if cancelled). */
     fun cancelSignal(key: String): CompletableDeferred<Unit> =
         cancelSignals.getOrPut(key) { CompletableDeferred() }.also { if (key in cancelledKeys) it.complete(Unit) }
 
     fun releaseUpload(key: String) {
         cancelSignals.remove(key)
         activeSends.remove(key)
+        activeDownloads.remove(key)
     }
 
     fun registerActiveSend(key: String, send: ActiveSend) {
@@ -738,22 +760,43 @@ class TransferRepository @Inject constructor(
         activeSends.remove(key)
     }
 
+    fun registerActiveDownload(key: String, slot: String, fileId: Int) {
+        val dl = ActiveDownload(slot, fileId)
+        activeDownloads[key] = dl
+        if (cancelSignals[key]?.isCompleted == true) stopDownload(dl)
+    }
+
+    fun clearActiveDownload(key: String) {
+        activeDownloads.remove(key)
+    }
+
     private fun stopSend(send: ActiveSend) {
         runCatching {
-            telegramClient.send(org.drinkless.tdlib.TdApi.DeleteMessages(send.chatId, longArrayOf(send.messageId), true))
-            if (send.fileId != 0) telegramClient.send(org.drinkless.tdlib.TdApi.CancelPreliminaryUploadFile(send.fileId))
+            val targetSlot = send.slot.ifBlank { telegramClient.activeSlotId.value }
+            telegramClient.sendToSlot(targetSlot, org.drinkless.tdlib.TdApi.DeleteMessages(send.chatId, longArrayOf(send.messageId), true))
+            if (send.fileId != 0) telegramClient.sendToSlot(targetSlot, org.drinkless.tdlib.TdApi.CancelPreliminaryUploadFile(send.fileId))
         }
     }
 
-    /** Signals every upload whose key is [id] or was renamed to it, and stops its running send. */
+    private fun stopDownload(dl: ActiveDownload) {
+        runCatching {
+            if (dl.fileId != 0) {
+                val targetSlot = dl.slot.ifBlank { telegramClient.activeSlotId.value }
+                telegramClient.sendToSlot(targetSlot, org.drinkless.tdlib.TdApi.CancelDownloadFile(dl.fileId, true))
+            }
+        }
+    }
+
+    /** Signals every transfer whose key is [id] or was renamed to it, and stops its running send/download. */
     private fun signalCancel(id: String) {
         val keys = synchronized(queue) {
-            cancelSignals.keys.filter { it == id || resolveIdLocked(it) == id } + listOf(id)
+            (cancelSignals.keys + activeDownloads.keys).filter { it == id || resolveIdLocked(it) == id } + listOf(id)
         }.distinct()
         keys.forEach { key ->
             cancelledKeys.add(key)
             cancelSignals.getOrPut(key) { CompletableDeferred() }.complete(Unit)
             activeSends.remove(key)?.let { stopSend(it) }
+            activeDownloads.remove(key)?.let { stopDownload(it) }
         }
     }
 
@@ -764,6 +807,8 @@ class TransferRepository @Inject constructor(
         }
         activeSends.values.forEach { stopSend(it) }
         activeSends.clear()
+        activeDownloads.values.forEach { stopDownload(it) }
+        activeDownloads.clear()
     }
 
     private val cancelledKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()

@@ -138,19 +138,49 @@ class VaultLocalStore @Inject constructor(
 
     fun failedAttempts(slot: String): Int = prefs(slot).getInt("failed_attempts", 0)
 
-    fun lockedUntil(slot: String): Long = prefs(slot).getLong("locked_until", 0L)
+    fun remainingLockoutMs(
+        slot: String,
+        nowWall: Long = System.currentTimeMillis(),
+        nowElapsed: Long = android.os.SystemClock.elapsedRealtime()
+    ): Long {
+        val p = prefs(slot)
+        val monoAt = p.getLong("locked_at_elapsed", -1L)
+        val monoUntil = p.getLong("locked_until_elapsed", 0L)
+        if (monoAt >= 0L && monoUntil > monoAt && nowElapsed >= monoAt) {
+            return (monoUntil - nowElapsed).coerceAtLeast(0L)
+        }
+        val wallUntil = p.getLong("locked_until", 0L)
+        return (wallUntil - nowWall).coerceIn(0L, 3600_000L)
+    }
 
-    fun recordFailure(slot: String, now: Long = System.currentTimeMillis()): Int {
+    fun lockedUntil(slot: String): Long {
+        val rem = remainingLockoutMs(slot)
+        return if (rem > 0L) System.currentTimeMillis() + rem else 0L
+    }
+
+    fun recordFailure(
+        slot: String,
+        now: Long = System.currentTimeMillis(),
+        nowElapsed: Long = android.os.SystemClock.elapsedRealtime()
+    ): Int {
         val n = failedAttempts(slot) + 1
+        val lockMs = VaultPolicy.lockoutMs(n)
         prefs(slot).edit()
             .putInt("failed_attempts", n)
-            .putLong("locked_until", now + VaultPolicy.lockoutMs(n))
+            .putLong("locked_until", now + lockMs)
+            .putLong("locked_at_elapsed", nowElapsed)
+            .putLong("locked_until_elapsed", nowElapsed + lockMs)
             .apply()
         return n
     }
 
     fun resetFailures(slot: String) {
-        prefs(slot).edit().remove("failed_attempts").remove("locked_until").apply()
+        prefs(slot).edit()
+            .remove("failed_attempts")
+            .remove("locked_until")
+            .remove("locked_at_elapsed")
+            .remove("locked_until_elapsed")
+            .apply()
     }
 }
 

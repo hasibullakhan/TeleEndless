@@ -297,8 +297,9 @@ class SharpPreviewManager @Inject constructor(
             while (result == null) {
                 val f = getFile(fileId)
                 if (f != null) {
-                    val enough = f.local.isDownloadingCompleted ||
-                        (length > 0 && f.local.downloadOffset == offset && f.local.downloadedPrefixSize >= length)
+                    val covered = f.local.downloadOffset <= offset &&
+                        (f.local.downloadOffset + f.local.downloadedPrefixSize) >= (offset + length)
+                    val enough = f.local.isDownloadingCompleted || (length > 0 && covered)
                     if (enough) {
                         result = f
                         break

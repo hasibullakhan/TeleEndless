@@ -775,7 +775,7 @@ class GalleryBackupEngine @Inject constructor(
         val mutex = lock(presenceLocks, s)
         if (!mutex.tryLock()) return@withContext false
         try {
-            if (!settingsStore.read(s).setupDone || mediaStore.mediaAccess() != MediaAccess.FULL) return@withContext false
+            if (!settingsStore.read(s).setupDone || (!mediaStore.hasFullAccessFor(false) && !mediaStore.hasFullAccessFor(true))) return@withContext false
             val dao = dao(s)
             val volumes = mediaStore.volumes()
             var changed = 0

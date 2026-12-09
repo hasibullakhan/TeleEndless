@@ -6,10 +6,14 @@ import android.util.Log
 import com.awd.teledrive.data.remote.TelegramClient
 import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.drinkless.tdlib.TdApi
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -20,6 +24,7 @@ class SettingsRepository @Inject constructor(
     private val secureSettings: SecureSettings,
     @param:ApplicationContext private val context: Context
 ) {
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     data class CacheStatistics(
         val totalSize: Long = 0,
         val thumbnails: Long = 0,
@@ -105,7 +110,7 @@ class SettingsRepository @Inject constructor(
     fun getStorageStatistics(onResult: (CacheStatistics) -> Unit) {
         telegramClient.send(TdApi.GetStorageStatistics(100)) { result ->
             if (result is TdApi.StorageStatistics) {
-                onResult(mapStatistics(result))
+                ioScope.launch { onResult(mapStatistics(result)) }
             } else {
                 onResult(CacheStatistics())
             }
@@ -133,16 +138,18 @@ class SettingsRepository @Inject constructor(
             }
         }
 
-        val totalRawSize = calculateDirectorySize(context.filesDir) + 
-                          calculateDirectorySize(context.cacheDir) + 
-                          (context.externalCacheDir?.let { calculateDirectorySize(it) } ?: 0L)
+        val appCacheSize = calculateDirectorySize(context.cacheDir) +
+            (context.externalCacheDir?.let { calculateDirectorySize(it) } ?: 0L)
+        val noBackupSize = runCatching { calculateDirectorySize(context.noBackupFilesDir) }.getOrDefault(0L)
+        val totalRawSize = calculateDirectorySize(context.filesDir) + noBackupSize + appCacheSize
 
         val mediaAndFilesTotal = photos + videos + audio + documents + others
-        val databaseAndSystem = (totalRawSize - (mediaAndFilesTotal + thumbnails + calculateDirectorySize(context.cacheDir) + (context.externalCacheDir?.let { calculateDirectorySize(it) } ?: 0L))).coerceAtLeast(0L)
+        val thumbnailsTotal = thumbnails + appCacheSize
+        val databaseAndSystem = (totalRawSize - (mediaAndFilesTotal + thumbnailsTotal)).coerceAtLeast(0L)
 
         return CacheStatistics(
             totalSize = totalRawSize,
-            thumbnails = thumbnails + calculateDirectorySize(context.cacheDir) + (context.externalCacheDir?.let { calculateDirectorySize(it) } ?: 0L),
+            thumbnails = thumbnailsTotal,
             mediaAndFiles = mediaAndFilesTotal,
             database = databaseAndSystem
         )
@@ -197,7 +204,7 @@ class SettingsRepository @Inject constructor(
             0, 0, 0, 0, fileTypes, null, null, true, 0
         )) { result ->
             if (result is TdApi.StorageStatistics) {
-                onResult(mapStatistics(result))
+                ioScope.launch { onResult(mapStatistics(result)) }
             } else {
                 getStorageStatistics(onResult)
             }

@@ -50,23 +50,21 @@ class ShareRepository @Inject constructor(
     fun getChatMembers(chatId: Long, callback: (List<TdApi.User>) -> Unit) {
         telegramClient.send(TdApi.GetChatAdministrators(chatId)) { adminResult ->
             if (adminResult is TdApi.ChatMembers) {
-                val admins = adminResult.members
-                val users = mutableListOf<TdApi.User>()
-                var pending = admins.size
-                
-                if (pending == 0) {
+                val userIds = adminResult.members.mapNotNull { (it.memberId as? TdApi.MessageSenderUser)?.userId }
+                if (userIds.isEmpty()) {
                     callback(emptyList())
                     return@send
                 }
+                val users = java.util.Collections.synchronizedList(mutableListOf<TdApi.User>())
+                val pending = java.util.concurrent.atomic.AtomicInteger(userIds.size)
 
-                admins.forEach { member ->
-                    telegramClient.send(TdApi.GetUser(member.memberId.let { (it as TdApi.MessageSenderUser).userId })) { userResult ->
+                userIds.forEach { userId ->
+                    telegramClient.send(TdApi.GetUser(userId)) { userResult ->
                         if (userResult is TdApi.User) {
                             users.add(userResult)
                         }
-                        pending--
-                        if (pending == 0) {
-                            callback(users)
+                        if (pending.decrementAndGet() == 0) {
+                            callback(synchronized(users) { users.toList() })
                         }
                     }
                 }
@@ -79,27 +77,39 @@ class ShareRepository @Inject constructor(
     fun shareFileToPhone(phoneNumber: String, messageId: Long, fromChatId: Long, callback: (Boolean, String?) -> Unit) {
         telegramClient.send(TdApi.SearchUserByPhoneNumber(phoneNumber, false)) { result ->
             if (result is TdApi.User) {
-                val options = TdApi.MessageSendOptions().apply {
-                    disableNotification = false
-                    fromBackground = false
-                }
-                telegramClient.send(TdApi.ForwardMessages(
-                    result.id,
-                    null, // topicId
-                    fromChatId,
-                    longArrayOf(messageId),
-                    options,
-                    false,
-                    false
-                )) { forwardResult ->
-                    if (forwardResult is TdApi.Messages) {
-                        callback(true, null)
-                    } else if (forwardResult is TdApi.Error) {
-                        callback(false, forwardResult.message)
+                telegramClient.send(TdApi.CreatePrivateChat(result.id, false)) { chatResult ->
+                    if (chatResult is TdApi.Chat) {
+                        val options = TdApi.MessageSendOptions().apply {
+                            disableNotification = false
+                            fromBackground = false
+                        }
+                        telegramClient.send(
+                            TdApi.ForwardMessages(
+                                chatResult.id,
+                                null, // topicId
+                                fromChatId,
+                                longArrayOf(messageId),
+                                options,
+                                false,
+                                false
+                            )
+                        ) { forwardResult ->
+                            when (forwardResult) {
+                                is TdApi.Messages -> callback(true, null)
+                                is TdApi.Error -> callback(false, forwardResult.message)
+                                else -> callback(false, "Failed to forward message")
+                            }
+                        }
+                    } else if (chatResult is TdApi.Error) {
+                        callback(false, chatResult.message)
+                    } else {
+                        callback(false, "Could not open chat with user")
                     }
                 }
             } else if (result is TdApi.Error) {
                 callback(false, result.message)
+            } else {
+                callback(false, "User not found")
             }
         }
     }

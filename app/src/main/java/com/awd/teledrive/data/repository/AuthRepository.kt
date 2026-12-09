@@ -282,10 +282,20 @@ class AuthRepository @Inject constructor(
                     it.id == result.id && it.slotId != slotId && result.id != 0L
                 }
                 if (duplicateSlotAccount != null && _isAddingNewAccount.value) {
-                    // Automatically switch to the existing slot and clean up the duplicate temporary slot
+                    // Automatically switch to the existing slot, log out the duplicate Telegram session, and clean up storage
                     val existingSlot = duplicateSlotAccount.slotId
-                    cleanupSlotStorage(slotId)
                     switchToAccount(existingSlot)
+                    scope.launch {
+                        val loggedOut = kotlinx.coroutines.CompletableDeferred<Unit>()
+                        telegramClient.sendToSlot(slotId, TdApi.LogOut()) { loggedOut.complete(Unit) }
+                        kotlinx.coroutines.withTimeoutOrNull(LOGOUT_WAIT_MS) { loggedOut.await() }
+                        telegramClient.blockSlot(slotId)
+                        try {
+                            cleanupSlotStorage(slotId)
+                        } finally {
+                            telegramClient.unblockSlot(slotId)
+                        }
+                    }
                     return@sendToSlot
                 }
 
@@ -582,10 +592,24 @@ class AuthRepository @Inject constructor(
             File(context.filesDir, "account_avatars/avatar_${clean}.jpg").delete()
         } catch (_: Exception) {}
         // Vault data of this account on this phone: key blob copy, encrypted index and thumbnails,
-        // intruder photos, attempt counters. The vault itself stays in the account's Saved
-        // Messages, so signing in again brings it back (password or recovery code needed).
-        // Without this a new account on the reused "default" slot saw the old vault as "Locked".
+        // intruder photos, attempt counters, and hardware biometric key alias.
         try { vaultLocalStore.deleteAll(clean) } catch (_: Exception) {}
+        try { com.awd.teledrive.vault.VaultBiometric.deleteKey("teledrive_vault_bio_$clean") } catch (_: Exception) {}
+        // Staged Drive upload jobs and split jobs belonging to this account slot.
+        try {
+            val uploadStore = UploadJobStore(File(context.noBackupFilesDir, "upload_jobs"))
+            uploadStore.loadAll().filter { it.slot.ifBlank { "default" } == clean }.forEach { uploadStore.delete(it.key) }
+        } catch (_: Exception) {}
+        try {
+            val splitStore = SplitUploadStore(File(context.noBackupFilesDir, "split_jobs"))
+            splitStore.loadAll().filter { it.slot.ifBlank { "default" } == clean }.forEach { splitStore.delete(it.groupId) }
+        } catch (_: Exception) {}
+        try { File(context.noBackupFilesDir, "drive_key_tmp").deleteRecursively() } catch (_: Exception) {}
+        try { File(context.filesDir, "offline_files/$clean").deleteRecursively() } catch (_: Exception) {}
+        if (_savedAccounts.value.none { it.slotId != clean }) {
+            // Last account removed: also wipe legacy shared offline_files directory.
+            try { File(context.filesDir, "offline_files").deleteRecursively() } catch (_: Exception) {}
+        }
         // This phone's copy of the account's Gallery trash/favourites (the cloud copy stays).
         try { galleryCloudState.get().forget(clean) } catch (_: Exception) {}
         // This phone's copy of the account's Drive key (the key document in Saved Messages stays).
@@ -594,13 +618,12 @@ class AuthRepository @Inject constructor(
     }
 
     /**
-     * Picture caches shared by all accounts (keyed by Telegram's file id, so they cannot be split
-     * per account). They hold small previews, including previews of encrypted files, so they are
-     * emptied whenever an account is removed; they are rebuilt when pictures are shown again.
+     * Picture and decrypted-split caches shared across accounts. Emptied whenever an account is
+     * removed so no previews or plaintext decrypted files outlive logout.
      */
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
     private fun clearSharedPreviewCaches() {
-        for (name in listOf("sharp_previews", "enc_preview_tmp", "gallery_to_drive")) {
+        for (name in listOf("sharp_previews", "enc_preview_tmp", "gallery_to_drive", "joined", "thumbs")) {
             try {
                 File(context.cacheDir, name).listFiles()?.forEach { it.deleteRecursively() }
             } catch (_: Exception) {}
@@ -694,9 +717,10 @@ class AuthRepository @Inject constructor(
 
     private fun startEmptyDefaultClient() {
         tdlibParamsSentBySlot.remove("default")
-        telegramClient.recreateSlotClient("default")
-        telegramClient.switchSlot("default")
         _authState.value = TdApi.AuthorizationStateWaitTdlibParameters()
+        telegramClient.recreateSlotClient("default") {
+            telegramClient.switchSlot("default")
+        }
     }
 
     private fun saveCredentialsForSlot(slotId: String, apiId: Int, apiHash: String) {

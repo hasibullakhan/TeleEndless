@@ -39,18 +39,29 @@ object IntruderCamera {
                                 ContextCompat.getMainExecutor(context),
                                 object : ImageCapture.OnImageCapturedCallback() {
                                     override fun onCaptureSuccess(image: ImageProxy) {
-                                        val jpeg = try {
+                                        val bytes: ByteArray?
+                                        val rotation = image.imageInfo.rotationDegrees
+                                        try {
                                             val buffer = image.planes[0].buffer
-                                            val bytes = ByteArray(buffer.remaining())
-                                            buffer.get(bytes)
-                                            rotated(bytes, image.imageInfo.rotationDegrees)
+                                            bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
                                         } catch (_: Exception) {
-                                            null
+                                            image.close()
+                                            try { provider.unbindAll() } catch (_: Exception) {}
+                                            onResult(null)
+                                            return
                                         } finally {
                                             image.close()
                                             try { provider.unbindAll() } catch (_: Exception) {}
                                         }
-                                        onResult(jpeg)
+                                        val mainHandler = Handler(Looper.getMainLooper())
+                                        Thread {
+                                            val jpeg = try {
+                                                rotated(bytes, rotation)
+                                            } catch (_: Exception) {
+                                                null
+                                            }
+                                            mainHandler.post { onResult(jpeg) }
+                                        }.start()
                                     }
 
                                     override fun onError(exception: ImageCaptureException) {
@@ -75,11 +86,20 @@ object IntruderCamera {
 
     private fun rotated(jpeg: ByteArray, degrees: Int): ByteArray {
         val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return jpeg
-        val turned = if (degrees == 0) bitmap else Bitmap.createBitmap(
-            bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(degrees.toFloat()) }, true
-        )
-        val out = ByteArrayOutputStream()
-        turned.compress(Bitmap.CompressFormat.JPEG, 80, out)
-        return out.toByteArray()
+        val turned = if (degrees == 0) {
+            bitmap
+        } else {
+            Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(degrees.toFloat()) }, true
+            )
+        }
+        return try {
+            val out = ByteArrayOutputStream()
+            turned.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            out.toByteArray()
+        } finally {
+            if (turned !== bitmap) turned.recycle()
+            bitmap.recycle()
+        }
     }
 }

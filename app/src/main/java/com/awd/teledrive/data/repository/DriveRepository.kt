@@ -259,7 +259,8 @@ class DriveRepository @Inject constructor(
             }
         }
         scope.launch {
-            telegramClient.fileUpdates.collect { update ->
+            telegramClient.allSlotFileUpdates.collect { (slot, update) ->
+                val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
                 val file = update.file
                 val uniqueId = file.remote.uniqueId
                 val path = file.local.path
@@ -270,7 +271,7 @@ class DriveRepository @Inject constructor(
                 if (file.local.isDownloadingActive || file.local.isDownloadingCompleted || file.local.downloadedSize > 0L) {
                     liveFileDownloadBytes[file.id] = file.local.downloadedSize to totalExpected
                 }
-                if (file.local.isDownloadingCompleted && uniqueId.isNotEmpty() && path.isNotEmpty()) {
+                if (slot == activeSlot && file.local.isDownloadingCompleted && uniqueId.isNotEmpty() && path.isNotEmpty()) {
                     if (completedFilePathCache[uniqueId] != path) {
                         completedFilePathCache[uniqueId] = path
                         pendingPathUpdates[uniqueId] = path
@@ -307,8 +308,17 @@ class DriveRepository @Inject constructor(
                         val previousPendingEntity = driveDao.getItemById(oldId, msg.chatId)
                         driveDao.deleteItemCompletely(oldId, msg.chatId)
 
+                        val nowMs = System.currentTimeMillis()
+                        if (recentlyCreatedMessageIds.size > 500) {
+                            val cutoff = nowMs - 5 * 60_000L
+                            recentlyCreatedMessageIds.entries.removeIf { it.value < cutoff }
+                        }
+                        if (pendingSendMetaMap.size > 500) {
+                            pendingSendMetaMap.keys.take(pendingSendMetaMap.size - 250).forEach { pendingSendMetaMap.remove(it) }
+                        }
+
                         if (sendMeta != null) {
-                            recentlyCreatedMessageIds[msg.id] = System.currentTimeMillis()
+                            recentlyCreatedMessageIds[msg.id] = nowMs
                             pendingSendMetaMap[msg.id] = sendMeta
                             saveLocalFileRename(msg.id, msg.chatId, sendMeta.fileName)
                             synchronized(manifestLock) {
@@ -317,7 +327,7 @@ class DriveRepository @Inject constructor(
                                 updatedMappings[msg.id.toString()] = sendMeta.virtualFolderId
                                 currentManifest = currentManifest.copy(
                                     fileMappings = updatedMappings,
-                                    updatedAt = System.currentTimeMillis() / 1000
+                                    updatedAt = nowMs / 1000
                                 )
                                 saveLocalManifest()
                             }
@@ -364,6 +374,7 @@ class DriveRepository @Inject constructor(
                                 sendFileMetadata(msg.id, finalEntity.name, resolvedVfId, finalEntity.isEncrypted, finalEntity.createdAt)
                             }
                         }
+                        pendingSendMetaMap.remove(msg.id)
 
                         completedMessageSends[oldId] = msg
                         pendingMessageSends.remove(oldId)?.complete(msg)
@@ -390,12 +401,17 @@ class DriveRepository @Inject constructor(
     }
 
     private fun onAccountSlotSwitched() {
+        cloudSaveJob?.cancel()
+        cloudSaveJob = null
+        virtualFolderSyncJob?.cancel()
+        virtualFolderSyncJob = null
         synchronized(this) { synchronized(manifestLock) {
             savedMessagesChatId = 0L
             _savedMessagesChatIdFlow.value = 0L
             currentManifest = TeleDriveManifest(updatedAt = 0L)
             manifestMessageId = 0L
             driveStructureComplete = false
+            savedMessagesHistoryComplete = false
             completedFilePathCache.clear()
             pendingPathUpdates.clear()
             folderColorCache.clear()
@@ -406,6 +422,12 @@ class DriveRepository @Inject constructor(
             pendingOfflineDownloads.clear()
             pendingSendMetaMap.clear()
             recentlyCreatedMessageIds.clear()
+            liveFileUploadBytes.clear()
+            liveFileDownloadBytes.clear()
+            completedMessageSends.clear()
+            failedMessageSends.clear()
+            failedSendErrors.clear()
+            userRequestedFileIds.clear()
             loadLocalManifest()
             _folderColorVersion.value = System.currentTimeMillis()
         } }
@@ -660,7 +682,10 @@ class DriveRepository @Inject constructor(
                     currentManifest = sanitizeManifest(currentManifest.copy(deletedFolderIds = updatedDeleted))
                     saveLocalManifest()
                     if (metadataToDelete.isNotEmpty() && savedMessagesChatId != 0L) {
-                        telegramClient.send(TdApi.DeleteMessages(savedMessagesChatId, metadataToDelete.toLongArray(), true)) {}
+                        val chatId = savedMessagesChatId
+                        metadataToDelete.distinct().chunked(100).forEach { chunk ->
+                            telegramClient.send(TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+                        }
                     }
                 }
             }
@@ -751,14 +776,19 @@ class DriveRepository @Inject constructor(
     }
 
     /** Downloads a manifest file and returns its JSON text (null when it cannot be read now). */
-    private suspend fun readManifestFile(msg: TdApi.Message): String? {
+    private suspend fun readManifestFile(
+        msg: TdApi.Message,
+        slot: String = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+    ): String? {
         val doc = msg.content as? TdApi.MessageDocument ?: return null
-        val file = withTimeoutOrNull(60_000L) { sendTdSuspend(TdApi.DownloadFile(doc.document.document.id, 32, 0, 0, true)) } as? TdApi.File
+        val file = withTimeoutOrNull(60_000L) { sendForAccount(slot, TdApi.DownloadFile(doc.document.document.id, 32, 0, 0, true)) } as? TdApi.File
         val path = file?.local?.path?.takeIf { file.local.isDownloadingCompleted && it.isNotEmpty() } ?: return null
         return runCatching { File(path).readText() }.getOrNull()
     }
 
     private suspend fun processManifestMessages(messages: List<TdApi.Message>) {
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val slotChatId = savedMessagesChatId
         val manifestFiles = messages.filter { isManifestFileMessage(it) }.sortedBy { it.id }
         val possibleManifests = messages.filter { msg ->
             val content = msg.content
@@ -771,73 +801,92 @@ class DriveRepository @Inject constructor(
                 )
             } else false
         }
-        
+
         if (possibleManifests.isEmpty() && manifestFiles.isEmpty()) {
             // Always sanitize and sync local manifest + clean up Recovered_ folders even if no manifest message in first batch
-            currentManifest = sanitizeManifest(applyLocalRenames(currentManifest))
-            saveLocalManifest()
+            synchronized(manifestLock) {
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+                currentManifest = sanitizeManifest(applyLocalRenames(currentManifest))
+                saveLocalManifest()
+            }
             scope.launch {
                 cleanupRecoveredFoldersInDb()
                 syncVirtualFoldersToDb()
             }
             return
         }
-        
-        // Pick the newest prefix-based manifest as primary for ID tracking
+
+        // Download newest manifest file before taking manifestLock to avoid blocking lock holders on I/O.
+        val newestFileManifest: TeleDriveManifest? = manifestFiles.lastOrNull()?.let { newest ->
+            val text = readManifestFile(newest, slot)
+            if (text != null) {
+                try {
+                    json.decodeFromString<TeleDriveManifest>(text.substring(text.indexOf('{').coerceAtLeast(0)).trim())
+                } catch (e: Exception) {
+                    Log.e("DriveRepo", "Error decoding manifest file: ${e.message}")
+                    null
+                }
+            } else null
+        }
+
+        // Abort if the user switched accounts while downloading the manifest file.
+        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+
         val discoveredId = possibleManifests
             .filter { (it.content as? TdApi.MessageText)?.text?.text?.contains(MANIFEST_PREFIX) == true }
             .maxByOrNull { it.date }?.id ?: 0L
-        if (discoveredId != 0L) {
-            manifestMessageId = discoveredId
+
+        val decodedTextManifests = possibleManifests.sortedBy { it.date }.mapNotNull { msg ->
+            val content = msg.content as? TdApi.MessageText ?: return@mapNotNull null
+            val text = content.text.text
+            val jsonStartIndex = text.indexOf('{')
+            if (jsonStartIndex == -1) return@mapNotNull null
+            try {
+                json.decodeFromString<TeleDriveManifest>(text.substring(jsonStartIndex).trim())
+            } catch (e: Exception) {
+                Log.e("DriveRepo", "Error decoding manifest: ${e.message}")
+                null
+            }
         }
-        
-        var mergedManifest = currentManifest
-        // Large manifests are stored as a file (a text message holds at most 4096 characters).
-        // Only the newest file is read; older ones are removed once it has been read.
-        manifestFiles.lastOrNull()?.let { newest ->
-            val text = readManifestFile(newest)
-            if (text != null) {
-                try {
-                    val m = json.decodeFromString<TeleDriveManifest>(text.substring(text.indexOf('{').coerceAtLeast(0)).trim())
-                    mergedManifest = mergeManifests(mergedManifest, m)
-                    val older = manifestFiles.dropLast(1).map { it.id }
-                    if (older.isNotEmpty()) {
-                        telegramClient.send(TdApi.DeleteMessages(savedMessagesChatId, older.toLongArray(), true)) {}
-                    }
-                } catch (e: Exception) {
-                    Log.e("DriveRepo", "Error decoding manifest file: ${e.message}")
+
+        var hadRecoveredFolders = false
+        var secureIdsToLoad: Set<Long> = emptySet()
+        synchronized(manifestLock) {
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+            if (discoveredId != 0L) {
+                manifestMessageId = discoveredId
+            }
+            var mergedManifest = currentManifest
+            if (newestFileManifest != null) {
+                mergedManifest = mergeManifests(mergedManifest, newestFileManifest)
+            }
+            decodedTextManifests.forEach { m ->
+                mergedManifest = mergeManifests(mergedManifest, m)
+            }
+            val sanitized = sanitizeManifest(applyLocalRenames(mergedManifest))
+            hadRecoveredFolders = sanitized != mergedManifest
+            currentManifest = sanitized
+            saveLocalManifest()
+            secureIdsToLoad = sanitized.secureFolderChatIds.toSet()
+        }
+
+        if (newestFileManifest != null && slotChatId != 0L) {
+            val older = manifestFiles.dropLast(1).map { it.id }
+            if (older.isNotEmpty()) {
+                older.distinct().chunked(100).forEach { chunk ->
+                    telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotChatId, chunk.toLongArray(), true)) {}
                 }
             }
         }
-        // Sort by date ASC to ensure newer data overwrites older data correctly
-        possibleManifests.sortedBy { it.date }.forEach { msg ->
-            val content = msg.content
-            if (content is TdApi.MessageText) {
-                val text = content.text.text
-                val jsonStartIndex = text.indexOf('{')
-                if (jsonStartIndex != -1) {
-                    try {
-                        val m = json.decodeFromString<TeleDriveManifest>(text.substring(jsonStartIndex).trim())
-                        mergedManifest = mergeManifests(mergedManifest, m)
-                    } catch (e: Exception) { 
-                        Log.e("DriveRepo", "Error decoding manifest: ${e.message}")
-                    }
-                }
-            }
-        }
-        
-        val sanitized = sanitizeManifest(applyLocalRenames(mergedManifest))
-        val hadRecoveredFolders = sanitized != mergedManifest
-        currentManifest = sanitized
-        saveLocalManifest()
+
         scope.launch {
             cleanupRecoveredFoldersInDb()
             syncVirtualFoldersToDb()
         }
-        if (hadRecoveredFolders) {
+        if (hadRecoveredFolders && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
             saveCloudManifest()
         }
-        currentManifest.secureFolderChatIds.forEach { chatId -> loadAllDriveItems(chatId) }
+        secureIdsToLoad.forEach { chatId -> loadAllDriveItems(chatId) }
     }
 
     private fun sanitizeManifest(manifest: TeleDriveManifest): TeleDriveManifest {
@@ -974,7 +1023,10 @@ class DriveRepository @Inject constructor(
         return try {
             val imported = json.decodeFromString<TeleDriveManifest>(jsonStr)
             // A restored backup is the user's newest decision.
-            currentManifest = imported.copy(updatedAt = System.currentTimeMillis() / 1000)
+            synchronized(manifestLock) {
+                currentManifest = imported.copy(updatedAt = System.currentTimeMillis() / 1000)
+                saveLocalManifest()
+            }
             saveCloudManifest()
             syncVirtualFoldersToDb()
             // Reset file parents and re-sync to apply imported mappings
@@ -1000,17 +1052,28 @@ class DriveRepository @Inject constructor(
             val foundMessages = searchResultMessages(result)?.first
             if (foundMessages != null) {
                 val backups = foundMessages.mapNotNull { msg ->
-                    val content = msg.content
-                    if (content is TdApi.MessageText && content.text.text.startsWith(MANIFEST_BACKUP_PREFIX)) {
-                        val text = content.text.text
-                        val jsonStartIndex = text.indexOf('{')
-                        if (jsonStartIndex != -1) {
-                            try {
-                                val manifest = json.decodeFromString<TeleDriveManifest>(text.substring(jsonStartIndex))
-                                CloudBackup(msg.id, msg.date.toLong() * 1000, manifest.virtualFolders.size)
-                            } catch (e: Exception) { null }
-                        } else null
-                    } else null
+                    when (val content = msg.content) {
+                        is TdApi.MessageText -> {
+                            if (content.text.text.startsWith(MANIFEST_BACKUP_PREFIX)) {
+                                val text = content.text.text
+                                val jsonStartIndex = text.indexOf('{')
+                                if (jsonStartIndex != -1) {
+                                    try {
+                                        val manifest = json.decodeFromString<TeleDriveManifest>(text.substring(jsonStartIndex))
+                                        CloudBackup(msg.id, msg.date.toLong() * 1000, manifest.virtualFolders.size)
+                                    } catch (e: Exception) { null }
+                                } else null
+                            } else null
+                        }
+                        is TdApi.MessageDocument -> {
+                            val caption = content.caption?.text ?: ""
+                            if (caption.startsWith(MANIFEST_BACKUP_PREFIX)) {
+                                val count = Regex("\\|folders:(\\d+)").find(caption)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                                CloudBackup(msg.id, msg.date.toLong() * 1000, count)
+                            } else null
+                        }
+                        else -> null
+                    }
                 }
                 onResult(backups)
             } else {
@@ -1020,36 +1083,74 @@ class DriveRepository @Inject constructor(
     }
 
     fun restoreManifestFromMessage(messageId: Long, onResult: (Boolean) -> Unit) {
-        telegramClient.send(TdApi.GetMessage(savedMessagesChatId, messageId)) { result ->
-            if (result is TdApi.Message) {
-                val content = result.content
-                if (content is TdApi.MessageText) {
-                    val text = content.text.text
-                    val jsonStartIndex = text.indexOf('{')
-                    if (jsonStartIndex != -1) {
-                        try {
-                            val imported = json.decodeFromString<TeleDriveManifest>(text.substring(jsonStartIndex))
-                            currentManifest = imported.copy(updatedAt = System.currentTimeMillis() / 1000)
-                            saveCloudManifest()
-                            syncVirtualFoldersToDb()
-                            scope.launch {
-                                driveDao.resetAllFileVirtualParents()
-                                fetchFiles()
-                            }
-                            onResult(true)
-                        } catch (e: Exception) { onResult(false) }
-                    } else onResult(false)
-                } else onResult(false)
-            } else onResult(false)
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val chatId = savedMessagesChatId
+        scope.launch {
+            val result = sendForAccount(slot, TdApi.GetMessage(chatId, messageId))
+            if (result !is TdApi.Message) {
+                onResult(false)
+                return@launch
+            }
+            val rawText: String? = when (val content = result.content) {
+                is TdApi.MessageText -> content.text.text
+                is TdApi.MessageDocument -> readManifestFile(result, slot)
+                else -> null
+            }
+            val jsonStartIndex = rawText?.indexOf('{') ?: -1
+            if (rawText == null || jsonStartIndex == -1) {
+                onResult(false)
+                return@launch
+            }
+            try {
+                val imported = json.decodeFromString<TeleDriveManifest>(rawText.substring(jsonStartIndex))
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
+                    onResult(false)
+                    return@launch
+                }
+                synchronized(manifestLock) {
+                    currentManifest = imported.copy(updatedAt = System.currentTimeMillis() / 1000)
+                    saveLocalManifest()
+                }
+                saveCloudManifest()
+                syncVirtualFoldersToDb()
+                driveDao.resetAllFileVirtualParents()
+                fetchFiles()
+                onResult(true)
+            } catch (e: Exception) {
+                onResult(false)
+            }
         }
     }
 
     fun createManualCloudBackup() {
-        if (savedMessagesChatId == 0L) return
-        val manifestJson = json.encodeToString(currentManifest)
-        val text = "$MANIFEST_BACKUP_PREFIX${System.currentTimeMillis()}\n\n$manifestJson"
-        val formatted = TdApi.FormattedText(text, emptyArray())
-        telegramClient.send(TdApi.SendMessage(savedMessagesChatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
+        val chatId = savedMessagesChatId
+        if (chatId == 0L) return
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val (manifestJson, folderCount) = synchronized(manifestLock) {
+            json.encodeToString(currentManifest) to currentManifest.virtualFolders.size
+        }
+        val ts = System.currentTimeMillis()
+        val text = "$MANIFEST_BACKUP_PREFIX$ts\n\n$manifestJson"
+        if (text.length <= MAX_MANIFEST_TEXT) {
+            val formatted = TdApi.FormattedText(text, emptyArray())
+            telegramClient.sendToSlot(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true))) {}
+        } else {
+            scope.launch(Dispatchers.IO) {
+                val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
+                dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 10 * 60_000L }?.forEach { it.delete() }
+                val file = File(dir, "teledrive_backup_${ts}.json")
+                runCatching { file.writeText(manifestJson) }.onFailure { return@launch }
+                val caption = "$MANIFEST_BACKUP_PREFIX$ts|folders:$folderCount"
+                val content = TdApi.InputMessageDocument(
+                    TdApi.InputFileLocal(file.absolutePath),
+                    null,
+                    true,
+                    TdApi.FormattedText(caption, emptyArray())
+                )
+                val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
+                if (sent is TdApi.Error) Log.e("DriveRepo", "Manual backup file upload failed: ${sent.message}")
+            }
+        }
     }
 
     private fun resolveTargetChatForVirtualParent(parentId: String): Long {
@@ -1424,20 +1525,28 @@ class DriveRepository @Inject constructor(
     }
 
     private suspend fun writeCloudManifestNow() {
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val chatId = savedMessagesChatId
         if (chatId == 0L) return
-        val manifestJson = synchronized(manifestLock) { json.encodeToString(currentManifest) }
+        val (manifestJson, curManifestMsgId) = synchronized(manifestLock) {
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+            json.encodeToString(currentManifest) to manifestMessageId
+        }
         val text = "$MANIFEST_PREFIX\n\n$manifestJson"
         if (text.length <= MAX_MANIFEST_TEXT) {
             val formatted = TdApi.FormattedText(text, emptyArray())
-            if (manifestMessageId != 0L) {
-                val edited = sendTdSuspend(TdApi.EditMessageText(chatId, manifestMessageId, null, TdApi.InputMessageText(formatted, null, true)))
+            if (curManifestMsgId != 0L) {
+                val edited = sendForAccount(slot, TdApi.EditMessageText(chatId, curManifestMsgId, null, TdApi.InputMessageText(formatted, null, true)))
                 if (edited !is TdApi.Error || edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true)) return
             }
-            val sent = sendTdSuspend(TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
-            if (sent is TdApi.Message) {
-                manifestMessageId = sent.id
-                saveLocalManifest()
+            val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
+            if (sent is TdApi.Message && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                synchronized(manifestLock) {
+                    if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                        manifestMessageId = sent.id
+                        saveLocalManifest()
+                    }
+                }
             }
             return
         }
@@ -1453,7 +1562,7 @@ class DriveRepository @Inject constructor(
             true,
             TdApi.FormattedText("$MANIFEST_PREFIX file", emptyArray())
         )
-        val sent = sendTdSuspend(TdApi.SendMessage(chatId, null, null, null, null, content))
+        val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
         if (sent is TdApi.Error) Log.e("DriveRepo", "Manifest file upload failed: ${sent.message}")
     }
 
@@ -3007,6 +3116,7 @@ class DriveRepository @Inject constructor(
         val reportFinished: (Long?) -> Unit = { id ->
             if (finishReported.compareAndSet(false, true)) runCatching { onUploadFinished?.invoke(id) }
         }
+        val uploadSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val cancelSignal = transferRepository.cancelSignal(tempId)
         val baseDir = workDir ?: jobKey?.let { uploadJobStore.jobDir(it) } ?: context.cacheDir
 
@@ -3031,6 +3141,7 @@ class DriveRepository @Inject constructor(
             var permanentFailure = false
             var tempEncFile: java.io.File? = null
             var tempStageFile: java.io.File? = null
+            var tempThumbFile: java.io.File? = null
             fun checkCancel() {
                 if (cancelSignal.isCompleted) throw UploadCancelled()
             }
@@ -3045,15 +3156,16 @@ class DriveRepository @Inject constructor(
                 permanentFailure = true
                 return@enqueueTransfer
             }
+            val safeDiskName = com.awd.teledrive.core.utils.SafeFileName.of(originalFileName)
             val resolvedOrigTs = if (originalTimestampMillis > 0L) originalTimestampMillis else FileUtils.extractOriginalTimestampMillis(sourceDiskFile)
             checkCancel()
             // A copy with the exact name only when it fits; otherwise the file is sent as it is.
-            if (!isSecure && !deleteSourceAfter && sourceDiskFile.name != originalFileName &&
+            if (!isSecure && !deleteSourceAfter && sourceDiskFile.name != safeDiskName &&
                 FileUtils.freeBytes(baseDir) > sourceDiskFile.length() + FileUtils.SPACE_RESERVE
             ) {
                 try {
                     val exactNameDir = java.io.File(baseDir, "exact_${System.nanoTime()}").apply { mkdirs() }
-                    val exactFile = java.io.File(exactNameDir, originalFileName)
+                    val exactFile = java.io.File(exactNameDir, safeDiskName)
                     sourceDiskFile.copyTo(exactFile, overwrite = true)
                     exactFile.setLastModified(resolvedOrigTs)
                     tempStageFile = exactFile
@@ -3070,7 +3182,7 @@ class DriveRepository @Inject constructor(
                 FileUtils.requireSpace(originalFile.length() + 1024L * 1024L, baseDir)
                 try {
                     val encDir = java.io.File(baseDir, "enc_${System.nanoTime()}").apply { mkdirs() }
-                    tempEncFile = java.io.File(encDir, originalFileName)
+                    tempEncFile = java.io.File(encDir, safeDiskName)
 
                     // Update status in UI with throttling enabled; cap progress at 0.99f so encryption never looks like 100% upload completion
                     // The account's own key (since 3.12.0), not the old shared password.
@@ -3104,7 +3216,7 @@ class DriveRepository @Inject constructor(
             // Using InputMessageDocument guarantees 100% bit-for-bit original quality, original EXIF/file metadata, and exact filename for Photos, Videos, Audio, Documents, and APKs.
             val mimeType = FileUtils.getMimeType(originalFileName)
             val generatedThumbInfo = if (!isSecure && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
-                generatePreviewThumbnail(filePath, mimeType)
+                generatePreviewThumbnail(filePath, mimeType)?.also { tempThumbFile = java.io.File(it.first) }
             } else null
             val tdInputThumb = generatedThumbInfo?.let { (thumbPath, w, h) ->
                 TdApi.InputThumbnail(TdApi.InputFileLocal(thumbPath), w, h)
@@ -3137,8 +3249,8 @@ class DriveRepository @Inject constructor(
                 var temporaryMessageId = 0L
                 var sentFileId = 0
                 var sendError: TdApi.Error? = null
-                telegramClient.send(TdApi.SendMessage(targetChatId, null, null, null, null, buildContent())) { result ->
-                    if (sendAck.isCompleted) return@send
+                telegramClient.sendToSlot(uploadSlot, TdApi.SendMessage(targetChatId, null, null, null, null, buildContent())) { result ->
+                    if (sendAck.isCompleted) return@sendToSlot
                     if (result is TdApi.Message) {
                         temporaryMessageId = result.id
                         onMessageSent(result.id)
@@ -3151,7 +3263,7 @@ class DriveRepository @Inject constructor(
                             else -> null
                         }
                         sentFileId = file?.id ?: 0
-                        transferRepository.registerActiveSend(tempId, TransferRepository.ActiveSend(targetChatId, result.id, sentFileId))
+                        transferRepository.registerActiveSend(tempId, TransferRepository.ActiveSend(targetChatId, result.id, sentFileId, uploadSlot))
 
                         if (resolvedVfId != "0") {
                             synchronized(manifestLock) {
@@ -3340,6 +3452,9 @@ class DriveRepository @Inject constructor(
                         tempStageFile?.let { f ->
                             f.delete()
                             f.parentFile?.takeIf { it.name.startsWith("exact_") }?.delete()
+                        }
+                        if (finishedMessageId == null) {
+                            tempThumbFile?.delete()
                         }
                         // Cleanup split part if requested
                         if (deleteSourceAfter && (finishedMessageId != null || !keepSourceOnFailure)) {
@@ -3650,24 +3765,46 @@ class DriveRepository @Inject constructor(
         val headFile = tdFileOf(head)
         val roughTotal = (split?.let { currentManifest.splitFileMasters[it.groupId]?.totalSize?.takeIf { s -> s > 0L } })
             ?: ((headFile?.let { if (it.expectedSize > 0L) it.expectedSize else it.size } ?: 0L) * (split?.totalParts ?: 1))
-        transferRepository.enqueueTransfer(0, key, fileName, true, roughTotal, localPath = null) {
+        val cancelSignal = transferRepository.cancelSignal(key)
+        transferRepository.enqueueTransfer(
+            fileId = 0,
+            remoteUniqueId = key,
+            fileName = fileName,
+            isDownload = true,
+            totalSize = roughTotal,
+            localPath = null,
+            onDropped = { transferRepository.releaseUpload(key) }
+        ) {
+            var cancelled = false
             val reason = try {
-                downloadSpecialFile(slot, chatId, head, split, encrypted, fileName, createdAt, key)
+                if (cancelSignal.isCompleted) throw UploadCancelled()
+                downloadSpecialFile(slot, chatId, head, split, encrypted, fileName, createdAt, key, cancelSignal)
+            } catch (_: UploadCancelled) {
+                cancelled = true
+                null
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("DriveRepo", "Download of $fileName failed", e)
                 e.message ?: "error"
+            } finally {
+                transferRepository.releaseUpload(key)
             }
-            if (reason == null) {
-                transferRepository.updateTransferManual(key, 1f, TransferRepository.Status.COMPLETED)
-                kotlinx.coroutines.withContext(Dispatchers.Main) {
-                    Toast.makeText(context, R.string.save_success, Toast.LENGTH_SHORT).show()
+            when {
+                cancelled -> {
+                    transferRepository.updateTransferManual(key, 0f, TransferRepository.Status.CANCELLED)
                 }
-            } else {
-                transferRepository.updateTransferManual(key, 0f, TransferRepository.Status.FAILED + ": " + reason)
-                kotlinx.coroutines.withContext(Dispatchers.Main) {
-                    Toast.makeText(context, context.getString(R.string.save_file_error) + ": " + reason, Toast.LENGTH_LONG).show()
+                reason == null -> {
+                    transferRepository.updateTransferManual(key, 1f, TransferRepository.Status.COMPLETED)
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        Toast.makeText(context, R.string.save_success, Toast.LENGTH_SHORT).show()
+                    }
+                }
+                else -> {
+                    transferRepository.updateTransferManual(key, 0f, TransferRepository.Status.FAILED + ": " + reason)
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        Toast.makeText(context, context.getString(R.string.save_file_error) + ": " + reason, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -3676,8 +3813,10 @@ class DriveRepository @Inject constructor(
     /** Returns null when the file was saved, otherwise the reason it was not. */
     private suspend fun downloadSpecialFile(
         slot: String, chatId: Long, head: TdApi.Message, split: SplitMetadata?, encrypted: Boolean,
-        fileName: String, createdAt: Long, key: String
+        fileName: String, createdAt: Long, key: String,
+        cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     ): String? {
+        if (cancelSignal?.isCompleted == true) throw UploadCancelled()
         val parts: List<TdApi.Message> = if (split != null) {
             splitPartsInOrder(slot, chatId, split.groupId, split.totalParts)
                 ?: return context.getString(R.string.download_parts_missing)
@@ -3693,7 +3832,7 @@ class DriveRepository @Inject constructor(
         var failure: String? = null
         val saved = transferRepository.saveToPublicDownloadsFrom(fileName, createdAt) { output ->
             try {
-                val written = writeJoinedParts(slot, chatId, parts, sizes, encrypted, split != null, output) { p ->
+                val written = writeJoinedParts(slot, chatId, parts, sizes, encrypted, split != null, output, key, cancelSignal) { p ->
                     transferRepository.updateTransferManual(key, p.coerceIn(0f, 0.99f), TransferRepository.Status.DOWNLOADING, throttled = true)
                 }
                 if (expectedPlain != null && written != expectedPlain) {
@@ -3704,6 +3843,7 @@ class DriveRepository @Inject constructor(
                 throw e
             }
         }
+        if (cancelSignal?.isCompleted == true) throw UploadCancelled()
         return if (saved) null else (failure ?: context.getString(R.string.save_file_error))
     }
 
@@ -3724,21 +3864,26 @@ class DriveRepository @Inject constructor(
      */
     private suspend fun writeJoinedParts(
         slot: String, chatId: Long, parts: List<TdApi.Message>, sizes: List<Long>, encrypted: Boolean,
-        dropFromCache: Boolean, output: java.io.OutputStream, onProgress: (Float) -> Unit
+        dropFromCache: Boolean, output: java.io.OutputStream,
+        transferKey: String? = null,
+        cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+        onProgress: (Float) -> Unit
     ): Long {
         val cipherTotal = sizes.sum().coerceAtLeast(1L)
         var written = 0L
         var cipherDone = 0L
         for ((index, part) in parts.withIndex()) {
+            if (cancelSignal?.isCompleted == true) throw UploadCancelled()
             if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) throw java.io.IOException("Account changed")
             val fresh = (withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) { sendForAccount(slot, TdApi.GetMessage(chatId, part.id)) } as? TdApi.Message)
                 ?.let { tdFileOf(it) } ?: throw java.io.IOException(context.getString(R.string.download_parts_missing))
             val fileId = fresh.id
             userRequestedFileIds.add(fileId)
             val doneBefore = cipherDone
-            val path = downloadPartWithRetry(slot, fileId) { downloaded ->
+            val path = downloadPartWithRetry(slot, fileId, transferKey, cancelSignal) { downloaded ->
                 onProgress(((doneBefore + downloaded).toFloat() / cipherTotal))
             }
+            if (cancelSignal?.isCompleted == true) throw UploadCancelled()
             val partOnDisk = java.io.File(path)
             if (encrypted) {
                 val plain = java.io.File.createTempFile("export-", ".tmp", context.cacheDir)
@@ -3765,14 +3910,22 @@ class DriveRepository @Inject constructor(
     }
 
     /** Downloads one Telegram file completely and returns its path; restarts a download that stalls. */
-    private suspend fun downloadPartWithRetry(slot: String, fileId: Int, onBytes: (Long) -> Unit): String {
+    private suspend fun downloadPartWithRetry(
+        slot: String,
+        fileId: Int,
+        transferKey: String? = null,
+        cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+        onBytes: (Long) -> Unit
+    ): String {
         var lastError: String? = null
         repeat(PART_DOWNLOAD_TRIES) { attempt ->
+            if (cancelSignal?.isCompleted == true) throw UploadCancelled()
             var lastMoveAt = System.currentTimeMillis()
             var lastBytes = -1L
+            transferKey?.let { transferRepository.registerActiveDownload(it, slot, fileId) }
             val progressJob = scope.launch {
-                telegramClient.fileUpdates.collect { u ->
-                    if (u.file.id == fileId) {
+                telegramClient.allSlotFileUpdates.collect { (s, u) ->
+                    if (s == slot && u.file.id == fileId) {
                         val b = u.file.local.downloadedSize
                         if (b != lastBytes) {
                             lastBytes = b
@@ -3786,18 +3939,35 @@ class DriveRepository @Inject constructor(
                 kotlinx.coroutines.coroutineScope {
                     val d = async { sendForAccount(slot, TdApi.DownloadFile(fileId, 16, 0, 0, true)) }
                     var stalled = false
+                    var cancelled = false
                     while (d.isActive) {
-                        kotlinx.coroutines.delay(5_000L)
+                        if (cancelSignal?.isCompleted == true) {
+                            cancelled = true
+                            d.cancel()
+                            break
+                        }
+                        kotlinx.coroutines.delay(500L)
+                        if (cancelSignal?.isCompleted == true) {
+                            cancelled = true
+                            d.cancel()
+                            break
+                        }
                         if (d.isActive && System.currentTimeMillis() - lastMoveAt > PART_STALL_MS) {
                             stalled = true
                             d.cancel()
                         }
                     }
+                    if (cancelled) {
+                        telegramClient.sendToSlot(slot, TdApi.CancelDownloadFile(fileId, false)) {}
+                        throw UploadCancelled()
+                    }
                     if (stalled) null else d.await()
                 }
             } finally {
                 progressJob.cancel()
+                transferKey?.let { transferRepository.clearActiveDownload(it) }
             }
+            if (cancelSignal?.isCompleted == true) throw UploadCancelled()
             val file = result as? TdApi.File
             val path = file?.takeIf { it.local.isDownloadingCompleted }?.local?.path
             if (!path.isNullOrEmpty() && java.io.File(path).isFile) return path
@@ -3832,7 +4002,7 @@ class DriveRepository @Inject constructor(
         val tmp = File(dir, target.name + ".part")
         try {
             val written = java.io.FileOutputStream(tmp).use { out ->
-                writeJoinedParts(slot, file.parentChatId, parts, sizes, file.isEncrypted, true, out, onProgress)
+                writeJoinedParts(slot, file.parentChatId, parts, sizes, file.isEncrypted, true, out, onProgress = onProgress)
             }
             if (expected != null && written != expected) {
                 throw java.io.IOException(context.getString(R.string.split_size_mismatch, written, expected))
@@ -4380,6 +4550,7 @@ class DriveRepository @Inject constructor(
                     if (failedMessageSends.remove(action.messageId) == true) deferred.complete(null)
                     val fileId = (withTimeoutOrNull(20_000L) { sendForAccount(job.slot, TdApi.GetMessage(job.chatId, action.messageId)) } as? TdApi.Message)
                         ?.let { m -> (m.content as? TdApi.MessageDocument)?.document?.document?.id ?: (m.content as? TdApi.MessageVideo)?.video?.video?.id } ?: 0
+                    transferRepository.registerActiveSend(rowKey, TransferRepository.ActiveSend(job.chatId, action.messageId, fileId, job.slot))
                     val signal = transferRepository.cancelSignal(rowKey)
                     when (awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal)) {
                         is SendOutcome.Sent -> {
@@ -4405,6 +4576,7 @@ class DriveRepository @Inject constructor(
                     Log.e("DriveRepo", "Waiting for upload ${job.key} failed", e)
                     runningUploadJobs.remove(job.key)
                 } finally {
+                    transferRepository.clearActiveSend(rowKey)
                     transferRepository.releaseService(rowKey)
                     transferRepository.releaseUpload(rowKey)
                 }
@@ -4414,15 +4586,15 @@ class DriveRepository @Inject constructor(
 
     /**
      * The messages of an interrupted upload that Telegram has (sent, still sending, failed), found
-     * by their caption and time in this phone's copy of the chat. Null when Telegram did not answer.
+     * by their caption and time in the chat. Null when Telegram did not answer.
      */
     private suspend fun findUploadCopies(job: UploadJob): List<SentCopy>? {
         val caption = job.sentCaption ?: return emptyList() // never sent
-        val since = (maxOf(job.sentAt, job.createdAt) / 1000L) - 120L
+        val since = (maxOf(job.sentAt, job.createdAt) / 1000L) - 3600L
         val out = ArrayList<SentCopy>()
         var from = 0L
         for (page in 0 until 5) {
-            val res = withTimeoutOrNull(30_000L) { sendForAccount(job.slot, TdApi.GetChatHistory(job.chatId, from, 0, 100, true)) }
+            val res = withTimeoutOrNull(30_000L) { sendForAccount(job.slot, TdApi.GetChatHistory(job.chatId, from, 0, 100, false)) }
                 as? TdApi.Messages ?: return if (page == 0) null else out
             val msgs = res.messages.orEmpty().filterNotNull()
             if (msgs.isEmpty()) break
@@ -4920,9 +5092,10 @@ class DriveRepository @Inject constructor(
         return try {
             val src = File(sourcePath)
             if (!src.exists()) return null
+            val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
             val entity = driveDao.getItemById(messageId, chatId)
-            val safeName = (entity?.name ?: src.name).replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val offlineDir = File(context.filesDir, "offline_files").apply { mkdirs() }
+            val safeName = com.awd.teledrive.core.utils.SafeFileName.of(entity?.name ?: src.name)
+            val offlineDir = File(context.filesDir, "offline_files/$slot").apply { mkdirs() }
             val destFile = File(offlineDir, "off_${chatId}_${messageId}_$safeName")
             src.copyTo(destFile, overwrite = true)
             driveDao.updateOfflineState(messageId, chatId, true, destFile.absolutePath)
@@ -4934,6 +5107,7 @@ class DriveRepository @Inject constructor(
     }
 
     private fun makeSplitOffline(file: DriveItem.File) {
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         scope.launch(Dispatchers.IO) {
             val key = "offline_join_${file.parentChatId}_${file.id}"
             transferRepository.addTransfer(0, key, file.name, true, file.size, status = TransferRepository.Status.DOWNLOADING)
@@ -4941,7 +5115,11 @@ class DriveRepository @Inject constructor(
                 val joined = joinSplitToCache(file) { p ->
                     transferRepository.updateTransferManual(key, p.coerceIn(0f, 0.99f), TransferRepository.Status.DOWNLOADING, throttled = true)
                 }
-                val offlineDir = File(context.filesDir, "offline_files").apply { mkdirs() }
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
+                    joined.delete()
+                    return@launch
+                }
+                val offlineDir = File(context.filesDir, "offline_files/$slot").apply { mkdirs() }
                 val safeName = com.awd.teledrive.core.utils.SafeFileName.of(file.name)
                 val dest = File(offlineDir, "off_${file.parentChatId}_${file.id}_$safeName")
                 dest.delete()
@@ -4950,7 +5128,7 @@ class DriveRepository @Inject constructor(
                     joined.copyTo(dest, overwrite = true)
                     joined.delete()
                 }
-                driveDao.updateOfflineState(file.id, file.parentChatId, true, dest.absolutePath)
+                accountDatabaseManager.getDatabase(slot).driveDao().updateOfflineState(file.id, file.parentChatId, true, dest.absolutePath)
                 transferRepository.updateTransferManual(key, 1f, TransferRepository.Status.COMPLETED)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -5034,7 +5212,7 @@ class DriveRepository @Inject constructor(
      * trash, so the app never shows something as gone that is still in the cloud.
      */
     fun permanentlyDeleteItems(items: List<DriveItem>, slot: String = accountDatabaseManager.activeSlotId.value) {
-        scope.launch(Dispatchers.Main.immediate) {
+        scope.launch(Dispatchers.IO) {
             val driveDao = accountDatabaseManager.getDatabase(slot).driveDao()
             if (accountDatabaseManager.activeSlotId.value != slot) return@launch
             var failed = 0
@@ -5202,7 +5380,10 @@ class DriveRepository @Inject constructor(
             )
 
             if (metadataIdsToDelete.isNotEmpty() && savedMessagesChatId != 0L) {
-                telegramClient.sendToSlot(slot, TdApi.DeleteMessages(savedMessagesChatId, metadataIdsToDelete.toLongArray(), true)) {}
+                val chatId = savedMessagesChatId
+                metadataIdsToDelete.distinct().chunked(100).forEach { chunk ->
+                    telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+                }
             }
         }
         updateItemMarks { m ->
@@ -5258,7 +5439,10 @@ class DriveRepository @Inject constructor(
         }
         
         if (metadataIdsToDelete.isNotEmpty() && savedMessagesChatId != 0L) {
-            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(savedMessagesChatId, metadataIdsToDelete.toLongArray(), true)) {}
+            val chatId = savedMessagesChatId
+            metadataIdsToDelete.distinct().chunked(100).forEach { chunk ->
+                telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+            }
         }
 
         // 3. Update manifest in-memory (atomically update local maps first)
@@ -5376,21 +5560,26 @@ class DriveRepository @Inject constructor(
         existingCaption: String,
         fileName: String,
         targetVirtualFolderId: String,
-        isEncrypted: Boolean
+        isEncrypted: Boolean,
+        originalTimestamp: Long = 0L
     ): String {
         val splitMatch = Regex("\\[TD_SPLIT\\|.*?\\]").find(existingCaption)?.value
+        val otimeMatch = Regex("\\[OTIME:\\d+\\]").find(existingCaption)?.value
+            ?: if (originalTimestamp > 0L) "[OTIME:$originalTimestamp]" else null
         val vfTag = if (targetVirtualFolderId != "0" && targetVirtualFolderId.isNotBlank()) "[VF:$targetVirtualFolderId]" else ""
         val encTag = if (isEncrypted) "[ENC]" else ""
         return if (splitMatch != null) {
             buildString {
                 append(splitMatch)
                 if (vfTag.isNotEmpty()) append(vfTag)
+                if (otimeMatch != null) append(" ").append(otimeMatch)
                 if (encTag.isNotEmpty()) append(" ").append(encTag)
             }.trim()
         } else {
             buildString {
                 append(fileName)
                 if (vfTag.isNotEmpty()) append(" ").append(vfTag)
+                if (otimeMatch != null) append(" ").append(otimeMatch)
                 if (encTag.isNotEmpty()) append(" ").append(encTag)
             }.trim()
         }
@@ -5403,15 +5592,20 @@ class DriveRepository @Inject constructor(
         onComplete: (Int) -> Unit = {}
     ) {
         scope.launch {
+            val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            val slotSavedChatId = savedMessagesChatId
+            val slotDao = accountDatabaseManager.getDatabase(slot).driveDao()
+            fun isSameAccount(): Boolean = accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
+
             val destChatId = when {
-                destination.isRoot -> savedMessagesChatId
+                destination.isRoot -> slotSavedChatId
                 destination.isVirtual -> {
                     val resolved = resolveTargetChatForVirtualParent(destination.targetVirtualId)
                     if (resolved != 0L) resolved
                     else if (destination.targetChatId != 0L) destination.targetChatId
-                    else savedMessagesChatId
+                    else slotSavedChatId
                 }
-                else -> if (destination.targetChatId == 0L) savedMessagesChatId else destination.targetChatId
+                else -> if (destination.targetChatId == 0L) slotSavedChatId else destination.targetChatId
             }
             val destVirtualId = when {
                 destination.isRoot -> "0"
@@ -5427,10 +5621,10 @@ class DriveRepository @Inject constructor(
             var processedCount = 0
             // Items that were not moved/copied safely (nothing was deleted for them).
             var notDoneCount = 0
-            val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
 
             for (file in files) {
-                val fromChatId = if (file.parentChatId == 0L) savedMessagesChatId else file.parentChatId
+                if (!isSameAccount()) break
+                val fromChatId = if (file.parentChatId == 0L) slotSavedChatId else file.parentChatId
                 val fromVirtualId = file.virtualParentId ?: "0"
 
                 if (!isCopy && fromChatId == destChatId && fromVirtualId == destVirtualId) {
@@ -5439,12 +5633,14 @@ class DriveRepository @Inject constructor(
 
                 // Case 1: Move within the same chat (e.g., Saved Messages Root <-> Virtual Folder or Virtual Folder A <-> Virtual Folder B)
                 if (!isCopy && fromChatId == destChatId) {
-                    driveDao.updateVirtualParentInChat(file.id, fromChatId, destVirtualId)
+                    slotDao.updateVirtualParentInChat(file.id, fromChatId, destVirtualId)
                     saveLocalFileRename(file.id, fromChatId, file.name)
                     saveLocalFileVirtualParent(file.id, fromChatId, destVirtualId)
+                    if (file.createdAt > 0L) saveLocalFileOriginalTime(file.id, fromChatId, file.createdAt)
 
                     var oldMetaMsgIdToDelete: Long? = null
                     synchronized(manifestLock) {
+                        if (!isSameAccount()) return@launch
                         val updatedMappings = currentManifest.fileMappings.toMutableMap()
                         updatedMappings[file.id.toString()] = destVirtualId
                         val updatedFileMetaIds = currentManifest.fileMetadataIds.toMutableMap()
@@ -5461,16 +5657,16 @@ class DriveRepository @Inject constructor(
                         val key = fileMarkKey(fromChatId, file.id)
                         m[key] = ItemMarksLogic.placed(m[key], destVirtualId, movedAt)
                     }
-                    if (oldMetaMsgIdToDelete != null && oldMetaMsgIdToDelete != 0L && savedMessagesChatId != 0L) {
-                        telegramClient.send(TdApi.DeleteMessages(savedMessagesChatId, longArrayOf(oldMetaMsgIdToDelete!!), true)) {}
+                    if (oldMetaMsgIdToDelete != null && oldMetaMsgIdToDelete != 0L && slotSavedChatId != 0L) {
+                        telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotSavedChatId, longArrayOf(oldMetaMsgIdToDelete!!), true)) {}
                     }
-                    if (fromChatId == savedMessagesChatId && savedMessagesChatId != 0L && file.splitGroupId == null) {
-                        sendFileMetadata(file.id, file.name, destVirtualId, file.isEncrypted)
+                    if (fromChatId == slotSavedChatId && slotSavedChatId != 0L && file.splitGroupId == null) {
+                        sendFileMetadata(file.id, file.name, destVirtualId, file.isEncrypted, file.createdAt)
                     }
-                    saveCloudManifest()
+                    if (isSameAccount()) saveCloudManifest()
 
-                    // Update caption on Telegram server so [VF:...] tag is permanently updated
-                    val msgObj = sendTdSuspend(TdApi.GetMessage(fromChatId, file.id))
+                    // Update caption on Telegram server so [VF:...] and [OTIME:...] tags are permanently preserved
+                    val msgObj = sendForAccount(slot, TdApi.GetMessage(fromChatId, file.id))
                     if (msgObj is TdApi.Message) {
                         val existingCaption = when (val c = msgObj.content) {
                             is TdApi.MessageDocument -> c.caption.text
@@ -5480,8 +5676,9 @@ class DriveRepository @Inject constructor(
                             is TdApi.MessageAnimation -> c.caption.text
                             else -> ""
                         }
-                        val updatedCaption = buildTargetCaption(existingCaption, file.name, destVirtualId, file.isEncrypted)
-                        sendTdSuspend(
+                        val updatedCaption = buildTargetCaption(existingCaption, file.name, destVirtualId, file.isEncrypted, file.createdAt)
+                        sendForAccount(
+                            slot,
                             TdApi.EditMessageCaption(
                                 fromChatId,
                                 file.id,
@@ -5503,7 +5700,8 @@ class DriveRepository @Inject constructor(
                     continue
                 }
                 val effectiveDestVfId = destVirtualId
-                val srcMsgObj = sendTdSuspend(TdApi.GetMessage(fromChatId, file.id)) as? TdApi.Message
+                val srcMsgObj = sendForAccount(slot, TdApi.GetMessage(fromChatId, file.id)) as? TdApi.Message
+                if (!isSameAccount()) break
                 val existingCaption = when (val c = srcMsgObj?.content) {
                     is TdApi.MessageDocument -> c.caption.text
                     is TdApi.MessagePhoto -> c.caption.text
@@ -5512,7 +5710,7 @@ class DriveRepository @Inject constructor(
                     is TdApi.MessageAnimation -> c.caption.text
                     else -> ""
                 }
-                val targetCaption = buildTargetCaption(existingCaption, file.name, effectiveDestVfId, file.isEncrypted)
+                val targetCaption = buildTargetCaption(existingCaption, file.name, effectiveDestVfId, file.isEncrypted, file.createdAt)
                 val formattedCaption = TdApi.FormattedText(targetCaption, emptyArray())
 
                 // Note: TDLib strictly forbids InputFileRemote/InputFileId inside InputThumbnail and forbids
@@ -5565,7 +5763,7 @@ class DriveRepository @Inject constructor(
                 var initialSentMsg: TdApi.Message? = null
 
                 if (inputContent != null) {
-                    val sendRes = sendTdSuspend(TdApi.SendMessage(destChatId, null, null, null, null, inputContent))
+                    val sendRes = sendForAccount(slot, TdApi.SendMessage(destChatId, null, null, null, null, inputContent))
                     if (sendRes is TdApi.Message) {
                         initialSentMsg = sendRes
                     }
@@ -5575,11 +5773,13 @@ class DriveRepository @Inject constructor(
                     usedForwardFallback = true
                     val options = TdApi.MessageSendOptions(null, false, false, false, false, 0L, false, null, 0L, 0, false)
                     // Pass removeCaption = true so the old source folder's [VF:...] tag is stripped immediately
-                    val fwdRes = sendTdSuspend(TdApi.ForwardMessages(destChatId, null, fromChatId, longArrayOf(file.id), options, true, true))
+                    val fwdRes = sendForAccount(slot, TdApi.ForwardMessages(destChatId, null, fromChatId, longArrayOf(file.id), options, true, true))
                     if (fwdRes is TdApi.Messages && fwdRes.messages.isNotEmpty()) {
                         initialSentMsg = fwdRes.messages.firstOrNull()
                     }
                 }
+
+                if (!isSameAccount()) break
 
                 if (initialSentMsg != null) {
                     val tempMsg = initialSentMsg
@@ -5589,25 +5789,29 @@ class DriveRepository @Inject constructor(
                         isEncrypted = file.isEncrypted,
                         thumbnailPath = file.thumbnailPath,
                         localPath = file.localPath,
-                        handledByCaller = true
+                        handledByCaller = true,
+                        originalTimestamp = file.createdAt
                     )
                     pendingSendMetaMap[tempMsg.id] = sendMeta
                     recentlyCreatedMessageIds[tempMsg.id] = System.currentTimeMillis()
                     saveLocalFileRename(tempMsg.id, destChatId, file.name)
                     saveLocalFileVirtualParent(tempMsg.id, destChatId, effectiveDestVfId)
+                    if (file.createdAt > 0L) saveLocalFileOriginalTime(tempMsg.id, destChatId, file.createdAt)
 
                     val sendDeferred = if (tempMsg.sendingState != null) {
                         pendingMessageSends.getOrPut(tempMsg.id) { kotlinx.coroutines.CompletableDeferred() }
                     } else null
 
                     synchronized(manifestLock) {
-                        val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                        updatedMappings[tempMsg.id.toString()] = effectiveDestVfId
-                        currentManifest = currentManifest.copy(
-                            fileMappings = updatedMappings,
-                            updatedAt = System.currentTimeMillis() / 1000
-                        )
-                        saveLocalManifest()
+                        if (isSameAccount()) {
+                            val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                            updatedMappings[tempMsg.id.toString()] = effectiveDestVfId
+                            currentManifest = currentManifest.copy(
+                                fileMappings = updatedMappings,
+                                updatedAt = System.currentTimeMillis() / 1000
+                            )
+                            saveLocalManifest()
+                        }
                     }
 
                     // Insert provisional entity immediately so destination folder shows the file right away
@@ -5615,11 +5819,12 @@ class DriveRepository @Inject constructor(
                         name = file.name,
                         virtualParentId = effectiveDestVfId,
                         isEncrypted = file.isEncrypted,
+                        createdAt = if (file.createdAt > 0L) file.createdAt else tempMsg.date.toLong() * 1000L,
                         thumbnailPath = file.thumbnailPath,
                         localPath = file.localPath
                     )
                     if (provisional != null) {
-                        driveDao.insertItemsPreservingStarred(listOf(provisional))
+                        slotDao.insertItemsPreservingStarred(listOf(provisional))
                     }
 
                     // Wait for Telegram's own answer: the source is only ever deleted once the new
@@ -5641,22 +5846,26 @@ class DriveRepository @Inject constructor(
                         tempMsg
                     }
 
+                    if (!isSameAccount()) break
+
                     if (confirmedMsg == null) {
                         notDoneCount++
                         if (!sendTimedOut) {
                             // The send failed: take back the provisional entry; the original stays.
                             pendingMessageSends.remove(tempMsg.id)
                             pendingSendMetaMap.remove(tempMsg.id)
-                            driveDao.deleteItemCompletely(tempMsg.id, destChatId)
+                            slotDao.deleteItemCompletely(tempMsg.id, destChatId)
                             synchronized(manifestLock) {
-                                val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                                if (updatedMappings.remove(tempMsg.id.toString()) != null) {
-                                    currentManifest = currentManifest.copy(fileMappings = updatedMappings)
-                                    saveLocalManifest()
+                                if (isSameAccount()) {
+                                    val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                                    if (updatedMappings.remove(tempMsg.id.toString()) != null) {
+                                        currentManifest = currentManifest.copy(fileMappings = updatedMappings)
+                                        saveLocalManifest()
+                                    }
                                 }
                             }
                             // A failed send stays as a local "not sent" message; remove it.
-                            telegramClient.send(TdApi.DeleteMessages(destChatId, longArrayOf(tempMsg.id), true)) {}
+                            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(destChatId, longArrayOf(tempMsg.id), true)) {}
                         }
                         // Still sending after the wait: it may arrive later (then the file is in both
                         // places, never in none). The original is not deleted.
@@ -5667,22 +5876,26 @@ class DriveRepository @Inject constructor(
                     recentlyCreatedMessageIds[confirmedMsg.id] = System.currentTimeMillis()
                     saveLocalFileRename(confirmedMsg.id, destChatId, file.name)
                     saveLocalFileVirtualParent(confirmedMsg.id, destChatId, effectiveDestVfId)
+                    if (file.createdAt > 0L) saveLocalFileOriginalTime(confirmedMsg.id, destChatId, file.createdAt)
 
                     synchronized(manifestLock) {
-                        val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                        if (tempMsg.id != confirmedMsg.id) {
-                            updatedMappings.remove(tempMsg.id.toString())
+                        if (isSameAccount()) {
+                            val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                            if (tempMsg.id != confirmedMsg.id) {
+                                updatedMappings.remove(tempMsg.id.toString())
+                            }
+                            updatedMappings[confirmedMsg.id.toString()] = effectiveDestVfId
+                            currentManifest = currentManifest.copy(
+                                fileMappings = updatedMappings,
+                                updatedAt = System.currentTimeMillis() / 1000
+                            )
+                            saveLocalManifest()
                         }
-                        updatedMappings[confirmedMsg.id.toString()] = effectiveDestVfId
-                        currentManifest = currentManifest.copy(
-                            fileMappings = updatedMappings,
-                            updatedAt = System.currentTimeMillis() / 1000
-                        )
-                        saveLocalManifest()
                     }
 
                     if (usedForwardFallback && confirmedMsg.sendingState == null) {
-                        sendTdSuspend(
+                        sendForAccount(
+                            slot,
                             TdApi.EditMessageCaption(
                                 destChatId,
                                 confirmedMsg.id,
@@ -5694,23 +5907,24 @@ class DriveRepository @Inject constructor(
                     }
 
                     if (tempMsg.id != confirmedMsg.id) {
-                        driveDao.deleteItemCompletely(tempMsg.id, destChatId)
+                        slotDao.deleteItemCompletely(tempMsg.id, destChatId)
                     }
 
                     val finalEntity = mapMessageToEntity(destChatId, confirmedMsg)?.copy(
                         name = file.name,
                         virtualParentId = effectiveDestVfId,
                         isEncrypted = file.isEncrypted,
+                        createdAt = if (file.createdAt > 0L) file.createdAt else confirmedMsg.date.toLong() * 1000L,
                         thumbnailPath = file.thumbnailPath,
                         localPath = file.localPath
                     )
                     if (finalEntity != null) {
-                        driveDao.insertItemsPreservingStarred(listOf(finalEntity))
+                        slotDao.insertItemsPreservingStarred(listOf(finalEntity))
                     }
 
-                    if ((destChatId == savedMessagesChatId || effectiveDestVfId != "0") && savedMessagesChatId != 0L) {
-                        if (destChatId == savedMessagesChatId && confirmedMsg.sendingState == null) {
-                            sendFileMetadata(confirmedMsg.id, file.name, effectiveDestVfId, file.isEncrypted)
+                    if ((destChatId == slotSavedChatId || effectiveDestVfId != "0") && slotSavedChatId != 0L && isSameAccount()) {
+                        if (destChatId == slotSavedChatId && confirmedMsg.sendingState == null) {
+                            sendFileMetadata(confirmedMsg.id, file.name, effectiveDestVfId, file.isEncrypted, file.createdAt)
                         }
                         saveCloudManifest()
                     }
@@ -5723,23 +5937,25 @@ class DriveRepository @Inject constructor(
                         continue
                     }
                     if (!isCopy) {
-                        driveDao.deleteItemCompletely(file.id, fromChatId)
-                        if (fromChatId == savedMessagesChatId && savedMessagesChatId != 0L) {
+                        slotDao.deleteItemCompletely(file.id, fromChatId)
+                        if (fromChatId == slotSavedChatId && slotSavedChatId != 0L && isSameAccount()) {
                             var oldMetaId: Long? = null
                             synchronized(manifestLock) {
-                                val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                                updatedMappings.remove(file.id.toString())
-                                val updatedMetaIds = currentManifest.fileMetadataIds.toMutableMap()
-                                oldMetaId = updatedMetaIds.remove(file.id.toString())
-                                currentManifest = currentManifest.copy(
-                                    fileMappings = updatedMappings,
-                                    fileMetadataIds = updatedMetaIds,
-                                    updatedAt = System.currentTimeMillis() / 1000
-                                )
-                                saveLocalManifest()
+                                if (isSameAccount()) {
+                                    val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                                    updatedMappings.remove(file.id.toString())
+                                    val updatedMetaIds = currentManifest.fileMetadataIds.toMutableMap()
+                                    oldMetaId = updatedMetaIds.remove(file.id.toString())
+                                    currentManifest = currentManifest.copy(
+                                        fileMappings = updatedMappings,
+                                        fileMetadataIds = updatedMetaIds,
+                                        updatedAt = System.currentTimeMillis() / 1000
+                                    )
+                                    saveLocalManifest()
+                                }
                             }
                             if (oldMetaId != null && oldMetaId != 0L) {
-                                telegramClient.send(TdApi.DeleteMessages(savedMessagesChatId, longArrayOf(oldMetaId!!), true)) {}
+                                telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotSavedChatId, longArrayOf(oldMetaId!!), true)) {}
                             }
                             saveCloudManifest()
                         }
@@ -6571,7 +6787,7 @@ class DriveRepository @Inject constructor(
             var finalCaption = captionStr
             if (isSecure) {
                 val encDir = File(context.cacheDir, "enc_${System.nanoTime()}").apply { mkdirs() }
-                tempEncFile = File(encDir, localFile.name)
+                tempEncFile = File(encDir, com.awd.teledrive.core.utils.SafeFileName.of(localFile.name))
                 driveKeyRing.encryptFile(localFile, tempEncFile!!) { }
                 finalPath = tempEncFile!!.absolutePath
                 finalCaption = "$captionStr [ENC]"

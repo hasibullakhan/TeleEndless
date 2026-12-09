@@ -3,6 +3,16 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.15.1-beta (2026-12-09)
+
+**Backend stability, security, multi-account isolation & transfer fixes (test version)**
+- **Crash & background service reliability:** Fixed Android 12+ foreground service crash on rapid transfer batches, prevented killing active transfer batches during the grace window, and stopped competing TDLib client races during logout or account switching.
+- **Multi-account isolation:** Properly cleared pending manifest saves, caches, and offline storage paths per account slot; moving/copying files and saving manifests now stay strictly bound to the active account; removing an account also cleans up its biometric keys, offline files, and temporary caches.
+- **Vault & security hardening:** Upgraded fallback password hashing to 100,000-round PBKDF2 with constant-time verification, prevented sensitive secrets from falling back to unencrypted preferences, fixed app-lock fail-closed behavior, switched Vault auto-lock and lockout timers to monotonic uptime, wiped cloned Vault keys after file operations, and offloaded intruder photo processing off the main thread.
+- **Uploads, downloads & cancellation:** Fixed cancel actions for split/encrypted downloads and resumed uploads, tracked file updates across all live account slots, fixed SAF custom download folder cleanup and duplicate extensions, fixed video preview range alignment, and improved upload resume deduplication.
+- **Gallery, Share & metadata fixes:** Kept Gallery background content triggers reliably armed, supported per-media-type presence checks on Android 13+, fixed admin list crashes and private-chat forwarding in Share, preserved original timestamps (`OTIME`) on move/copy, supported large manual cloud backups as files, and enabled beta-to-beta update checks.
+- **Performance & storage cleanup:** Added joined-cache and upload-thumbnail cache trimming, batched large Telegram message deletions, offloaded storage statistics off TDLib's callback thread, and added network constraints to periodic background refresh.
+
 ## 3.15.0-beta (2026-12-09)
 
 **Uploads that never get lost or stuck (test version)**

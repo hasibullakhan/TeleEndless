@@ -100,15 +100,15 @@ class VaultSession @Inject constructor(
         _windowSecure.value = keys != null && screenOpen && !allowScreenshots
     }
 
-    fun onAppStopped(now: Long = System.currentTimeMillis()) {
+    fun onAppStopped(now: Long = android.os.SystemClock.elapsedRealtime()) {
         if (!holdAutoLock) backgroundedAt = now
     }
 
-    fun onAppStarted(now: Long = System.currentTimeMillis()) {
+    fun onAppStarted(now: Long = android.os.SystemClock.elapsedRealtime()) {
         val since = backgroundedAt
         backgroundedAt = 0L
         if (holdAutoLock || since == 0L) return
-        if (keys != null && now - since >= LOCK_AFTER_MS) lock()
+        if (keys != null && (now < since || now - since >= LOCK_AFTER_MS)) lock()
     }
 
     fun tempDir(): File = File(context.cacheDir, TEMP_DIR).also { it.mkdirs() }

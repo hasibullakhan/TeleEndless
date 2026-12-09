@@ -18,5 +18,6 @@ data class GitHubRelease(
     val body: String = "",
     val html_url: String = "",
     val prerelease: Boolean = false,
+    val draft: Boolean = false,
     val assets: List<GitHubReleaseAsset> = emptyList()
 )

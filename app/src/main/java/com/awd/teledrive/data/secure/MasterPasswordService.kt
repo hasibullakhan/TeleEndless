@@ -63,20 +63,47 @@ class MasterPasswordService @Inject constructor(
         val saltHex = secureSettings.getString(saltKey) ?: return false
         val storedHash = secureSettings.getString(hashKey) ?: return false
         val salt = hexToBytes(saltHex)
-        val hash = hashPassword(password, salt) ?: sha256Fallback(password, salt)
-        val matched = hash == storedHash || secureSettings.getString(rawKey) == password
+        val computedHash = when {
+            storedHash.startsWith("pbkdf2$") -> pbkdf2Fallback(password, salt)
+            storedHash.startsWith("\$argon2") -> hashPassword(password, salt) ?: pbkdf2Fallback(password, salt)
+            else -> legacySha256Fallback(password, salt)
+        }
+        val hashMatched = constantTimeEquals(computedHash, storedHash)
+        val rawStored = secureSettings.getString(rawKey)
+        val rawMatched = rawStored != null && constantTimeEquals(rawStored, password)
+        val matched = hashMatched || rawMatched
         if (matched) {
             secureSettings.saveString(rawKey, password)
         }
         return matched
     }
 
-    private fun sha256Fallback(password: String, salt: ByteArray): String {
+    private fun constantTimeEquals(a: String, b: String): Boolean =
+        java.security.MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+    private fun legacySha256Fallback(password: String, salt: ByteArray): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         digest.update(salt)
         val hashed = digest.digest(password.toByteArray(Charsets.UTF_8))
         return bytesToHex(hashed)
     }
+
+    private fun pbkdf2Fallback(password: String, salt: ByteArray): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        val keyBytes = password.toByteArray(Charsets.UTF_8)
+        mac.init(javax.crypto.spec.SecretKeySpec(if (keyBytes.isEmpty()) ByteArray(1) else keyBytes, "HmacSHA256"))
+        mac.update(salt)
+        mac.update(byteArrayOf(0, 0, 0, 1))
+        var u = mac.doFinal()
+        val result = u.copyOf()
+        for (i in 1 until 100_000) {
+            u = mac.doFinal(u)
+            for (j in result.indices) result[j] = (result[j].toInt() xor u[j].toInt()).toByte()
+        }
+        return "pbkdf2$" + bytesToHex(result)
+    }
+
+    private fun sha256Fallback(password: String, salt: ByteArray): String = pbkdf2Fallback(password, salt)
 
     private fun hashPassword(password: String, salt: ByteArray): String? {
         val argon = argon2Kt ?: return sha256Fallback(password, salt)
