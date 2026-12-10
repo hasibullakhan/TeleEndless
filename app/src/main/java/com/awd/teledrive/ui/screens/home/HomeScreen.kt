@@ -511,6 +511,7 @@ fun HomeContent(
             val resolved = mutableListOf<PendingUploadSource>()
             try {
                 withContext(Dispatchers.IO) {
+                    val rawPicked = mutableListOf<Triple<android.net.Uri, Triple<String, Long, String>, Long?>>()
                     uris.forEach { uri ->
                         ensureActive()
                         try {
@@ -539,18 +540,32 @@ fun HomeContent(
                             val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
                                 ?.takeIf { it.isNotBlank() && it != "*/*" }
                                 ?: FileUtils.getMimeType(name)
-                            resolved.add(
-                                PendingUploadSource.FromUri(
-                                    uri = uri,
-                                    displayName = name,
-                                    sizeBytes = size.coerceAtLeast(0L),
-                                    mimeType = mime
-                                )
+                            val candidateTs = com.awd.teledrive.core.utils.FileTimestampResolver.extractFromUri(
+                                context = context,
+                                uri = uri,
+                                displayName = name,
+                                mimeType = mime
                             )
+                            rawPicked.add(Triple(uri, Triple(name, size.coerceAtLeast(0L), mime), candidateTs))
                         } catch (error: kotlinx.coroutines.CancellationException) {
                             throw error
                         } catch (_: Exception) {
                         }
+                    }
+                    val resolvedTimestamps = com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(
+                        candidates = rawPicked.map { it.third },
+                        batchBaseMs = System.currentTimeMillis()
+                    )
+                    rawPicked.forEachIndexed { idx, (uri, meta, _) ->
+                        resolved.add(
+                            PendingUploadSource.FromUri(
+                                uri = uri,
+                                displayName = meta.first,
+                                sizeBytes = meta.second,
+                                mimeType = meta.third,
+                                originalTimestampMillis = resolvedTimestamps[idx]
+                            )
+                        )
                     }
                 }
                 if (resolved.size != uris.size) {
@@ -596,8 +611,14 @@ fun HomeContent(
     // Handle files shared from external apps (Gallery, File Manager, Google Photos, etc.)
     LaunchedEffect(pendingSharedFiles) {
         if (pendingSharedFiles.isNotEmpty()) {
-            val readySources = pendingSharedFiles.map { (file, name) ->
-                PendingUploadSource.FromFile(file, name)
+            val batchTs = withContext(Dispatchers.IO) {
+                val rawTs = pendingSharedFiles.map { (file, name) ->
+                    com.awd.teledrive.core.utils.FileTimestampResolver.extractFromFile(file, name)
+                }
+                com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(rawTs)
+            }
+            val readySources = pendingSharedFiles.mapIndexed { idx, (file, name) ->
+                PendingUploadSource.FromFile(file, name, originalTimestampMillis = batchTs[idx])
             }
             onClearPendingSharedFiles()
             encryptBeforeUpload = false
@@ -656,7 +677,13 @@ fun HomeContent(
         sendAsDirectMedia = false
         inlineMasterPassword = ""
         uploadTargetDestination = null
-        pendingUploadSources = listOf(PendingUploadSource.FromFile(file, file.name))
+        pendingUploadSources = listOf(
+            PendingUploadSource.FromFile(
+                file = file,
+                displayName = file.name,
+                originalTimestampMillis = System.currentTimeMillis()
+            )
+        )
     }
     val launchCamera: () -> Unit = {
         try {

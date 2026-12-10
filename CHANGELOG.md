@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.16.1-beta (2026-12-10)
+
+**Stable-only updates, chronological upload order, truthful incoming cards & instant encrypted viewer (test version)**
+- **Stable-only in-app updates:** Both automatic update popups and manual "Check for updates" in Settings/About now check main/stable GitHub releases only. Beta and pre-release builds will never trigger an in-app update prompt.
+- **Original phone date & order preserved (Home & Vault):** Uploading photos, videos, or files now reads each item's real phone capture/modified date (EXIF, video metadata, MediaStore/Documents date, or filename date) before staging, and preserves your exact selection order for undated files. Parallel uploads in both Home and Vault now stay in proper chronological order instead of shuffling by upload finish time.
+- **Clean incoming upload cards & thumbnails:** Waiting, preparing, and encrypting upload cards on Home no longer appear stuck at `Preparing... · 5%` or `10%`. Only files actively uploading in one of the 3 parallel lanes show real upload `%`; queued items cleanly show `Waiting…` with no percentage. Local thumbnail generation now handles EXIF rotation, Android 10+ `loadThumbnail` fallback, and staged-file fallback so thumbnails show reliably on waiting and active cards.
+- **Auto-load & auto-decrypt full-screen previews:** Removed the manual "Load Image", "Load File", and "Decrypt" gate buttons in the viewer. Opening or swiping to any encrypted or unencrypted photo, video, or file now automatically downloads and decrypts it to full original quality (fixing swiped pages like 2/15 or 3/15 getting stuck), showing a clean loading indicator and offering Retry only when an actual error occurs.
+
 ## 3.16.0-beta (2026-12-10)
 
 **Instant in-folder uploads & 3 parallel upload lanes on Home (test version)**

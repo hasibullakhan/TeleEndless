@@ -3035,10 +3035,24 @@ class DriveRepository @Inject constructor(
             (resolvedVf != "0" && isVirtualFolderSecure(resolvedVf))
 
         val baseTime = System.currentTimeMillis()
+        val resolvedTimestamps = com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(
+            candidates = sources.map { src ->
+                src.originalTimestampMillis.takeIf { com.awd.teledrive.core.utils.FileTimestampResolver.isPlausible(it, baseTime) }
+                    ?: (src as? PendingUploadSource.FromFile)?.let {
+                        com.awd.teledrive.core.utils.FileTimestampResolver.extractFromFile(it.file, it.displayName, it.mimeType)
+                    }
+            },
+            batchBaseMs = baseTime
+        )
         val entries = sources.mapIndexed { idx, source ->
             val id = "inc_${System.nanoTime()}_$idx"
             val fromUri = source as? PendingUploadSource.FromUri
             val fromFile = source as? PendingUploadSource.FromFile
+            val itemTimestamp = resolvedTimestamps[idx]
+            val stampedSource = when (source) {
+                is PendingUploadSource.FromUri -> source.copy(originalTimestampMillis = itemTimestamp)
+                is PendingUploadSource.FromFile -> source.copy(originalTimestampMillis = itemTimestamp)
+            }
             val placeholder = HomeIncomingUpload(
                 id = id,
                 slot = slot,
@@ -3054,9 +3068,9 @@ class DriveRepository @Inject constructor(
                 retryUri = fromUri?.uri?.toString(),
                 retryFilePath = fromFile?.file?.absolutePath,
                 stagedFromUri = fromUri != null,
-                createdAt = baseTime + idx
+                createdAt = itemTimestamp
             )
-            placeholder to source
+            placeholder to stampedSource
         }
 
         // 1. Placeholders appear in the target folder on the very next frame.
@@ -3085,6 +3099,7 @@ class DriveRepository @Inject constructor(
         activeStagingCancels[placeholder.id] = cancelSignal
         val isBig = UploadLaneScheduler.isBigFile(source.sizeBytes, isSplit = source.sizeBytes > FileUtils.MAX_FILE_SIZE)
         val semaphore = if (isBig) bigStagingSemaphore else smallStagingSemaphore
+        val itemTimestamp = source.originalTimestampMillis.takeIf { it > 0L } ?: placeholder.createdAt
 
         scope.launch {
             try {
@@ -3102,7 +3117,8 @@ class DriveRepository @Inject constructor(
                             encryptFile = placeholder.encrypted,
                             sendAsDirectMedia = placeholder.sendAsDirectMedia,
                             incomingId = placeholder.id,
-                            stagedFromUri = false
+                            stagedFromUri = false,
+                            originalTimestampMillis = itemTimestamp
                         )
                     }
                     is PendingUploadSource.FromUri -> {
@@ -3117,7 +3133,7 @@ class DriveRepository @Inject constructor(
                                     uri = source.uri,
                                     displayName = source.displayName,
                                     expectedSize = source.sizeBytes,
-                                    encrypted = placeholder.encrypted,
+                                    originalTimestampMillis = itemTimestamp,
                                     cancelSignal = cancelSignal
                                 )
                             }
@@ -3125,8 +3141,20 @@ class DriveRepository @Inject constructor(
                             semaphore.release()
                         }
                         if (stagedFile != null && !cancelSignal.isCompleted) {
+                            // Transition back to WAITING (0%) while waiting for one of the 3 active upload lanes,
+                            // and ensure a crisp local thumbnail from the staged disk file if URI decoding failed.
                             homeIncomingUploadStore.update(placeholder.id) { current ->
                                 if (current.totalSize <= 0L) current.copy(totalSize = stagedFile.length()) else current
+                            }
+                            homeIncomingUploadStore.updateProgress(placeholder.id, HomeIncomingPhase.WAITING, 0f)
+                            if (homeIncomingUploadStore.get(placeholder.id)?.localThumbPath.isNullOrBlank()) {
+                                homeIncomingUploadStore.generateThumbnailAsync(
+                                    id = placeholder.id,
+                                    sourceUri = null,
+                                    sourceFile = stagedFile,
+                                    mimeType = placeholder.mimeType,
+                                    fileName = placeholder.fileName
+                                )
                             }
                             uploadFile(
                                 filePath = stagedFile.absolutePath,
@@ -3136,7 +3164,8 @@ class DriveRepository @Inject constructor(
                                 encryptFile = placeholder.encrypted,
                                 sendAsDirectMedia = placeholder.sendAsDirectMedia,
                                 incomingId = placeholder.id,
-                                stagedFromUri = true
+                                stagedFromUri = true,
+                                originalTimestampMillis = itemTimestamp
                             )
                         } else if (stagedFile != null) {
                             CacheFiles.deleteStagedUploadCopy(context, stagedFile)
@@ -3169,7 +3198,7 @@ class DriveRepository @Inject constructor(
         uri: android.net.Uri,
         displayName: String,
         expectedSize: Long,
-        encrypted: Boolean,
+        originalTimestampMillis: Long,
         cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>
     ): File {
         if (cancelSignal.isCompleted) throw UploadCancelled()
@@ -3186,12 +3215,7 @@ class DriveRepository @Inject constructor(
             val outFile = File(stageDir, safeName)
             val input = context.contentResolver.openInputStream(uri)
                 ?: throw java.io.IOException(context.getString(R.string.upload_source_gone))
-            homeIncomingUploadStore.updateProgress(
-                incomingId,
-                HomeIncomingPhase.PREPARING,
-                IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.PREPARING, 0f, encrypted, true)
-            )
-            var copied = 0L
+            homeIncomingUploadStore.updateProgress(incomingId, HomeIncomingPhase.PREPARING, 0f)
             val buffer = ByteArray(64 * 1024)
             input.use { ins ->
                 outFile.outputStream().use { outs ->
@@ -3200,19 +3224,13 @@ class DriveRepository @Inject constructor(
                         val n = ins.read(buffer)
                         if (n < 0) break
                         outs.write(buffer, 0, n)
-                        copied += n
-                        if (knownSize > 0L) {
-                            val raw = (copied.toFloat() / knownSize.toFloat()).coerceIn(0f, 1f)
-                            homeIncomingUploadStore.updateProgress(
-                                incomingId,
-                                HomeIncomingPhase.PREPARING,
-                                IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.PREPARING, raw, encrypted, true)
-                            )
-                        }
                     }
                 }
             }
             if (cancelSignal.isCompleted) throw UploadCancelled()
+            if (com.awd.teledrive.core.utils.FileTimestampResolver.isPlausible(originalTimestampMillis)) {
+                runCatching { outFile.setLastModified(originalTimestampMillis) }
+            }
             return outFile
         } catch (e: Exception) {
             runCatching { stageDir.deleteRecursively() }
@@ -3272,14 +3290,26 @@ class DriveRepository @Inject constructor(
                 val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
                 launchHomeIncomingUpload(
                     refreshed,
-                    PendingUploadSource.FromFile(retryFile, refreshed.fileName, retryFile.length(), refreshed.mimeType)
+                    PendingUploadSource.FromFile(
+                        file = retryFile,
+                        displayName = refreshed.fileName,
+                        sizeBytes = retryFile.length(),
+                        mimeType = refreshed.mimeType,
+                        originalTimestampMillis = refreshed.createdAt
+                    )
                 )
             }
             retryUri != null -> {
                 val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
                 launchHomeIncomingUpload(
                     refreshed,
-                    PendingUploadSource.FromUri(retryUri, refreshed.fileName, refreshed.totalSize, refreshed.mimeType)
+                    PendingUploadSource.FromUri(
+                        uri = retryUri,
+                        displayName = refreshed.fileName,
+                        sizeBytes = refreshed.totalSize,
+                        mimeType = refreshed.mimeType,
+                        originalTimestampMillis = refreshed.createdAt
+                    )
                 )
             }
             else -> {
@@ -3317,7 +3347,8 @@ class DriveRepository @Inject constructor(
         encryptFile: Boolean = false,
         sendAsDirectMedia: Boolean = false,
         incomingId: String? = null,
-        stagedFromUri: Boolean = false
+        stagedFromUri: Boolean = false,
+        originalTimestampMillis: Long = 0L
     ) {
         val targetChatId = chatId ?: savedMessagesChatId
         if (targetChatId == 0L) {
@@ -3327,7 +3358,17 @@ class DriveRepository @Inject constructor(
                 fetchFiles()
                 val id = kotlinx.coroutines.withTimeoutOrNull(30_000L) { _savedMessagesChatIdFlow.first { it != 0L } }
                 if (id != null) {
-                    uploadFile(filePath, originalFileName, null, virtualFolderId, encryptFile, sendAsDirectMedia, incomingId, stagedFromUri)
+                    uploadFile(
+                        filePath = filePath,
+                        originalFileName = originalFileName,
+                        chatId = null,
+                        virtualFolderId = virtualFolderId,
+                        encryptFile = encryptFile,
+                        sendAsDirectMedia = sendAsDirectMedia,
+                        incomingId = incomingId,
+                        stagedFromUri = stagedFromUri,
+                        originalTimestampMillis = originalTimestampMillis
+                    )
                 } else {
                     if (incomingId != null) {
                         homeIncomingUploadStore.markFailed(incomingId, context.getString(R.string.incoming_phase_failed))
@@ -3342,8 +3383,11 @@ class DriveRepository @Inject constructor(
         }
         val vfTag = if (virtualFolderId != null && virtualFolderId != "0") "[VF:$virtualFolderId]" else ""
         val sourceFile = File(filePath)
-        val originalTimestampMillis = FileUtils.extractOriginalTimestampMillis(sourceFile)
-        val otimeTag = if (originalTimestampMillis > 0L) "[OTIME:$originalTimestampMillis]" else ""
+        val resolvedOriginalTimestampMillis = originalTimestampMillis
+            .takeIf { com.awd.teledrive.core.utils.FileTimestampResolver.isPlausible(it) }
+            ?: com.awd.teledrive.core.utils.FileTimestampResolver.extractFromFile(sourceFile, originalFileName)
+            ?: FileUtils.extractOriginalTimestampMillis(sourceFile)
+        val otimeTag = if (resolvedOriginalTimestampMillis > 0L) "[OTIME:$resolvedOriginalTimestampMillis]" else ""
         val shouldEncrypt = encryptFile || isChatSecure(targetChatId) || (virtualFolderId != null && isVirtualFolderSecure(virtualFolderId))
         // The same file (name + size) already on its way to the same folder is not sent twice (3.15.0).
         val uploadSignature = "$targetChatId|${virtualFolderId ?: "0"}|$originalFileName|${sourceFile.length()}"
@@ -3402,7 +3446,7 @@ class DriveRepository @Inject constructor(
                         chatId = targetChatId,
                         virtualFolderId = virtualFolderId,
                         encrypt = shouldEncrypt,
-                        originalTimestampMillis = originalTimestampMillis,
+                        originalTimestampMillis = resolvedOriginalTimestampMillis,
                         totalSize = totalSize,
                         partCount = SplitParts.partCount(totalSize, FileUtils.MAX_FILE_SIZE),
                         createdAt = System.currentTimeMillis(),
@@ -3441,7 +3485,7 @@ class DriveRepository @Inject constructor(
             val captionText = if (combinedTags.isNotEmpty()) "$originalFileName $combinedTags" else originalFileName
             val job = createUploadJob(
                 accountDatabaseManager.activeSlotId.value.ifBlank { "default" }, sourceFile, originalFileName,
-                targetChatId, virtualFolderId, shouldEncrypt, sendAsDirectMedia, originalTimestampMillis, captionText
+                targetChatId, virtualFolderId, shouldEncrypt, sendAsDirectMedia, resolvedOriginalTimestampMillis, captionText
             )
             val release: (Long?) -> Unit = { inFlightUploads.remove(uploadSignature) }
             if (job != null) {
@@ -3457,7 +3501,7 @@ class DriveRepository @Inject constructor(
                     virtualFolderId = virtualFolderId,
                     encryptFile = shouldEncrypt,
                     sendAsDirectMedia = sendAsDirectMedia,
-                    originalTimestampMillis = originalTimestampMillis,
+                    originalTimestampMillis = resolvedOriginalTimestampMillis,
                     onUploadFinished = release,
                     incomingId = incomingId,
                     stagedFromUri = stagedFromUri
@@ -3620,6 +3664,9 @@ class DriveRepository @Inject constructor(
                     val encDir = java.io.File(baseDir, "enc_${System.nanoTime()}").apply { mkdirs() }
                     tempEncFile = java.io.File(encDir, safeDiskName)
 
+                    if (incomingId != null && onPartProgress == null) {
+                        homeIncomingUploadStore.updateProgress(incomingId, HomeIncomingPhase.LOCKING, 0f)
+                    }
                     // Update status in UI with throttling enabled; cap progress at 0.99f so encryption never looks like 100% upload completion
                     // The account's own key (since 3.12.0), not the old shared password.
                     driveKeyRing.encryptFile(originalFile, tempEncFile!!) { progress ->
@@ -3631,13 +3678,6 @@ class DriveRepository @Inject constructor(
                             context.getString(R.string.encrypting_perc, (progress * 100).toInt()),
                             throttled = true
                         )
-                        if (incomingId != null && onPartProgress == null) {
-                            homeIncomingUploadStore.updateProgress(
-                                incomingId,
-                                HomeIncomingPhase.LOCKING,
-                                IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.LOCKING, progress, true, stagedFromUri)
-                            )
-                        }
                     }
                     finalPath = tempEncFile!!.absolutePath
                     finalCaption = if (caption != null) "$caption [ENC]" else "$originalFileName [ENC]"
@@ -5250,8 +5290,22 @@ class DriveRepository @Inject constructor(
         com.awd.teledrive.data.stream.SplitStreamRegistry.release(token)
     }
 
-    fun downloadForPreview(messageId: Long, chatId: Long, fileName: String) {
-        telegramClient.send(TdApi.GetMessage(chatId, messageId)) { result ->
+    fun downloadForPreview(
+        messageId: Long,
+        chatId: Long,
+        fileName: String,
+        onError: ((String) -> Unit)? = null
+    ) {
+        val resolvedChatId = if (chatId == 0L) savedMessagesChatId else chatId
+        if (resolvedChatId == 0L) {
+            scope.launch {
+                val msg = context.getString(R.string.download_unavailable)
+                onError?.invoke(msg)
+                reportDownloadFailed(fileName, msg)
+            }
+            return
+        }
+        telegramClient.send(TdApi.GetMessage(resolvedChatId, messageId)) { result ->
             if (result is TdApi.Message) {
                 val tdFile = when (val content = result.content) {
                     is TdApi.MessageDocument -> content.document.document
@@ -5261,7 +5315,11 @@ class DriveRepository @Inject constructor(
                     else -> null
                 }
                 if (tdFile == null) {
-                    scope.launch { reportDownloadFailed(fileName, context.getString(R.string.download_unavailable)) }
+                    scope.launch {
+                        val msg = context.getString(R.string.download_unavailable)
+                        onError?.invoke(msg)
+                        reportDownloadFailed(fileName, msg)
+                    }
                     return@send
                 }
 
@@ -5273,18 +5331,37 @@ class DriveRepository @Inject constructor(
                     val existingLocalPath = tdFile.local.path
                     if (tdFile.local.isDownloadingCompleted && existingLocalPath.isNotEmpty() && java.io.File(existingLocalPath).exists()) {
                         scope.launch {
+                            completedFilePathCache[remoteUniqueId] = existingLocalPath
                             driveDao.updateLocalPathByUniqueId(remoteUniqueId, existingLocalPath)
                         }
                     } else {
+                        // Clear any stale cached path so the completed UpdateFile always flushes to Room.
+                        completedFilePathCache.remove(remoteUniqueId)
                         transferRepository.trackPreviewDownload(fileId, remoteUniqueId, fileName, expectedSize)
                         userRequestedFileIds.add(fileId)
-                        telegramClient.send(TdApi.DownloadFile(fileId, 32, 0, 0, false))
+                        telegramClient.send(TdApi.DownloadFile(fileId, 32, 0, 0, false)) { dlResult ->
+                            if (dlResult is TdApi.Error) {
+                                scope.launch {
+                                    val msg = dlResult.message ?: context.getString(R.string.download_unavailable)
+                                    onError?.invoke(msg)
+                                    reportDownloadFailed(fileName, msg)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    scope.launch {
+                        val msg = context.getString(R.string.download_unavailable)
+                        onError?.invoke(msg)
+                        reportDownloadFailed(fileName, msg)
                     }
                 }
             } else {
                 // Deleted in Telegram or no access: say so instead of an endless spinner.
                 scope.launch {
-                    reportDownloadFailed(fileName, (result as? TdApi.Error)?.message ?: context.getString(R.string.download_unavailable))
+                    val msg = (result as? TdApi.Error)?.message ?: context.getString(R.string.download_unavailable)
+                    onError?.invoke(msg)
+                    reportDownloadFailed(fileName, msg)
                 }
             }
         }

@@ -123,22 +123,25 @@ class IncomingUploadMatcherTest {
     }
 
     @Test
-    fun scaledProgress_isMonotonicAcrossAllPhases() {
+    fun scaledProgress_hidesPercentageUntilUploadingAndReaches99Percent() {
         val waiting = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.WAITING, 0f, encrypted = true, stagedFromUri = true)
-        val prepMid = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.PREPARING, 0.5f, encrypted = true, stagedFromUri = true)
         val prepEnd = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.PREPARING, 1f, encrypted = true, stagedFromUri = true)
-        val lockMid = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.LOCKING, 0.5f, encrypted = true, stagedFromUri = true)
         val lockEnd = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.LOCKING, 1f, encrypted = true, stagedFromUri = true)
         val upStart = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.UPLOADING, 0f, encrypted = true, stagedFromUri = true)
+        val upMid = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.UPLOADING, 0.5f, encrypted = true, stagedFromUri = true)
         val upEnd = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.UPLOADING, 1f, encrypted = true, stagedFromUri = true)
         val done = IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.COMPLETED, 1f, encrypted = true, stagedFromUri = true)
 
-        assertTrue(waiting <= prepMid)
-        assertTrue(prepMid <= prepEnd)
-        assertTrue(prepEnd <= lockMid)
-        assertTrue(lockMid <= lockEnd)
-        assertTrue(lockEnd <= upStart)
-        assertTrue(upStart < upEnd)
+        assertFalse(IncomingUploadMatcher.showsPercentage(HomeIncomingPhase.WAITING))
+        assertFalse(IncomingUploadMatcher.showsPercentage(HomeIncomingPhase.PREPARING))
+        assertFalse(IncomingUploadMatcher.showsPercentage(HomeIncomingPhase.LOCKING))
+        assertTrue(IncomingUploadMatcher.showsPercentage(HomeIncomingPhase.UPLOADING))
+
+        assertEquals(0f, waiting, 0.001f)
+        assertEquals(0f, prepEnd, 0.001f)
+        assertEquals(0f, lockEnd, 0.001f)
+        assertEquals(0f, upStart, 0.001f)
+        assertTrue(upMid > upStart && upMid < upEnd)
         assertEquals(0.99f, upEnd, 0.001f)
         assertEquals(1f, done, 0.001f)
     }
@@ -150,6 +153,7 @@ class IncomingUploadMatcherTest {
         val p2Half = IncomingUploadMatcher.splitProgress(doneParts = 2, totalParts = 4, currentPartProgress = 0.5f)
         val p3End = IncomingUploadMatcher.splitProgress(doneParts = 3, totalParts = 4, currentPartProgress = 1f)
 
+        assertEquals(0f, p0Start, 0.001f)
         assertTrue(p0Start < p0Half)
         assertTrue(p0Half < p2Half)
         assertTrue(p2Half < p3End)

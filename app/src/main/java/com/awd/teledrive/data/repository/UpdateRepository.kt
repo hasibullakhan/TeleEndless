@@ -70,12 +70,9 @@ class UpdateRepository @Inject constructor(
 
         try {
             val currentVersion = VersionUtils.getVersionName(context)
-            val isBetaChannel = currentVersion.contains("-")
-            val endpoint = if (isBetaChannel) {
-                "https://api.github.com/repositories/$GITHUB_REPO_ID/releases?per_page=15"
-            } else {
-                "https://api.github.com/repositories/$GITHUB_REPO_ID/releases/latest"
-            }
+            // In-app updates (auto popup and manual check) always target main/stable releases only;
+            // beta/pre-release builds never trigger in-app update prompts.
+            val endpoint = "https://api.github.com/repositories/$GITHUB_REPO_ID/releases/latest"
             val url = URL(endpoint)
             val connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
@@ -87,19 +84,16 @@ class UpdateRepository @Inject constructor(
             try {
                 if (connection.responseCode == 200) {
                     val responseBody = connection.inputStream.bufferedReader().readText()
-                    val latestRelease: GitHubRelease? = if (isBetaChannel) {
-                        UpdateVersionLogic.pickBestBetaRelease(json.decodeFromString<List<GitHubRelease>>(responseBody))
-                    } else {
-                        json.decodeFromString<GitHubRelease>(responseBody)
-                    }
+                    val decoded = json.decodeFromString<GitHubRelease>(responseBody)
+                    val eligibleRelease = UpdateVersionLogic.pickEligibleStableUpdate(decoded, currentVersion)
 
                     val ignoredTag = secureSettings.getString(KEY_IGNORED_UPDATE_TAG, "") ?: ""
 
-                    if (latestRelease != null && UpdateVersionLogic.isNewerVersion(latestRelease.tag_name, currentVersion)) {
-                        if (!manual && ignoredTag.equals(latestRelease.tag_name, ignoreCase = true)) {
+                    if (eligibleRelease != null) {
+                        if (!manual && ignoredTag.equals(eligibleRelease.tag_name, ignoreCase = true)) {
                             _updateState.value = UpdateState.Idle
                         } else {
-                            _updateState.value = UpdateState.NewVersionAvailable(latestRelease)
+                            _updateState.value = UpdateState.NewVersionAvailable(eligibleRelease)
                         }
                     } else {
                         _updateState.value = if (manual) UpdateState.UpToDate else UpdateState.Idle

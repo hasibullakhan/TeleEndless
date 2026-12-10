@@ -122,6 +122,8 @@ fun PreviewScreen(
     val decryptedPaths by viewModel.decryptedPaths.collectAsState()
     val isDecrypting by viewModel.isDecrypting.collectAsState()
     val isOpening by viewModel.isOpening.collectAsState()
+    val previewLoading by viewModel.previewLoading.collectAsState()
+    val previewErrors by viewModel.previewErrors.collectAsState()
     val joins by viewModel.joins.collectAsState()
     
     if (items.isEmpty()) {
@@ -152,6 +154,8 @@ fun PreviewScreen(
             decryptedPaths = decryptedPaths,
             isDecrypting = isDecrypting,
             isOpening = isOpening,
+            previewLoading = previewLoading,
+            previewErrors = previewErrors,
             pagerState = pagerState,
             onBack = onBack,
             onOpenPlayer = onOpenPlayer,
@@ -184,6 +188,8 @@ fun PreviewPager(
     decryptedPaths: Map<Long, String>,
     isDecrypting: Map<Long, Boolean>,
     isOpening: Map<Long, Boolean>,
+    previewLoading: Map<Long, Boolean> = emptyMap(),
+    previewErrors: Map<Long, String> = emptyMap(),
     pagerState: PagerState,
     onBack: () -> Unit,
     onOpenPlayer: (String) -> Unit,
@@ -214,11 +220,12 @@ fun PreviewPager(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showMoveDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pagerState.currentPage, items.size) {
-        if (items.isNotEmpty() && pagerState.currentPage < items.size) {
-            if (!pagerState.isScrollInProgress) {
-                onAutoDownload(items[pagerState.currentPage])
-            }
+    // Observe settledPage (not currentPage + !isScrollInProgress) so swiping to any page
+    // reliably triggers auto-download and auto-decryption as soon as the swipe settles.
+    LaunchedEffect(pagerState.settledPage, items.size) {
+        val settledFile = items.getOrNull(pagerState.settledPage)
+        if (settledFile != null) {
+            onAutoDownload(settledFile)
         }
     }
 
@@ -356,10 +363,22 @@ fun PreviewPager(
         }
 
         // An encrypted file's localPath is scrambled bytes: wait for the decrypted copy.
-        val displayPath = if (file.isEncrypted) decryptedPaths[file.id] else file.localPath
+        val validLocalPath = file.localPath?.takeIf { File(it).isFile }
+        val displayPath = if (file.isEncrypted) {
+            decryptedPaths[file.id]?.takeIf { File(it).isFile }
+        } else {
+            validLocalPath
+        }
 
         val decrypting = isDecrypting[file.id] ?: false
         val opening = isOpening[file.id] ?: false
+        val loadingPreview = previewLoading[file.id] ?: false
+        val transferFailed = transfer?.status?.startsWith(com.awd.teledrive.data.repository.TransferRepository.Status.FAILED) == true
+        val previewError = previewErrors[file.id] ?: if (transferFailed) {
+            transfer?.status?.removePrefix(com.awd.teledrive.data.repository.TransferRepository.Status.FAILED)?.removePrefix(":")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: stringResource(R.string.gallery_viewer_failed)
+        } else null
         val isImage = file.mimeType.startsWith("image/")
         val isVideo = file.mimeType.startsWith("video/")
 
@@ -396,6 +415,8 @@ fun PreviewPager(
                 transfer = transfer,
                 isDecrypting = decrypting,
                 isOpening = opening,
+                isLoadingPreview = loadingPreview,
+                errorMessage = previewError,
                 onLoadFile = { onLoadFile(file) }
             )
             else -> ViewerDarkTheme {
@@ -405,6 +426,8 @@ fun PreviewPager(
                     transfer = transfer,
                     isDecrypting = decrypting,
                     isOpening = opening,
+                    isLoadingPreview = loadingPreview,
+                    errorMessage = previewError,
                     onOpenPlayer = onOpenPlayer,
                     onOpenPdf = onOpenPdf,
                     onOpenText = onOpenText,
@@ -529,6 +552,8 @@ private fun DriveMediaPage(
     transfer: TransferInfo?,
     isDecrypting: Boolean,
     isOpening: Boolean,
+    isLoadingPreview: Boolean = false,
+    errorMessage: String? = null,
     onLoadFile: () -> Unit
 ) {
     val context = LocalContext.current
@@ -537,31 +562,29 @@ private fun DriveMediaPage(
         transfer.status == com.awd.teledrive.data.repository.TransferRepository.Status.DOWNLOADING ||
             transfer.status == com.awd.teledrive.data.repository.TransferRepository.Status.UPLOADING
         )
-    val waitingForDecryption = file.isEncrypted && file.localPath != null && displayPath == null
-    val busy = isTransferring || isDecrypting || isOpening || waitingForDecryption
+    val hasValidLocal = file.localPath?.let { File(it).isFile } == true
+    val waitingForDecryption = file.isEncrypted && hasValidLocal && displayPath == null && errorMessage == null
+    val hasError = failed || errorMessage != null
+    val busy = isTransferring || isDecrypting || isOpening || isLoadingPreview || waitingForDecryption || (displayPath == null && !hasError)
     val overlay: @Composable BoxScope.() -> Unit = {
         when {
-            busy && displayPath == null -> ViewerProgress(
+            hasError && displayPath == null -> ViewerError(
+                errorMessage ?: stringResource(R.string.gallery_viewer_failed),
+                onRetry = { failed = false; onLoadFile() }
+            )
+            failed -> ViewerError(
+                stringResource(R.string.gallery_viewer_failed),
+                onRetry = { failed = false; onLoadFile() }
+            )
+            displayPath == null -> ViewerProgress(
                 progress = if (isTransferring) transfer?.progress else null,
                 label = when {
                     isDecrypting || waitingForDecryption -> stringResource(R.string.decrypting)
                     isOpening -> stringResource(R.string.preparing_media)
-                    else -> stringResource(R.string.loading_percentage, ((transfer?.progress ?: 0f) * 100).toInt())
+                    isTransferring -> stringResource(R.string.loading_percentage, ((transfer?.progress ?: 0f) * 100).toInt())
+                    else -> stringResource(R.string.loading)
                 }
             )
-            failed -> ViewerError(stringResource(R.string.gallery_viewer_failed), onRetry = { failed = false; onLoadFile() })
-            displayPath == null && !file.mimeType.startsWith("video/") -> Column(
-                Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                if (file.isEncrypted) Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(28.dp))
-                Spacer(Modifier.height(8.dp))
-                FilledTonalButton(onClick = onLoadFile) {
-                    Icon(if (file.isEncrypted && file.localPath != null) Icons.Default.Lock else Icons.Default.CloudDownload, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(if (file.isEncrypted && file.localPath != null) R.string.decrypt else R.string.load_image))
-                }
-            }
         }
     }
     val poster: @Composable BoxScope.() -> Unit = {
@@ -577,7 +600,8 @@ private fun DriveMediaPage(
         ViewerVideoPage(
             state = state,
             source = displayPath,
-            canPlay = !busy && !failed,
+            canPlay = displayPath != null && !busy && !hasError,
+            autoPlay = true,
             onNeedSource = onLoadFile,
             onPlayError = { failed = true },
             poster = poster,
@@ -613,6 +637,8 @@ fun PreviewContent(
     transfer: TransferInfo?,
     isDecrypting: Boolean,
     isOpening: Boolean,
+    isLoadingPreview: Boolean = false,
+    errorMessage: String? = null,
     onOpenPlayer: (String) -> Unit,
     onOpenPdf: (String) -> Unit,
     onOpenText: (String) -> Unit,
@@ -626,12 +652,13 @@ fun PreviewContent(
     var isMediaRendering by remember(displayPath) { mutableStateOf(false) }
     
     // Check for waiting-for-decryption state to avoid blank screen
-    val isWaitingForDecryption = file.isEncrypted && file.localPath != null && displayPath == null
+    val hasValidLocal = file.localPath?.let { File(it).isFile } == true
+    val isWaitingForDecryption = file.isEncrypted && hasValidLocal && displayPath == null && errorMessage == null
     
     val isTransferring = transfer != null && (transfer.status == com.awd.teledrive.data.repository.TransferRepository.Status.DOWNLOADING || transfer.status == com.awd.teledrive.data.repository.TransferRepository.Status.UPLOADING)
     
-    // isLoading is true if we are transferring, decrypting, or if the image loader is still working
-    val isLoading = isTransferring || isDecrypting || isOpening || isMediaRendering || isWaitingForDecryption
+    // Auto-loading: treat any unloaded file without an error as actively loading so no manual Load/Decrypt gate is shown.
+    val isLoading = isTransferring || isDecrypting || isOpening || isLoadingPreview || isMediaRendering || isWaitingForDecryption || (displayPath == null && errorMessage == null)
     
     var scale by remember(file.id, isZoomEnabled) { mutableStateOf(1f) }
     var offset by remember(file.id, isZoomEnabled) { mutableStateOf(Offset.Zero) }
@@ -723,16 +750,22 @@ fun PreviewContent(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
-                            CircularProgressIndicator(
-                                progress = { 
-                                    if (isDecrypting || isOpening || isMediaRendering || isWaitingForDecryption) 1f else (transfer?.progress ?: 0f)
-                                },
-                                modifier = Modifier.size(if (isImage) 80.dp else 120.dp),
-                                strokeWidth = 6.dp,
-                                color = if (isDecrypting || isWaitingForDecryption) MaterialTheme.colorScheme.secondary 
-                                        else if (isOpening || isMediaRendering) MaterialTheme.colorScheme.tertiary 
-                                        else MaterialTheme.colorScheme.primary
-                            )
+                            if (isTransferring && (transfer?.progress ?: 0f) > 0f && !isDecrypting && !isOpening && !isMediaRendering && !isWaitingForDecryption) {
+                                CircularProgressIndicator(
+                                    progress = { transfer?.progress ?: 0f },
+                                    modifier = Modifier.size(if (isImage) 80.dp else 120.dp),
+                                    strokeWidth = 6.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(if (isImage) 80.dp else 120.dp),
+                                    strokeWidth = 6.dp,
+                                    color = if (isDecrypting || isWaitingForDecryption) MaterialTheme.colorScheme.secondary
+                                    else if (isOpening || isMediaRendering) MaterialTheme.colorScheme.tertiary
+                                    else MaterialTheme.colorScheme.primary
+                                )
+                            }
                             Spacer(modifier = Modifier.height(16.dp))
                             val statusText = when {
                                 isDecrypting || isWaitingForDecryption -> stringResource(R.string.decrypting)
@@ -759,34 +792,33 @@ fun PreviewContent(
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
                 
-                if (displayPath == null && isLoading) {
-                    Text(
-                        text = if (isDecrypting) stringResource(R.string.decrypting) 
-                               else if (isOpening) stringResource(R.string.preparing_media)
-                               else stringResource(R.string.loading_percentage, (transfer?.progress?.times(100))?.toInt() ?: 0),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                } else if (displayPath == null) {
+                if (displayPath == null && errorMessage != null) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = if (file.isEncrypted && file.localPath != null) stringResource(R.string.decrypt_to_view) else stringResource(R.string.not_loaded),
+                            text = errorMessage,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(16.dp))
-                        OutlinedButton(
+                        FilledTonalButton(
                             onClick = onLoadFile,
                             shape = MaterialTheme.shapes.medium
                         ) {
-                            val buttonIcon = if (file.isEncrypted && file.localPath != null) Icons.Default.Lock else Icons.Default.CloudDownload
-                            val buttonText = if (file.isEncrypted && file.localPath != null) stringResource(R.string.decrypt) else stringResource(R.string.load_file)
-                            
-                            Icon(buttonIcon, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(buttonText)
+                            Text(stringResource(R.string.gallery_viewer_try_again))
                         }
                     }
+                } else if (displayPath == null) {
+                    Text(
+                        text = when {
+                            isDecrypting || isWaitingForDecryption -> stringResource(R.string.decrypting)
+                            isOpening -> stringResource(R.string.preparing_media)
+                            isTransferring -> stringResource(R.string.loading_percentage, (transfer?.progress?.times(100))?.toInt() ?: 0)
+                            else -> stringResource(R.string.loading)
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 } else {
                     Text(
                         text = file.mimeType,
@@ -844,42 +876,26 @@ fun PreviewContent(
                     }
                 }
             } else if (displayPath == null) {
-                if (isLoading) {
-                    // Show floating progress for image
-                    Text(
-                        text = if (isDecrypting) stringResource(R.string.decrypting) 
-                               else if (isOpening) stringResource(R.string.preparing_media)
-                               else "${(transfer?.progress?.times(100))?.toInt()}%",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(bottom = 16.dp)
-                    )
-                } else {
-                    OutlinedButton(
+                if (errorMessage != null) {
+                    FilledTonalButton(
                         onClick = onLoadFile,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier.padding(bottom = 16.dp)
                     ) {
-                        val buttonIcon = if (file.isEncrypted && file.localPath != null) Icons.Default.Lock else Icons.Default.CloudDownload
-                        val buttonText = if (file.isEncrypted && file.localPath != null) stringResource(R.string.decrypt) else stringResource(R.string.load_image)
-
-                        Icon(buttonIcon, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(buttonText)
+                        Text(stringResource(R.string.gallery_viewer_try_again))
                     }
-                }
-            }
-        }
-
-        if (file.isEncrypted && displayPath == null && !isLoading && file.localPath == null) {
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.5f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(48.dp))
-                    Spacer(Modifier.height(16.dp))
-                    Text(stringResource(R.string.decrypt_to_view), color = Color.White)
+                } else {
+                    Text(
+                        text = when {
+                            isDecrypting || isWaitingForDecryption -> stringResource(R.string.decrypting)
+                            isOpening -> stringResource(R.string.preparing_media)
+                            isTransferring -> "${(transfer?.progress?.times(100))?.toInt() ?: 0}%"
+                            else -> stringResource(R.string.loading)
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(bottom = 16.dp)
+                    )
                 }
             }
         }

@@ -82,6 +82,23 @@ object UpdateVersionLogic {
             }
     }
 
+    /**
+     * True only for published main/stable releases (never drafts, pre-releases, or `-beta`/`-rc`
+     * tags) that include a downloadable `.apk` asset.
+     */
+    fun isStableRelease(release: GitHubRelease): Boolean {
+        if (release.draft || release.prerelease) return false
+        val tag = release.tag_name.trim()
+        if (tag.isEmpty() || tag.contains('-')) return false
+        return release.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browser_download_url.isNotBlank() }
+    }
+
+    /** Returns [release] only when it is a stable/main release strictly newer than [currentVersion]. */
+    fun pickEligibleStableUpdate(release: GitHubRelease?, currentVersion: String): GitHubRelease? {
+        if (release == null || !isStableRelease(release)) return null
+        return release.takeIf { isNewerVersion(it.tag_name, currentVersion) }
+    }
+
     /** Extracts a lowercase 64-char SHA-256 hex digest from GitHub `digest` (`sha256:...`) or `.sha256` file content. */
     fun parseSha256Hex(raw: String?): String? {
         if (raw.isNullOrBlank()) return null

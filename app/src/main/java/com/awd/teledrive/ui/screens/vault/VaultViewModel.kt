@@ -112,7 +112,11 @@ class VaultViewModel @Inject constructor(
             val sorted = when (view.sort) {
                 SortOrder.NAME -> list.sortedBy { it.name.lowercase() }
                 SortOrder.SIZE -> list.sortedBy { it.size }
-                SortOrder.DATE -> list.sortedBy { it.created }
+                SortOrder.DATE -> list.sortedWith(
+                    compareBy<VaultEntry.File> { it.created }
+                        .thenBy { it.name.lowercase() }
+                        .thenBy { it.id }
+                )
             }
             if (view.ascending) sorted else sorted.reversed()
         }

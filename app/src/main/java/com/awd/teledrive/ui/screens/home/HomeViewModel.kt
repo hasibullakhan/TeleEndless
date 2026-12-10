@@ -226,11 +226,11 @@ class HomeViewModel @Inject constructor(
             val sortedFiles = when (order) {
                 SortOrder.NAME -> if (ascending) files.sortedBy { it.name.lowercase() } else files.sortedByDescending { it.name.lowercase() }
                 SortOrder.DATE -> if (section == HomeSection.TRASH) {
-                    if (ascending) files.sortedBy { it.trashedAt ?: it.createdAt }
-                    else files.sortedByDescending { it.trashedAt ?: it.createdAt }
+                    if (ascending) files.sortedWith(compareBy<DriveItem> { it.trashedAt ?: it.createdAt }.thenBy { it.name.lowercase() }.thenBy { it.id })
+                    else files.sortedWith(compareByDescending<DriveItem> { it.trashedAt ?: it.createdAt }.thenBy { it.name.lowercase() }.thenByDescending { it.id })
                 } else {
-                    if (ascending) files.sortedBy { it.createdAt }
-                    else files.sortedByDescending { it.createdAt }
+                    if (ascending) files.sortedWith(compareBy<DriveItem> { it.createdAt }.thenBy { it.name.lowercase() }.thenBy { it.id })
+                    else files.sortedWith(compareByDescending<DriveItem> { it.createdAt }.thenBy { it.name.lowercase() }.thenByDescending { it.id })
                 }
                 SortOrder.SIZE -> if (ascending) {
                     files.sortedBy { (it as? DriveItem.File)?.size ?: 0L }

@@ -67,4 +67,33 @@ class UpdateVersionLogicTest {
 
         assertEquals(exact, UpdateVersionLogic.findSha256Asset(rel, apk))
     }
+
+    @Test
+    fun stableUpdateFilter_blocksBetaPrereleaseAndDraft() {
+        val betaMarkedPrerelease = release("v3.16.2-beta", prerelease = true)
+        val betaMislabelledStable = release("v3.16.2-beta", prerelease = false)
+        val draftStable = release("v3.17.0", draft = true, prerelease = false)
+        val noApkStable = release(
+            "v3.17.0",
+            prerelease = false,
+            assets = listOf(GitHubReleaseAsset("notes.txt", "https://example.com/notes.txt", 10L))
+        )
+        val olderStable = release("v3.15.2", prerelease = false)
+        val sameStablePromotion = release("v3.16.1", prerelease = false)
+        val newerStable = release("v3.17.0", prerelease = false)
+
+        assertFalse(UpdateVersionLogic.isStableRelease(betaMarkedPrerelease))
+        assertFalse(UpdateVersionLogic.isStableRelease(betaMislabelledStable))
+        assertFalse(UpdateVersionLogic.isStableRelease(draftStable))
+        assertFalse(UpdateVersionLogic.isStableRelease(noApkStable))
+        assertTrue(UpdateVersionLogic.isStableRelease(sameStablePromotion))
+
+        assertNull(UpdateVersionLogic.pickEligibleStableUpdate(betaMarkedPrerelease, "3.16.1-beta"))
+        assertNull(UpdateVersionLogic.pickEligibleStableUpdate(betaMislabelledStable, "3.16.1-beta"))
+        assertNull(UpdateVersionLogic.pickEligibleStableUpdate(draftStable, "3.16.1-beta"))
+        assertNull(UpdateVersionLogic.pickEligibleStableUpdate(olderStable, "3.16.1-beta"))
+        assertEquals(sameStablePromotion, UpdateVersionLogic.pickEligibleStableUpdate(sameStablePromotion, "3.16.1-beta"))
+        assertEquals(newerStable, UpdateVersionLogic.pickEligibleStableUpdate(newerStable, "3.16.1-beta"))
+        assertNull(UpdateVersionLogic.pickEligibleStableUpdate(sameStablePromotion, "3.16.1"))
+    }
 }

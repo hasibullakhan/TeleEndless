@@ -63,6 +63,7 @@ import coil.request.ImageRequest
 import com.awd.teledrive.R
 import com.awd.teledrive.data.repository.HomeIncomingPhase
 import com.awd.teledrive.data.repository.HomeIncomingUpload
+import com.awd.teledrive.data.repository.IncomingUploadMatcher
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -247,10 +248,11 @@ fun HomeIncomingGridCard(
                         }
                     }
                 } else {
+                    val showPct = IncomingUploadMatcher.showsPercentage(item.phase)
                     Box(contentAlignment = Alignment.Center) {
-                        if (item.phase == HomeIncomingPhase.WAITING) {
+                        if (!showPct) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(48.dp),
+                                modifier = Modifier.size(44.dp),
                                 strokeWidth = 3.dp,
                                 color = Color.White,
                                 trackColor = Color.White.copy(alpha = 0.28f)
@@ -263,13 +265,13 @@ fun HomeIncomingGridCard(
                                 color = Color.White,
                                 trackColor = Color.White.copy(alpha = 0.28f)
                             )
+                            Text(
+                                text = "$pct%",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                        Text(
-                            text = if (item.phase == HomeIncomingPhase.WAITING) "…" else "$pct%",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
                     }
                 }
 
@@ -381,6 +383,7 @@ fun HomeIncomingListItem(
                 modifier = Modifier.size(48.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
+                    val showPct = IncomingUploadMatcher.showsPercentage(item.phase)
                     if (thumbRequest != null) {
                         AsyncImage(
                             model = thumbRequest,
@@ -388,11 +391,13 @@ fun HomeIncomingListItem(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.42f))
-                        )
+                        if (isFailed || showPct) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.34f))
+                            )
+                        }
                     } else {
                         Icon(
                             imageVector = incomingFileIcon(item),
@@ -401,22 +406,14 @@ fun HomeIncomingListItem(
                             modifier = Modifier.size(22.dp)
                         )
                     }
-                    if (!isTerminal) {
-                        if (item.phase == HomeIncomingPhase.WAITING) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(24.dp),
-                                strokeWidth = 2.5.dp,
-                                color = if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary
-                            )
-                        } else {
-                            CircularProgressIndicator(
-                                progress = { animatedProgress },
-                                modifier = Modifier.size(24.dp),
-                                strokeWidth = 2.5.dp,
-                                color = if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary,
-                                trackColor = (if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary).copy(alpha = 0.25f)
-                            )
-                        }
+                    if (!isTerminal && showPct) {
+                        CircularProgressIndicator(
+                            progress = { animatedProgress },
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp,
+                            color = if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary,
+                            trackColor = (if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary).copy(alpha = 0.25f)
+                        )
                     } else if (isFailed) {
                         Icon(
                             imageVector = Icons.Default.ErrorOutline,
@@ -448,10 +445,11 @@ fun HomeIncomingListItem(
             }
         },
         supportingContent = {
+            val showPct = IncomingUploadMatcher.showsPercentage(item.phase)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val detailLine = buildString {
                     append(phaseLabel)
-                    if (!isTerminal && item.phase != HomeIncomingPhase.WAITING) {
+                    if (!isTerminal && showPct) {
                         append(" · ")
                         append(pct)
                         append("%")
@@ -472,7 +470,7 @@ fun HomeIncomingListItem(
                     overflow = TextOverflow.Ellipsis
                 )
                 if (!isTerminal) {
-                    if (item.phase == HomeIncomingPhase.WAITING) {
+                    if (!showPct) {
                         LinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()

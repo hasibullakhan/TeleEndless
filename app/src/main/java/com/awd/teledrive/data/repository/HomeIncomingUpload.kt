@@ -49,19 +49,22 @@ sealed class PendingUploadSource {
     abstract val displayName: String
     abstract val sizeBytes: Long
     abstract val mimeType: String
+    abstract val originalTimestampMillis: Long
 
     data class FromUri(
         val uri: Uri,
         override val displayName: String,
         override val sizeBytes: Long,
-        override val mimeType: String
+        override val mimeType: String,
+        override val originalTimestampMillis: Long = 0L
     ) : PendingUploadSource()
 
     data class FromFile(
         val file: File,
         override val displayName: String,
         override val sizeBytes: Long = file.length(),
-        override val mimeType: String = FileUtils.getMimeType(displayName)
+        override val mimeType: String = FileUtils.getMimeType(displayName),
+        override val originalTimestampMillis: Long = 0L
     ) : PendingUploadSource()
 }
 
@@ -202,10 +205,13 @@ object IncomingUploadMatcher {
         }
         .sortedByDescending { it.createdAt }
 
+    /** Only actively transferring uploads show a numeric percentage in the UI. */
+    fun showsPercentage(phase: HomeIncomingPhase): Boolean = phase == HomeIncomingPhase.UPLOADING
+
     /**
-     * Smooth monotonic progress mapping (0..1) across phases:
-     * - Staging + encrypting occupy the first 10% (so progress never jumps backward when upload starts).
-     * - TDLib upload occupies 10%..99% (or 0%..99% when already staged & unencrypted).
+     * Truthful upload progress mapping (0..1):
+     * - WAITING / PREPARING / LOCKING are indeterminate pre-upload states (0f, no synthetic 5%/10%).
+     * - UPLOADING reflects genuine TDLib upload bytes (0%..99%).
      * - 100% is reached only on Telegram confirmation.
      */
     fun scaledProgress(
@@ -216,14 +222,10 @@ object IncomingUploadMatcher {
     ): Float {
         val clamped = rawProgress.coerceIn(0f, 1f)
         return when (phase) {
-            HomeIncomingPhase.WAITING -> 0f
-            HomeIncomingPhase.PREPARING -> if (encrypted) clamped * 0.05f else clamped * 0.10f
-            HomeIncomingPhase.LOCKING -> if (stagedFromUri) 0.05f + clamped * 0.05f else clamped * 0.10f
-            HomeIncomingPhase.UPLOADING -> if (encrypted || stagedFromUri) {
-                (0.10f + clamped * 0.89f).coerceIn(0.10f, 0.99f)
-            } else {
-                (clamped * 0.99f).coerceIn(0f, 0.99f)
-            }
+            HomeIncomingPhase.WAITING,
+            HomeIncomingPhase.PREPARING,
+            HomeIncomingPhase.LOCKING -> 0f
+            HomeIncomingPhase.UPLOADING -> (clamped * 0.99f).coerceIn(0f, 0.99f)
             HomeIncomingPhase.COMPLETED -> 1f
             HomeIncomingPhase.FAILED, HomeIncomingPhase.CANCELLED -> clamped
         }
@@ -232,7 +234,7 @@ object IncomingUploadMatcher {
     fun splitProgress(doneParts: Int, totalParts: Int, currentPartProgress: Float): Float {
         val total = totalParts.coerceAtLeast(1)
         val combined = (doneParts.coerceAtLeast(0).toFloat() + currentPartProgress.coerceIn(0f, 1f)) / total.toFloat()
-        return (0.05f + combined * 0.94f).coerceIn(0.05f, 0.99f)
+        return (combined * 0.99f).coerceIn(0f, 0.99f)
     }
 }
 
@@ -324,7 +326,17 @@ class HomeIncomingUploadStore @Inject constructor(
             if (current.isTerminalFailureOrCancel || current.phase == HomeIncomingPhase.COMPLETED) {
                 return@update existing
             }
-            val nextProgress = if (phase == HomeIncomingPhase.WAITING) 0f else maxOf(current.progress, quantized)
+            val nextProgress = when (phase) {
+                HomeIncomingPhase.WAITING,
+                HomeIncomingPhase.PREPARING,
+                HomeIncomingPhase.LOCKING -> 0f
+                HomeIncomingPhase.UPLOADING -> if (current.phase == HomeIncomingPhase.UPLOADING) {
+                    maxOf(current.progress, quantized)
+                } else {
+                    quantized
+                }
+                else -> maxOf(current.progress, quantized)
+            }
             if (current.phase == phase &&
                 abs(current.progress - nextProgress) < 0.005f &&
                 current.statusDetail == statusDetail
@@ -511,10 +523,15 @@ class HomeIncomingUploadStore @Inject constructor(
         mimeType: String,
         fileName: String
     ) {
-        val kind = PreviewImages.kindOf(mimeType, fileName) ?: return
+        val resolvedMime = mimeType.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?: FileUtils.getMimeType(fileName)
+        val kind = PreviewImages.kindOf(resolvedMime, fileName) ?: return
         scope.launch {
             thumbSemaphore.withPermit {
-                if (get(id) == null) return@withPermit
+                val existing = get(id) ?: return@withPermit
+                if (!existing.localThumbPath.isNullOrBlank() && File(existing.localThumbPath).isFile) {
+                    return@withPermit
+                }
                 val target = thumbFileFor(id)
                 val ok = withTimeoutOrNull(THUMB_TIMEOUT_MS) {
                     try {
@@ -546,16 +563,53 @@ class HomeIncomingUploadStore @Inject constructor(
     }
 
     private fun writeImageThumbFromUri(uri: Uri, target: File): Boolean {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val decoded = runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                ?: return@runCatching null
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            var sample = 1
+            while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= THUMB_SHORT_SIDE) sample *= 2
+            val bmp = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+            } ?: return@runCatching null
+            applyExifRotation(uri, bmp)
+        }.getOrNull()
+            ?: if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                runCatching {
+                    context.contentResolver.loadThumbnail(
+                        uri,
+                        android.util.Size(THUMB_SHORT_SIDE, THUMB_SHORT_SIDE),
+                        null
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
             ?: return false
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
-        var sample = 1
-        while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= THUMB_SHORT_SIDE) sample *= 2
-        val decoded = context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
-        } ?: return false
         return saveScaledJpeg(decoded, target)
+    }
+
+    private fun applyExifRotation(uri: Uri, bitmap: Bitmap): Bitmap {
+        val orientation = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                android.media.ExifInterface(stream).getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        }.getOrNull() ?: android.media.ExifInterface.ORIENTATION_NORMAL
+        val degrees = when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (degrees == 0f) return bitmap
+        val matrix = android.graphics.Matrix().apply { postRotate(degrees) }
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated !== bitmap) bitmap.recycle()
+        return rotated
     }
 
     private fun writeVideoThumbFromUri(uri: Uri, target: File): Boolean {

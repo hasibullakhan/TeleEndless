@@ -96,17 +96,29 @@ class PreviewViewModel @Inject constructor(
     private val _isOpening = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
     val isOpening = _isOpening.asStateFlow()
 
+    private val _previewLoading = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
+    val previewLoading = _previewLoading.asStateFlow()
+
+    private val _previewErrors = MutableStateFlow<Map<Long, String>>(emptyMap())
+    val previewErrors = _previewErrors.asStateFlow()
+
     init {
         if (secureSessionManager.decryptedPassword.value == null) {
             secureSessionManager.setSessionPassword(masterPasswordService.getOrCreateDefaultPassword())
         }
-        // Observe both items and secure session state.
+        // Observe items and secure session state so completed downloads immediately clear loading
+        // and trigger decryption for encrypted photos, videos, and files without manual taps.
         viewModelScope.launch {
             kotlinx.coroutines.flow.combine(items, secureSessionManager.decryptedPassword) { itemList, password ->
                 itemList to password
             }.collect { (itemList, password) ->
                 itemList.forEach { file ->
-                    if (file.isEncrypted && file.localPath != null && password != null && !_decryptedPaths.value.containsKey(file.id)) {
+                    val hasLocalFile = file.localPath?.let { File(it).isFile && File(it).length() > 0L } == true
+                    if (hasLocalFile && _previewLoading.value[file.id] == true) {
+                        _previewLoading.value = _previewLoading.value - file.id
+                    }
+                    val hasDecrypted = _decryptedPaths.value[file.id]?.let { File(it).isFile } == true
+                    if (file.isEncrypted && hasLocalFile && password != null && !hasDecrypted && !_previewErrors.value.containsKey(file.id)) {
                         decryptForPreview(file)
                     }
                 }
@@ -119,23 +131,19 @@ class PreviewViewModel @Inject constructor(
         return if (index >= 0) index else 0
     }
 
+    /** Explicit retry or reload for a preview item (handles both missing downloads and failed decryptions). */
     fun downloadForPreview(file: DriveItem.File) {
         // A big file in parts is opened by joining it (joinForOpen), never by fetching its first part.
         if (file.isSplit && file.totalParts > 1) return
-        val localFile = file.localPath?.let { File(it) }
-        if (file.localPath == null || localFile?.exists() != true) {
-            startDownload(file)
-        }
+        ensureLoadedForPreview(file, forceRetry = true)
     }
 
     private fun startDownload(file: DriveItem.File) {
-        if (!isGalleryMode) {
-            driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
-            return
+        _previewLoading.value = _previewLoading.value + (file.id to true)
+        driveRepository.downloadForPreview(file.id, file.parentChatId, file.name) { errorMessage ->
+            _previewLoading.value = _previewLoading.value - file.id
+            _previewErrors.value = _previewErrors.value + (file.id to errorMessage)
         }
-        // Gallery items open in their own viewer since 3.9.5; a stored file id may be from an
-        // earlier app run, so the download always goes through the message.
-        driveRepository.downloadForPreview(file.id, file.parentChatId, file.name)
     }
 
     fun saveToDevice(file: DriveItem.File) {
@@ -151,11 +159,23 @@ class PreviewViewModel @Inject constructor(
 
     fun autoDownloadForPreview(file: DriveItem.File) {
         if (file.isSplit && file.totalParts > 1) return
-        val localFile = file.localPath?.let { File(it) }
-        if (file.localPath == null || localFile?.exists() != true) {
+        if (_previewErrors.value.containsKey(file.id)) return
+        ensureLoadedForPreview(file, forceRetry = false)
+    }
+
+    private fun ensureLoadedForPreview(file: DriveItem.File, forceRetry: Boolean) {
+        if (forceRetry) {
+            _previewErrors.value = _previewErrors.value - file.id
+        }
+        val localFile = file.localPath?.let { File(it) }?.takeIf { it.isFile && it.length() > 0L }
+        if (localFile == null) {
+            if (!forceRetry && _previewLoading.value[file.id] == true) return
             startDownload(file)
-        } else if (file.isEncrypted && !_decryptedPaths.value.containsKey(file.id)) {
-            decryptForPreview(file)
+        } else if (file.isEncrypted) {
+            val hasDecrypted = _decryptedPaths.value[file.id]?.let { File(it).isFile } == true
+            if (!hasDecrypted) {
+                decryptForPreview(file)
+            }
         }
     }
 
@@ -163,10 +183,14 @@ class PreviewViewModel @Inject constructor(
         if (secureSessionManager.decryptedPassword.value == null) {
             secureSessionManager.setSessionPassword(masterPasswordService.getOrCreateDefaultPassword())
         }
-        val localPath = file.localPath ?: return
+        val localPath = file.localPath?.takeIf { File(it).isFile } ?: run {
+            startDownload(file)
+            return
+        }
         if (_isDecrypting.value[file.id] == true) return
 
         viewModelScope.launch {
+            _previewErrors.value = _previewErrors.value - file.id
             _isDecrypting.value = _isDecrypting.value + (file.id to true)
             _isOpening.value = _isOpening.value + (file.id to true)
             withContext(Dispatchers.IO) {
@@ -186,8 +210,8 @@ class PreviewViewModel @Inject constructor(
                     // Account key (3.12.0+) or the old password, whichever made the file.
                     driveKeyRing.decryptFile(encryptedFile, decryptedFile) { progress ->
                         transferRepository.updateTransferManual(
-                            file.remoteUniqueId, 
-                            progress, 
+                            file.remoteUniqueId,
+                            progress,
                             context.getString(R.string.decrypting_perc, (progress * 100).toInt()),
                             throttled = true
                         )
@@ -201,12 +225,17 @@ class PreviewViewModel @Inject constructor(
                     )
 
                     _decryptedPaths.value = _decryptedPaths.value + (file.id to decryptedFile.absolutePath)
+                    _previewErrors.value = _previewErrors.value - file.id
+                    _previewLoading.value = _previewLoading.value - file.id
                 } catch (e: Exception) {
                     e.printStackTrace()
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: context.getString(R.string.gallery_viewer_failed)
+                    _previewErrors.value = _previewErrors.value + (file.id to msg)
+                    _previewLoading.value = _previewLoading.value - file.id
                     transferRepository.updateTransferManual(
                         file.remoteUniqueId,
                         0f,
-                        TransferRepository.Status.FAILED + ": " + (e.message ?: "Decryption failed")
+                        TransferRepository.Status.FAILED + ": " + msg
                     )
                 } finally {
                     _isDecrypting.value = _isDecrypting.value - file.id

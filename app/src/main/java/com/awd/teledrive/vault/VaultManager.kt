@@ -149,7 +149,13 @@ class VaultManager @Inject constructor(
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
     private var lastCloudKeyCheck = 0L
 
-    private class UploadJob(val transferId: String, val uri: Uri, val folderId: String, val slot: String) {
+    private class UploadJob(
+        val transferId: String,
+        val uri: Uri,
+        val folderId: String,
+        val slot: String,
+        val createdSec: Long = 0L
+    ) {
         /**
          * Own copy of the keys, taken when the file was queued: files waiting in the queue still go
          * up when the vault locks meanwhile (leaving the Vault, auto-lock). Wiped once it was sent.
@@ -819,16 +825,48 @@ class VaultManager @Inject constructor(
 
     /** Adds files to the upload queue. Each is encrypted on the phone, then sent to Saved Messages. */
     fun enqueueUploads(uris: List<Uri>, folderId: String) {
-        if (session.currentKeys() == null) return
+        if (uris.isEmpty()) return
+        val baseKeys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return
         val slot = slot()
-        for (uri in uris) {
-            val info = describe(uri)
-            val id = VaultMeta.newId()
-            _transfers.update { it + VaultTransfer(id, info.name, info.size.coerceAtLeast(0), 0, TransferPhase.QUEUED, folderId = folderId, mime = info.mime) }
-            val job = UploadJob(id, uri, folderId, slot)
-            job.keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) }
-            jobs[id] = job
-            uploadQueue.trySend(job)
+        val batchBaseMs = System.currentTimeMillis()
+        scope.launch {
+            try {
+                val described = uris.map { uri ->
+                    val info = describe(uri)
+                    val rawTs = com.awd.teledrive.core.utils.FileTimestampResolver.extractFromUri(
+                        context = context,
+                        uri = uri,
+                        displayName = info.name,
+                        mimeType = info.mime
+                    )
+                    Triple(uri, info, rawTs)
+                }
+                val resolvedMs = com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(
+                    candidates = described.map { it.third },
+                    batchBaseMs = batchBaseMs
+                )
+                described.forEachIndexed { idx, (uri, info, _) ->
+                    val id = VaultMeta.newId()
+                    val createdSec = (resolvedMs[idx] / 1000L).coerceAtLeast(1L)
+                    _transfers.update {
+                        it + VaultTransfer(
+                            id = id,
+                            name = info.name,
+                            totalBytes = info.size.coerceAtLeast(0),
+                            doneBytes = 0,
+                            phase = TransferPhase.QUEUED,
+                            folderId = folderId,
+                            mime = info.mime
+                        )
+                    }
+                    val job = UploadJob(id, uri, folderId, slot, createdSec = createdSec)
+                    job.keys = VaultKeys(baseKeys.vaultKey.copyOf())
+                    jobs[id] = job
+                    uploadQueue.trySend(job)
+                }
+            } finally {
+                baseKeys.wipe()
+            }
         }
     }
 
@@ -963,7 +1001,7 @@ class VaultManager @Inject constructor(
             // goes in parts: parts 2, 3 ... first, part 1 (with the file's caption) last, so the
             // Vault never lists a file whose parts are not all stored.
             val entryId = VaultMeta.newId()
-            val created = nowSec()
+            val created = if (job.createdSec > 0L) job.createdSec else nowSec()
             val encryptedSize = tmp.length()
             val partCount = ((encryptedSize + PART_BYTES - 1) / PART_BYTES).toInt().coerceAtLeast(1)
             val meta = VaultFileMeta(entryId, info.name, info.mime, plainSize, job.folderId, created, 0, partCount)
