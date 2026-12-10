@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.16.0-beta (2026-12-10)
+
+**Instant in-folder uploads & 3 parallel upload lanes on Home (test version)**
+- **Instant in-folder upload placeholders:** Picked files now open the upload confirmation dialog immediately (no waiting for a "Preparing" copy screen). As soon as you confirm, cards appear right inside the target Home folder in both Grid and List views with local photo/video/PDF thumbnails, smooth percentage progress, phase badges (Waiting, Preparing, Encrypting, Uploading, Part X/Y), and inline Cancel, Retry, and Remove buttons.
+- **Zero-flicker hand-over:** Once Telegram confirms an upload, the placeholder hands off cleanly to the real file card without flashing or showing duplicates.
+- **3 parallel upload lanes with big-file isolation:** Home uploads now run up to 3 files at the same time. Large files (256 MB or larger, or split files over 2 GB) are limited to 1 big lane at a time so at least 2 lanes stay open for photos and smaller files to finish fast. Downloads remain sequential.
+- **Parallel status updates & resume:** The Home transfer banner and foreground upload notification now show how many uploads are running concurrently, and interrupted upload jobs reappear as in-folder placeholders when the app restarts.
+
 ## 3.15.2-beta (2026-12-09)
 
 **Audit batch 2 completion, multi-account & updater hardening, login registration & smaller APK (test version)**

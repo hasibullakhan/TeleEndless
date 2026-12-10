@@ -6,6 +6,9 @@ import com.awd.teledrive.core.ConnectivityObserver
 import com.awd.teledrive.data.model.TransferInfo
 import com.awd.teledrive.data.repository.AuthRepository
 import com.awd.teledrive.data.repository.DriveRepository
+import com.awd.teledrive.data.repository.HomeIncomingUpload
+import com.awd.teledrive.data.repository.IncomingUploadMatcher
+import com.awd.teledrive.data.repository.PendingUploadSource
 import com.awd.teledrive.data.repository.ShareRepository
 import com.awd.teledrive.data.repository.TelegramUserProfile
 import com.awd.teledrive.data.repository.TransferRepository
@@ -247,6 +250,61 @@ class HomeViewModel @Inject constructor(
         .map { it?.items ?: emptyList() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    /**
+     * In-folder upload placeholders visible in the currently open Home folder.
+     * Deduplicated against real confirmed files on the exact same emission for zero-flicker hand-over.
+     */
+    val folderIncomingUploads: StateFlow<List<HomeIncomingUpload>> = combine<Any?, List<HomeIncomingUpload>>(
+        listOf<kotlinx.coroutines.flow.Flow<Any?>>(
+            driveRepository.homeIncomingUploads,
+            authRepository.activeSlotId,
+            _currentSection,
+            _currentFolderId,
+            _currentVirtualFolderId,
+            _searchQuery,
+            _filterType,
+            driveRepository.getSavedMessagesChatIdFlow(),
+            folderContent
+        )
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        val uploads = arr[0] as List<HomeIncomingUpload>
+        val slot = arr[1] as String
+        val section = arr[2] as HomeSection
+        val folderId = arr[3] as? Long
+        val virtualId = arr[4] as String
+        val query = arr[5] as String
+        val filter = arr[6] as FilterType
+        val savedChatId = arr[7] as Long
+        val content = arr[8] as? FolderContent
+
+        if (section != HomeSection.HOME || uploads.isEmpty()) return@combine emptyList()
+
+        val realFiles = content?.items?.filterIsInstance<DriveItem.File>().orEmpty()
+        if (realFiles.isNotEmpty()) {
+            driveRepository.onRealFolderFilesObserved(slot, realFiles)
+        }
+        val realFileIds = realFiles.mapTo(HashSet(realFiles.size)) { it.id }
+        val completedSplitGroups = realFiles.mapNotNullTo(HashSet()) { f ->
+            f.splitGroupId?.takeIf { !f.isSplitUploadPending && !f.splitIncomplete }
+        }
+
+        IncomingUploadMatcher.visibleForFolder(
+            uploads = uploads,
+            activeSlot = slot,
+            currentFolderId = folderId,
+            currentVirtualFolderId = virtualId,
+            savedMessagesChatId = savedChatId,
+            searchQuery = query,
+            filterType = filter,
+            realFileIds = realFileIds,
+            completedSplitGroups = completedSplitGroups
+        )
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     init {
         // Make sure the hidden encryption key exists before the first encrypted upload.
         viewModelScope.launch(Dispatchers.IO) {
@@ -445,7 +503,7 @@ class HomeViewModel @Inject constructor(
         encryptFile: Boolean = false,
         sendAsDirectMedia: Boolean = false
     ) {
-        uploadBatch(listOf(File(filePath) to fileName), null, encryptFile, sendAsDirectMedia, null)
+        uploadSources(listOf(PendingUploadSource.FromFile(File(filePath), fileName)), null, encryptFile, sendAsDirectMedia, null)
     }
 
     fun uploadBatch(
@@ -455,6 +513,27 @@ class HomeViewModel @Inject constructor(
         sendAsDirectMedia: Boolean,
         newPassword: String?
     ) {
+        uploadSources(
+            sources = files.map { (file, name) -> PendingUploadSource.FromFile(file, name) },
+            destination = destination,
+            encryptFile = encryptFile,
+            sendAsDirectMedia = sendAsDirectMedia,
+            newPassword = newPassword
+        )
+    }
+
+    /**
+     * Registers in-folder placeholders immediately and starts background staging + 3-lane parallel
+     * upload without blocking the user in a preparing dialog.
+     */
+    fun uploadSources(
+        sources: List<PendingUploadSource>,
+        destination: MoveCopyDestination?,
+        encryptFile: Boolean,
+        sendAsDirectMedia: Boolean,
+        newPassword: String?
+    ) {
+        if (sources.isEmpty()) return
         val chatId = if (destination == null) _currentFolderId.value
             else destination.targetChatId.takeUnless { destination.isRoot || it == 0L }
         val virtualId = when {
@@ -463,38 +542,44 @@ class HomeViewModel @Inject constructor(
             else -> "0"
         }
         val slot = activeSlotId.value
-        // Not tied to this screen: leaving Home while many files are queued never drops the rest.
-        submissionScope.launch {
-            uploadSubmissionMutex.withLock {
-                if (activeSlotId.value != slot) return@withLock
-                if (!newPassword.isNullOrBlank() && !masterPasswordService.isPasswordSet()) {
-                    masterPasswordService.setPassword(newPassword)
-                    secureSessionManager.setSessionPassword(newPassword)
-                }
-                for ((file, name) in files) {
-                    ensureActive()
-                    if (activeSlotId.value != slot) break
-                    try {
-                        driveRepository.uploadFile(
-                            filePath = file.absolutePath,
-                            originalFileName = name,
-                            chatId = chatId,
-                            virtualFolderId = virtualId,
-                            encryptFile = encryptFile,
-                            sendAsDirectMedia = sendAsDirectMedia
-                        )
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        android.util.Log.e("HomeViewModel", "Could not queue upload", error)
-                        transferRepository.addTransfer(
-                            0, "upload_failed_" + System.nanoTime(), name, false,
-                            file.length(), status = TransferRepository.Status.FAILED
-                        )
+        if (!newPassword.isNullOrBlank() && !masterPasswordService.isPasswordSet()) {
+            submissionScope.launch {
+                uploadSubmissionMutex.withLock {
+                    if (activeSlotId.value != slot) return@withLock
+                    if (!masterPasswordService.isPasswordSet()) {
+                        masterPasswordService.setPassword(newPassword)
+                        secureSessionManager.setSessionPassword(newPassword)
                     }
+                    driveRepository.submitHomeUploadBatch(
+                        sources = sources,
+                        chatId = chatId,
+                        virtualFolderId = virtualId,
+                        encryptFile = encryptFile,
+                        sendAsDirectMedia = sendAsDirectMedia
+                    )
                 }
             }
+        } else {
+            driveRepository.submitHomeUploadBatch(
+                sources = sources,
+                chatId = chatId,
+                virtualFolderId = virtualId,
+                encryptFile = encryptFile,
+                sendAsDirectMedia = sendAsDirectMedia
+            )
         }
+    }
+
+    fun cancelIncomingUpload(incomingId: String) {
+        driveRepository.cancelHomeIncomingUpload(incomingId)
+    }
+
+    fun retryIncomingUpload(incomingId: String) {
+        driveRepository.retryHomeIncomingUpload(incomingId)
+    }
+
+    fun removeIncomingUpload(incomingId: String) {
+        driveRepository.removeHomeIncomingUpload(incomingId)
     }
 
     fun downloadFile(messageId: Long, chatId: Long, fileName: String) {

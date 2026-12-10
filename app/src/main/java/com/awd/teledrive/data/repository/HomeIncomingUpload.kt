@@ -1,0 +1,627 @@
+package com.awd.teledrive.data.repository
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.util.Log
+import androidx.compose.runtime.Immutable
+import com.awd.teledrive.core.utils.FileUtils
+import com.awd.teledrive.core.utils.SafeFileName
+import com.awd.teledrive.ui.screens.home.FilterType
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.math.abs
+
+enum class HomeIncomingPhase {
+    WAITING,
+    PREPARING,
+    LOCKING,
+    UPLOADING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+/**
+ * Lightweight descriptor for a picked or shared item before staging/upload starts.
+ * Reading metadata from a [Uri] takes milliseconds so the upload confirm dialog opens immediately.
+ */
+sealed class PendingUploadSource {
+    abstract val displayName: String
+    abstract val sizeBytes: Long
+    abstract val mimeType: String
+
+    data class FromUri(
+        val uri: Uri,
+        override val displayName: String,
+        override val sizeBytes: Long,
+        override val mimeType: String
+    ) : PendingUploadSource()
+
+    data class FromFile(
+        val file: File,
+        override val displayName: String,
+        override val sizeBytes: Long = file.length(),
+        override val mimeType: String = FileUtils.getMimeType(displayName)
+    ) : PendingUploadSource()
+}
+
+@Immutable
+data class HomeIncomingUpload(
+    val id: String,
+    val slot: String,
+    val targetChatId: Long,
+    val targetVirtualFolderId: String = "0",
+    val fileName: String,
+    val mimeType: String,
+    val totalSize: Long,
+    val encrypted: Boolean,
+    val sendAsDirectMedia: Boolean = false,
+    val phase: HomeIncomingPhase = HomeIncomingPhase.WAITING,
+    val progress: Float = 0f,
+    val statusDetail: String? = null,
+    val errorMessage: String? = null,
+    val localThumbPath: String? = null,
+    val transferKey: String? = null,
+    val jobKey: String? = null,
+    val splitGroupId: String? = null,
+    val totalParts: Int = 1,
+    val doneParts: Int = 0,
+    val finalMessageId: Long? = null,
+    val retryUri: String? = null,
+    val retryFilePath: String? = null,
+    val stagedFromUri: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    val isActive: Boolean
+        get() = phase == HomeIncomingPhase.WAITING ||
+            phase == HomeIncomingPhase.PREPARING ||
+            phase == HomeIncomingPhase.LOCKING ||
+            phase == HomeIncomingPhase.UPLOADING
+
+    val isTerminalFailureOrCancel: Boolean
+        get() = phase == HomeIncomingPhase.FAILED || phase == HomeIncomingPhase.CANCELLED
+
+    val canRetry: Boolean
+        get() = isTerminalFailureOrCancel &&
+            (!retryUri.isNullOrBlank() || !retryFilePath.isNullOrBlank() || !splitGroupId.isNullOrBlank())
+
+    fun isApkFile(): Boolean =
+        mimeType.equals("application/vnd.android.package-archive", ignoreCase = true) ||
+            fileName.endsWith(".apk", ignoreCase = true)
+}
+
+/**
+ * Pure matching, deduplication, and progress-scaling rules for [HomeIncomingUpload].
+ * Unit-tested without Android dependencies.
+ */
+object IncomingUploadMatcher {
+
+    fun normalizeSlot(slot: String?): String = slot?.ifBlank { "default" } ?: "default"
+
+    fun normalizeVirtualFolder(virtualFolderId: String?): String =
+        virtualFolderId?.ifBlank { "0" } ?: "0"
+
+    fun normalizeChatId(chatId: Long?, savedMessagesChatId: Long): Long =
+        if (chatId == null || chatId == 0L || (savedMessagesChatId != 0L && chatId == savedMessagesChatId)) {
+            0L
+        } else {
+            chatId
+        }
+
+    fun matchesFolder(
+        upload: HomeIncomingUpload,
+        activeSlot: String,
+        currentFolderId: Long?,
+        currentVirtualFolderId: String,
+        savedMessagesChatId: Long
+    ): Boolean {
+        if (normalizeSlot(upload.slot) != normalizeSlot(activeSlot)) return false
+        if (normalizeVirtualFolder(upload.targetVirtualFolderId) != normalizeVirtualFolder(currentVirtualFolderId)) {
+            return false
+        }
+        val uploadChat = normalizeChatId(upload.targetChatId, savedMessagesChatId)
+        val viewChat = normalizeChatId(currentFolderId, savedMessagesChatId)
+        return uploadChat == viewChat
+    }
+
+    fun matchesQueryAndFilter(
+        upload: HomeIncomingUpload,
+        searchQuery: String,
+        filterType: FilterType
+    ): Boolean {
+        if (searchQuery.isNotBlank() && !upload.fileName.contains(searchQuery, ignoreCase = true)) {
+            return false
+        }
+        return when (filterType) {
+            FilterType.ALL -> true
+            FilterType.PHOTOS -> upload.mimeType.startsWith("image/", ignoreCase = true)
+            FilterType.VIDEOS -> upload.mimeType.startsWith("video/", ignoreCase = true)
+            FilterType.AUDIO -> upload.mimeType.startsWith("audio/", ignoreCase = true)
+            FilterType.DOCUMENTS ->
+                !upload.mimeType.startsWith("image/", ignoreCase = true) &&
+                    !upload.mimeType.startsWith("video/", ignoreCase = true) &&
+                    !upload.mimeType.startsWith("audio/", ignoreCase = true) &&
+                    !upload.isApkFile()
+            FilterType.APKS -> upload.isApkFile()
+        }
+    }
+
+    /**
+     * True once the confirmed Drive item is already present in the folder's real list, so the
+     * placeholder can disappear on the exact same frame with zero flicker and zero duplicates.
+     */
+    fun isHandedOver(
+        upload: HomeIncomingUpload,
+        realFileIds: Set<Long>,
+        completedSplitGroups: Set<String>
+    ): Boolean {
+        val msgId = upload.finalMessageId
+        if (msgId != null && msgId != 0L && msgId in realFileIds) return true
+        val splitGroup = upload.splitGroupId
+        if (upload.phase == HomeIncomingPhase.COMPLETED && !splitGroup.isNullOrBlank() && splitGroup in completedSplitGroups) {
+            return true
+        }
+        return false
+    }
+
+    fun visibleForFolder(
+        uploads: List<HomeIncomingUpload>,
+        activeSlot: String,
+        currentFolderId: Long?,
+        currentVirtualFolderId: String,
+        savedMessagesChatId: Long,
+        searchQuery: String,
+        filterType: FilterType,
+        realFileIds: Set<Long>,
+        completedSplitGroups: Set<String>
+    ): List<HomeIncomingUpload> = uploads
+        .filter { upload ->
+            matchesFolder(upload, activeSlot, currentFolderId, currentVirtualFolderId, savedMessagesChatId) &&
+                matchesQueryAndFilter(upload, searchQuery, filterType) &&
+                !isHandedOver(upload, realFileIds, completedSplitGroups)
+        }
+        .sortedByDescending { it.createdAt }
+
+    /**
+     * Smooth monotonic progress mapping (0..1) across phases:
+     * - Staging + encrypting occupy the first 10% (so progress never jumps backward when upload starts).
+     * - TDLib upload occupies 10%..99% (or 0%..99% when already staged & unencrypted).
+     * - 100% is reached only on Telegram confirmation.
+     */
+    fun scaledProgress(
+        phase: HomeIncomingPhase,
+        rawProgress: Float,
+        encrypted: Boolean,
+        stagedFromUri: Boolean
+    ): Float {
+        val clamped = rawProgress.coerceIn(0f, 1f)
+        return when (phase) {
+            HomeIncomingPhase.WAITING -> 0f
+            HomeIncomingPhase.PREPARING -> if (encrypted) clamped * 0.05f else clamped * 0.10f
+            HomeIncomingPhase.LOCKING -> if (stagedFromUri) 0.05f + clamped * 0.05f else clamped * 0.10f
+            HomeIncomingPhase.UPLOADING -> if (encrypted || stagedFromUri) {
+                (0.10f + clamped * 0.89f).coerceIn(0.10f, 0.99f)
+            } else {
+                (clamped * 0.99f).coerceIn(0f, 0.99f)
+            }
+            HomeIncomingPhase.COMPLETED -> 1f
+            HomeIncomingPhase.FAILED, HomeIncomingPhase.CANCELLED -> clamped
+        }
+    }
+
+    fun splitProgress(doneParts: Int, totalParts: Int, currentPartProgress: Float): Float {
+        val total = totalParts.coerceAtLeast(1)
+        val combined = (doneParts.coerceAtLeast(0).toFloat() + currentPartProgress.coerceIn(0f, 1f)) / total.toFloat()
+        return (0.05f + combined * 0.94f).coerceIn(0.05f, 0.99f)
+    }
+}
+
+/**
+ * In-memory state holder for Home incoming upload placeholders, local thumbnail generation,
+ * and temporary retry copies. Scoped per account slot so switching accounts never leaks items.
+ */
+@Singleton
+class HomeIncomingUploadStore @Inject constructor(
+    @param:ApplicationContext private val context: Context
+) {
+    companion object {
+        private const val TAG = "HomeIncomingStore"
+        private const val THUMBS_DIR = "incoming_thumbs"
+        private const val RETRY_DIR = "incoming_retry"
+        private const val THUMB_TIMEOUT_MS = 20_000L
+        private const val HANDOVER_GRACE_MS = 5_000L
+        private const val THUMB_SHORT_SIDE = 420
+        private const val THUMB_JPEG_QUALITY = 82
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val thumbSemaphore = Semaphore(2)
+    private val _uploads = MutableStateFlow<List<HomeIncomingUpload>>(emptyList())
+    val uploads: StateFlow<List<HomeIncomingUpload>> = _uploads.asStateFlow()
+
+    init {
+        // Clean stale thumbnail & retry files left over from a previous app process.
+        scope.launch {
+            runCatching { File(context.cacheDir, THUMBS_DIR).deleteRecursively() }
+            runCatching { File(context.cacheDir, RETRY_DIR).deleteRecursively() }
+        }
+    }
+
+    private fun thumbsDir(): File = File(context.cacheDir, THUMBS_DIR).apply { mkdirs() }
+    private fun retryDirFor(id: String): File = File(File(context.cacheDir, RETRY_DIR), sanitizeId(id))
+    private fun thumbFileFor(id: String): File = File(thumbsDir(), "${sanitizeId(id)}.jpg")
+    private fun sanitizeId(id: String): String = id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    fun get(id: String): HomeIncomingUpload? = _uploads.value.firstOrNull { it.id == id }
+
+    fun findByTransferKey(transferKey: String): HomeIncomingUpload? =
+        _uploads.value.firstOrNull { it.transferKey == transferKey }
+
+    fun findBySplitGroup(splitGroupId: String): HomeIncomingUpload? =
+        _uploads.value.firstOrNull { it.splitGroupId == splitGroupId }
+
+    fun addBatch(items: List<HomeIncomingUpload>) {
+        if (items.isEmpty()) return
+        _uploads.update { existing ->
+            val existingIds = existing.map { it.id }.toSet()
+            existing + items.filterNot { it.id in existingIds }
+        }
+    }
+
+    fun upsert(item: HomeIncomingUpload) {
+        _uploads.update { existing ->
+            val idx = existing.indexOfFirst { it.id == item.id }
+            if (idx >= 0) {
+                existing.toMutableList().apply { set(idx, item) }
+            } else {
+                existing + item
+            }
+        }
+    }
+
+    fun update(id: String, transform: (HomeIncomingUpload) -> HomeIncomingUpload) {
+        _uploads.update { existing ->
+            val idx = existing.indexOfFirst { it.id == id }
+            if (idx < 0) return@update existing
+            val current = existing[idx]
+            val updated = transform(current)
+            if (updated == current) return@update existing
+            existing.toMutableList().apply { set(idx, updated) }
+        }
+    }
+
+    fun updateProgress(
+        id: String,
+        phase: HomeIncomingPhase,
+        progress: Float,
+        statusDetail: String? = null
+    ) {
+        val quantized = ((progress.coerceIn(0f, 1f) * 100f).toInt()) / 100f
+        _uploads.update { existing ->
+            val idx = existing.indexOfFirst { it.id == id }
+            if (idx < 0) return@update existing
+            val current = existing[idx]
+            if (current.isTerminalFailureOrCancel || current.phase == HomeIncomingPhase.COMPLETED) {
+                return@update existing
+            }
+            val nextProgress = if (phase == HomeIncomingPhase.WAITING) 0f else maxOf(current.progress, quantized)
+            if (current.phase == phase &&
+                abs(current.progress - nextProgress) < 0.005f &&
+                current.statusDetail == statusDetail
+            ) {
+                return@update existing
+            }
+            existing.toMutableList().apply {
+                set(
+                    idx,
+                    current.copy(
+                        phase = phase,
+                        progress = nextProgress,
+                        statusDetail = statusDetail,
+                        errorMessage = null
+                    )
+                )
+            }
+        }
+    }
+
+    fun bindTransferKey(id: String, transferKey: String) {
+        update(id) { it.copy(transferKey = transferKey) }
+    }
+
+    fun bindJobKey(id: String, jobKey: String) {
+        update(id) { it.copy(jobKey = jobKey) }
+    }
+
+    fun bindSplitGroup(id: String, splitGroupId: String, totalParts: Int) {
+        update(id) { it.copy(splitGroupId = splitGroupId, totalParts = totalParts) }
+    }
+
+    fun updateSplitParts(id: String, doneParts: Int, totalParts: Int, progress: Float, statusDetail: String?) {
+        update(id) { current ->
+            if (current.isTerminalFailureOrCancel || current.phase == HomeIncomingPhase.COMPLETED) current
+            else current.copy(
+                phase = HomeIncomingPhase.UPLOADING,
+                doneParts = doneParts,
+                totalParts = totalParts,
+                progress = maxOf(current.progress, ((progress.coerceIn(0f, 0.99f) * 100f).toInt()) / 100f),
+                statusDetail = statusDetail
+            )
+        }
+    }
+
+    fun markCompleted(id: String, finalMessageId: Long?, splitGroupId: String? = null) {
+        update(id) { current ->
+            current.copy(
+                phase = HomeIncomingPhase.COMPLETED,
+                progress = 1f,
+                statusDetail = null,
+                errorMessage = null,
+                finalMessageId = finalMessageId ?: current.finalMessageId,
+                splitGroupId = splitGroupId ?: current.splitGroupId
+            )
+        }
+        // Clean retry copy immediately once Telegram confirmed the upload.
+        scope.launch { runCatching { retryDirFor(id).deleteRecursively() } }
+        // Fallback cleanup in case the user is viewing a different folder when confirmation arrives.
+        scope.launch {
+            delay(HANDOVER_GRACE_MS)
+            val current = get(id)
+            if (current?.phase == HomeIncomingPhase.COMPLETED) {
+                remove(id)
+            }
+        }
+    }
+
+    fun markFailed(id: String, errorMessage: String?, retryFilePath: String? = null) {
+        update(id) { current ->
+            if (current.phase == HomeIncomingPhase.CANCELLED || current.phase == HomeIncomingPhase.COMPLETED) {
+                current
+            } else {
+                current.copy(
+                    phase = HomeIncomingPhase.FAILED,
+                    statusDetail = null,
+                    errorMessage = errorMessage?.takeIf { it.isNotBlank() },
+                    retryFilePath = retryFilePath ?: current.retryFilePath
+                )
+            }
+        }
+    }
+
+    fun markCancelled(id: String, retryFilePath: String? = null) {
+        update(id) { current ->
+            if (current.phase == HomeIncomingPhase.COMPLETED) {
+                current
+            } else {
+                current.copy(
+                    phase = HomeIncomingPhase.CANCELLED,
+                    statusDetail = null,
+                    errorMessage = null,
+                    retryFilePath = retryFilePath ?: current.retryFilePath
+                )
+            }
+        }
+    }
+
+    fun markAllActiveCancelled() {
+        _uploads.update { list ->
+            list.map { item ->
+                if (item.isActive) {
+                    item.copy(phase = HomeIncomingPhase.CANCELLED, statusDetail = null, errorMessage = null)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    fun resetForRetry(id: String) {
+        update(id) { current ->
+            current.copy(
+                phase = HomeIncomingPhase.WAITING,
+                progress = 0f,
+                statusDetail = null,
+                errorMessage = null,
+                transferKey = null,
+                finalMessageId = null
+            )
+        }
+    }
+
+    fun onRealFilesObserved(slot: String, realFileIds: Set<Long>, completedSplitGroups: Set<String>) {
+        if (realFileIds.isEmpty() && completedSplitGroups.isEmpty()) return
+        val normalizedSlot = IncomingUploadMatcher.normalizeSlot(slot)
+        val toClean = ArrayList<String>()
+        _uploads.update { existing ->
+            existing.filterNot { item ->
+                val handedOver = IncomingUploadMatcher.normalizeSlot(item.slot) == normalizedSlot &&
+                    IncomingUploadMatcher.isHandedOver(item, realFileIds, completedSplitGroups)
+                if (handedOver) toClean.add(item.id)
+                handedOver
+            }
+        }
+        if (toClean.isNotEmpty()) {
+            scope.launch {
+                toClean.forEach { cleanupFiles(it) }
+            }
+        }
+    }
+
+    fun remove(id: String) {
+        _uploads.update { existing -> existing.filterNot { it.id == id } }
+        scope.launch { cleanupFiles(id) }
+    }
+
+    private fun cleanupFiles(id: String) {
+        runCatching { thumbFileFor(id).delete() }
+        runCatching { retryDirFor(id).deleteRecursively() }
+    }
+
+    /**
+     * Moves or copies a staged source file into a non-auto-resumed retry directory so the user can
+     * tap Retry on a failed/cancelled placeholder without the file auto-resuming after app restart.
+     */
+    fun preserveRetryFile(id: String, sourceFile: File, fileName: String): String? {
+        if (!sourceFile.isFile) return null
+        return try {
+            val dir = retryDirFor(id).apply { mkdirs() }
+            val target = File(dir, SafeFileName.of(fileName))
+            if (target.absolutePath == sourceFile.absolutePath) return target.absolutePath
+            if (target.exists()) target.delete()
+            if (sourceFile.renameTo(target)) {
+                sourceFile.parentFile?.let { p -> if (p.listFiles().isNullOrEmpty()) p.delete() }
+                target.absolutePath
+            } else if (FileUtils.freeBytes(dir) > sourceFile.length() + FileUtils.SPACE_RESERVE) {
+                sourceFile.copyTo(target, overwrite = true)
+                target.absolutePath
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not preserve retry copy for $id: ${e.message}")
+            null
+        }
+    }
+
+    /** Generates a local JPEG thumbnail in the background (bounded concurrency, 20 s timeout). */
+    fun generateThumbnailAsync(
+        id: String,
+        sourceUri: Uri?,
+        sourceFile: File?,
+        mimeType: String,
+        fileName: String
+    ) {
+        val kind = PreviewImages.kindOf(mimeType, fileName) ?: return
+        scope.launch {
+            thumbSemaphore.withPermit {
+                if (get(id) == null) return@withPermit
+                val target = thumbFileFor(id)
+                val ok = withTimeoutOrNull(THUMB_TIMEOUT_MS) {
+                    try {
+                        when {
+                            sourceFile != null && sourceFile.isFile -> PreviewImages.write(kind, sourceFile, target)
+                            sourceUri != null -> writeThumbFromUri(kind, sourceUri, target)
+                            else -> false
+                        }
+                    } catch (e: OutOfMemoryError) {
+                        false
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Local thumbnail failed for $fileName: ${e.message}")
+                        false
+                    }
+                } == true
+                if (ok && target.isFile && get(id) != null) {
+                    update(id) { it.copy(localThumbPath = target.absolutePath) }
+                } else if (!ok) {
+                    runCatching { target.delete() }
+                }
+            }
+        }
+    }
+
+    private fun writeThumbFromUri(kind: PreviewImages.Kind, uri: Uri, target: File): Boolean = when (kind) {
+        PreviewImages.Kind.IMAGE -> writeImageThumbFromUri(uri, target)
+        PreviewImages.Kind.VIDEO -> writeVideoThumbFromUri(uri, target)
+        PreviewImages.Kind.PDF -> writePdfThumbFromUri(uri, target)
+    }
+
+    private fun writeImageThumbFromUri(uri: Uri, target: File): Boolean {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            ?: return false
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+        var sample = 1
+        while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= THUMB_SHORT_SIDE) sample *= 2
+        val decoded = context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: return false
+        return saveScaledJpeg(decoded, target)
+    }
+
+    private fun writeVideoThumbFromUri(uri: Uri, target: File): Boolean {
+        val retriever = MediaMetadataRetriever()
+        val frame = try {
+            retriever.setDataSource(context, uri)
+            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        } ?: return false
+        return saveScaledJpeg(frame, target)
+    }
+
+    private fun writePdfThumbFromUri(uri: Uri, target: File): Boolean {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                if (renderer.pageCount <= 0) return false
+                renderer.openPage(0).use { page ->
+                    val w = THUMB_SHORT_SIDE
+                    val h = (page.height.toFloat() / page.width.coerceAtLeast(1) * w).toInt().coerceIn(1, w * 2)
+                    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    return saveJpeg(bitmap, target)
+                }
+            }
+        }
+        return false
+    }
+
+    private fun saveScaledJpeg(src: Bitmap, target: File): Boolean {
+        val shortSide = minOf(src.width, src.height).coerceAtLeast(1)
+        val scale = THUMB_SHORT_SIDE.toFloat() / shortSide
+        val out = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                src,
+                (src.width * scale).toInt().coerceAtLeast(1),
+                (src.height * scale).toInt().coerceAtLeast(1),
+                true
+            ).also { if (it !== src) src.recycle() }
+        } else {
+            src
+        }
+        return saveJpeg(out, target)
+    }
+
+    private fun saveJpeg(bitmap: Bitmap, target: File): Boolean {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        return try {
+            FileOutputStream(tmp).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, out) }
+            bitmap.recycle()
+            if (tmp.length() == 0L) {
+                tmp.delete()
+                false
+            } else {
+                if (target.exists()) target.delete()
+                tmp.renameTo(target)
+            }
+        } catch (_: Exception) {
+            runCatching { bitmap.recycle() }
+            runCatching { tmp.delete() }
+            false
+        }
+    }
+}

@@ -649,4 +649,22 @@
     <string name="no_browser_found">লিংক খোলার মতো কোনো ব্রাউজার পাওয়া যায়নি।</string>
     <string name="two_step_page_title">আপনার Telegram পাসওয়ার্ড দিন</string>
     <string name="two_step_forgot_title">পাসওয়ার্ড ভুলে গেছেন?</string>
+
+    <!-- In-folder uploads & parallel upload lanes (3.16.0-beta) -->
+    <string name="incoming_phase_waiting">অপেক্ষায়…</string>
+    <string name="incoming_phase_preparing">প্রস্তুত হচ্ছে…</string>
+    <string name="incoming_phase_locking">এনক্রিপ্ট হচ্ছে…</string>
+    <string name="incoming_phase_uploading">আপলোড হচ্ছে…</string>
+    <string name="incoming_phase_resuming">আবার চালু হচ্ছে…</string>
+    <string name="incoming_phase_failed">আপলোড ব্যর্থ হয়েছে</string>
+    <string name="incoming_phase_cancelled">বাতিল করা হয়েছে</string>
+    <string name="incoming_part_progress">অংশ %1$d/%2$d</string>
+    <string name="incoming_retry">আবার চেষ্টা করুন</string>
+    <string name="incoming_remove">সরান</string>
+    <string name="incoming_cancel">আপলোড বাতিল করুন</string>
+    <string name="incoming_upload_in_progress_toast">এখনও আপলোড হচ্ছে… শেষ হলেই খোলা যাবে।</string>
+    <string name="incoming_retry_source_missing">মূল ফাইলটি আর পাওয়া যাচ্ছে না। আবার বেছে নিয়ে আপলোড করুন।</string>
+    <string name="uploading_parallel_banner">একসাথে %1$dটি ফাইল আপলোড হচ্ছে</string>
+    <string name="uploading_parallel_queued_banner">%1$dটি আপলোড হচ্ছে · %2$dটি অপেক্ষায়</string>
+    <string name="uploading_parallel_notif">%2$dটির মধ্যে %1$dটি আপলোড হচ্ছে (%3$dটি একসাথে)</string>
 </resources>

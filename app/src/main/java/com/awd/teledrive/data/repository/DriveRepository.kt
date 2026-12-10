@@ -63,10 +63,16 @@ class DriveRepository @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val accountDatabaseManager: com.awd.teledrive.di.AccountDatabaseManager,
     private val gallerySettingsStore: com.awd.teledrive.gallery.GallerySettingsStore,
+    private val homeIncomingUploadStore: HomeIncomingUploadStore,
     @param:ApplicationContext private val context: Context
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val splitUploadMutex = kotlinx.coroutines.sync.Mutex()
+    private val smallStagingSemaphore = kotlinx.coroutines.sync.Semaphore(2)
+    private val bigStagingSemaphore = kotlinx.coroutines.sync.Semaphore(1)
+    private val activeStagingCancels = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
+    val homeIncomingUploads: kotlinx.coroutines.flow.StateFlow<List<HomeIncomingUpload>>
+        get() = homeIncomingUploadStore.uploads
     /** Journal of big uploads in parts (on disk, so an interrupted upload can continue). */
     private val splitJobStore by lazy { SplitUploadStore(java.io.File(context.noBackupFilesDir, "split_jobs")) }
     /** Journals of small uploads, so an upload cut off by Android closing the app continues (3.15.0). */
@@ -79,6 +85,7 @@ class DriveRepository @Inject constructor(
     private var savedMessagesChatId: Long = 0
     private val _savedMessagesChatIdFlow = MutableStateFlow(0L)
     fun getSavedMessagesChatIdFlow(): Flow<Long> = _savedMessagesChatIdFlow.asStateFlow()
+    fun currentSavedMessagesChatId(): Long = savedMessagesChatId
 
     private val MANIFEST_PREFIX = "#TELEDRIVE_MANIFEST"
     private val MANIFEST_BACKUP_PREFIX = "#TELEDRIVE_MANIFEST_BACKUP_"
@@ -245,9 +252,19 @@ class DriveRepository @Inject constructor(
             // Unfinished big uploads show as "paused" (not as broken files) until they continue.
             runCatching { splitJobStore.loadAll() }.getOrDefault(emptyList()).forEach {
                 if (it.groupId !in _splitStatus.value) setSplitStatus(it.groupId, SplitUploadStatus(it.doneIds.size, it.partCount, it.totalSize, false))
+                seedIncomingPlaceholderForSplitJob(it)
+            }
+            runCatching { uploadJobStore.loadAll() }.getOrDefault(emptyList()).forEach {
+                seedIncomingPlaceholderForUploadJob(it)
             }
             // Once the account is ready (Saved Messages known), unfinished big uploads continue.
             _savedMessagesChatIdFlow.collect { id -> if (id != 0L) resumeSplitUploads() }
+        }
+        scope.launch {
+            transferRepository.cancelAllEvents.collect {
+                activeStagingCancels.values.forEach { it.complete(Unit) }
+                homeIncomingUploadStore.markAllActiveCancelled()
+            }
         }
         scope.launch {
             var previousSlot = accountDatabaseManager.activeSlotId.value
@@ -2934,13 +2951,373 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    private fun seedIncomingPlaceholderForUploadJob(job: UploadJob): String {
+        val incomingId = "job_${job.key}"
+        if (homeIncomingUploadStore.get(incomingId) == null) {
+            val mime = FileUtils.getMimeType(job.fileName)
+            homeIncomingUploadStore.upsert(
+                HomeIncomingUpload(
+                    id = incomingId,
+                    slot = job.slot.ifBlank { "default" },
+                    targetChatId = job.chatId,
+                    targetVirtualFolderId = IncomingUploadMatcher.normalizeVirtualFolder(job.virtualFolderId),
+                    fileName = job.fileName,
+                    mimeType = mime,
+                    totalSize = job.size,
+                    encrypted = job.encrypt,
+                    sendAsDirectMedia = job.sendAsDirectMedia,
+                    phase = HomeIncomingPhase.WAITING,
+                    jobKey = job.key,
+                    retryFilePath = job.sourcePath,
+                    createdAt = job.createdAt
+                )
+            )
+            homeIncomingUploadStore.generateThumbnailAsync(incomingId, null, File(job.sourcePath), mime, job.fileName)
+        }
+        return incomingId
+    }
+
+    private fun seedIncomingPlaceholderForSplitJob(job: SplitUploadJob): String {
+        val incomingId = "split_${job.groupId}"
+        if (homeIncomingUploadStore.get(incomingId) == null) {
+            val mime = FileUtils.getMimeType(job.fileName)
+            homeIncomingUploadStore.upsert(
+                HomeIncomingUpload(
+                    id = incomingId,
+                    slot = job.slot.ifBlank { "default" },
+                    targetChatId = job.chatId,
+                    targetVirtualFolderId = IncomingUploadMatcher.normalizeVirtualFolder(job.virtualFolderId),
+                    fileName = job.fileName,
+                    mimeType = mime,
+                    totalSize = job.totalSize,
+                    encrypted = job.encrypt,
+                    phase = HomeIncomingPhase.WAITING,
+                    progress = if (job.doneIds.isNotEmpty()) IncomingUploadMatcher.splitProgress(job.doneIds.size, job.partCount, 0f) else 0f,
+                    splitGroupId = job.groupId,
+                    totalParts = job.partCount,
+                    doneParts = job.doneIds.size,
+                    retryFilePath = job.sourcePath,
+                    createdAt = job.createdAt
+                )
+            )
+            homeIncomingUploadStore.generateThumbnailAsync(incomingId, null, File(job.sourcePath), mime, job.fileName)
+        }
+        return incomingId
+    }
+
+    fun onRealFolderFilesObserved(slot: String, files: List<DriveItem.File>) {
+        if (homeIncomingUploadStore.uploads.value.isEmpty()) return
+        val realIds = files.mapTo(HashSet(files.size)) { it.id }
+        val completedSplits = files.mapNotNullTo(HashSet()) { f ->
+            f.splitGroupId?.takeIf { !f.isSplitUploadPending && !f.splitIncomplete }
+        }
+        homeIncomingUploadStore.onRealFilesObserved(slot, realIds, completedSplits)
+    }
+
+    /**
+     * Registers placeholders immediately for every chosen file (0 ms wait), generates local thumbnails
+     * in the background, stages URI sources with big-vs-small isolation so small files never wait
+     * behind a large video copy, and feeds them into the 3-lane parallel upload pipeline.
+     */
+    fun submitHomeUploadBatch(
+        sources: List<PendingUploadSource>,
+        chatId: Long?,
+        virtualFolderId: String?,
+        encryptFile: Boolean,
+        sendAsDirectMedia: Boolean
+    ) {
+        if (sources.isEmpty()) return
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val resolvedVf = IncomingUploadMatcher.normalizeVirtualFolder(virtualFolderId)
+        val resolvedTargetChat = chatId?.takeIf { it != 0L } ?: savedMessagesChatId
+        val shouldEncrypt = encryptFile ||
+            (resolvedTargetChat != 0L && isChatSecure(resolvedTargetChat)) ||
+            (resolvedVf != "0" && isVirtualFolderSecure(resolvedVf))
+
+        val baseTime = System.currentTimeMillis()
+        val entries = sources.mapIndexed { idx, source ->
+            val id = "inc_${System.nanoTime()}_$idx"
+            val fromUri = source as? PendingUploadSource.FromUri
+            val fromFile = source as? PendingUploadSource.FromFile
+            val placeholder = HomeIncomingUpload(
+                id = id,
+                slot = slot,
+                targetChatId = resolvedTargetChat,
+                targetVirtualFolderId = resolvedVf,
+                fileName = source.displayName,
+                mimeType = source.mimeType.ifBlank { FileUtils.getMimeType(source.displayName) },
+                totalSize = source.sizeBytes.coerceAtLeast(0L),
+                encrypted = shouldEncrypt,
+                sendAsDirectMedia = sendAsDirectMedia,
+                phase = HomeIncomingPhase.WAITING,
+                progress = 0f,
+                retryUri = fromUri?.uri?.toString(),
+                retryFilePath = fromFile?.file?.absolutePath,
+                stagedFromUri = fromUri != null,
+                createdAt = baseTime + idx
+            )
+            placeholder to source
+        }
+
+        // 1. Placeholders appear in the target folder on the very next frame.
+        homeIncomingUploadStore.addBatch(entries.map { it.first })
+        startTransferService()
+
+        // 2. Kick off local thumbnail generation immediately for every placeholder (including waiting ones).
+        entries.forEach { (placeholder, source) ->
+            homeIncomingUploadStore.generateThumbnailAsync(
+                id = placeholder.id,
+                sourceUri = (source as? PendingUploadSource.FromUri)?.uri,
+                sourceFile = (source as? PendingUploadSource.FromFile)?.file,
+                mimeType = placeholder.mimeType,
+                fileName = placeholder.fileName
+            )
+        }
+
+        // 3. Stage & enqueue each file, isolating big-file copies from small-file copies.
+        entries.forEach { (placeholder, source) ->
+            launchHomeIncomingUpload(placeholder, source)
+        }
+    }
+
+    private fun launchHomeIncomingUpload(placeholder: HomeIncomingUpload, source: PendingUploadSource) {
+        val cancelSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
+        activeStagingCancels[placeholder.id] = cancelSignal
+        val isBig = UploadLaneScheduler.isBigFile(source.sizeBytes, isSplit = source.sizeBytes > FileUtils.MAX_FILE_SIZE)
+        val semaphore = if (isBig) bigStagingSemaphore else smallStagingSemaphore
+
+        scope.launch {
+            try {
+                when (source) {
+                    is PendingUploadSource.FromFile -> {
+                        if (cancelSignal.isCompleted) {
+                            homeIncomingUploadStore.markCancelled(placeholder.id)
+                            return@launch
+                        }
+                        uploadFile(
+                            filePath = source.file.absolutePath,
+                            originalFileName = source.displayName,
+                            chatId = placeholder.targetChatId.takeIf { it != 0L },
+                            virtualFolderId = placeholder.targetVirtualFolderId,
+                            encryptFile = placeholder.encrypted,
+                            sendAsDirectMedia = placeholder.sendAsDirectMedia,
+                            incomingId = placeholder.id,
+                            stagedFromUri = false
+                        )
+                    }
+                    is PendingUploadSource.FromUri -> {
+                        semaphore.acquire()
+                        val stagedFile: File? = try {
+                            if (cancelSignal.isCompleted) {
+                                homeIncomingUploadStore.markCancelled(placeholder.id)
+                                null
+                            } else {
+                                stageUriForIncomingUpload(
+                                    incomingId = placeholder.id,
+                                    uri = source.uri,
+                                    displayName = source.displayName,
+                                    expectedSize = source.sizeBytes,
+                                    encrypted = placeholder.encrypted,
+                                    cancelSignal = cancelSignal
+                                )
+                            }
+                        } finally {
+                            semaphore.release()
+                        }
+                        if (stagedFile != null && !cancelSignal.isCompleted) {
+                            homeIncomingUploadStore.update(placeholder.id) { current ->
+                                if (current.totalSize <= 0L) current.copy(totalSize = stagedFile.length()) else current
+                            }
+                            uploadFile(
+                                filePath = stagedFile.absolutePath,
+                                originalFileName = source.displayName,
+                                chatId = placeholder.targetChatId.takeIf { it != 0L },
+                                virtualFolderId = placeholder.targetVirtualFolderId,
+                                encryptFile = placeholder.encrypted,
+                                sendAsDirectMedia = placeholder.sendAsDirectMedia,
+                                incomingId = placeholder.id,
+                                stagedFromUri = true
+                            )
+                        } else if (stagedFile != null) {
+                            CacheFiles.deleteStagedUploadCopy(context, stagedFile)
+                            homeIncomingUploadStore.markCancelled(placeholder.id)
+                        }
+                    }
+                }
+            } catch (_: UploadCancelled) {
+                homeIncomingUploadStore.markCancelled(placeholder.id)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: FileUtils.NotEnoughSpaceException) {
+                val msg = context.getString(
+                    R.string.not_enough_space,
+                    android.text.format.Formatter.formatShortFileSize(context, e.needed),
+                    android.text.format.Formatter.formatShortFileSize(context, e.free)
+                )
+                homeIncomingUploadStore.markFailed(placeholder.id, msg)
+            } catch (e: Exception) {
+                Log.e("DriveRepo", "Staging upload ${placeholder.fileName} failed", e)
+                homeIncomingUploadStore.markFailed(placeholder.id, e.message ?: context.getString(R.string.incoming_phase_failed))
+            } finally {
+                activeStagingCancels.remove(placeholder.id, cancelSignal)
+            }
+        }
+    }
+
+    private fun stageUriForIncomingUpload(
+        incomingId: String,
+        uri: android.net.Uri,
+        displayName: String,
+        expectedSize: Long,
+        encrypted: Boolean,
+        cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>
+    ): File {
+        if (cancelSignal.isCompleted) throw UploadCancelled()
+        val knownSize = if (expectedSize > 0L) expectedSize else {
+            runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: -1L
+        }
+        if (knownSize > 0L) {
+            FileUtils.requireSpace(knownSize, context.cacheDir)
+        }
+        val stageDir = File.createTempFile("stage_", ".tmp", context.cacheDir)
+        try {
+            val safeName = SafeFileName.of(displayName)
+            check(stageDir.delete() && stageDir.mkdir())
+            val outFile = File(stageDir, safeName)
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw java.io.IOException(context.getString(R.string.upload_source_gone))
+            homeIncomingUploadStore.updateProgress(
+                incomingId,
+                HomeIncomingPhase.PREPARING,
+                IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.PREPARING, 0f, encrypted, true)
+            )
+            var copied = 0L
+            val buffer = ByteArray(64 * 1024)
+            input.use { ins ->
+                outFile.outputStream().use { outs ->
+                    while (true) {
+                        if (cancelSignal.isCompleted) throw UploadCancelled()
+                        val n = ins.read(buffer)
+                        if (n < 0) break
+                        outs.write(buffer, 0, n)
+                        copied += n
+                        if (knownSize > 0L) {
+                            val raw = (copied.toFloat() / knownSize.toFloat()).coerceIn(0f, 1f)
+                            homeIncomingUploadStore.updateProgress(
+                                incomingId,
+                                HomeIncomingPhase.PREPARING,
+                                IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.PREPARING, raw, encrypted, true)
+                            )
+                        }
+                    }
+                }
+            }
+            if (cancelSignal.isCompleted) throw UploadCancelled()
+            return outFile
+        } catch (e: Exception) {
+            runCatching { stageDir.deleteRecursively() }
+            if (e is UploadCancelled || e is FileUtils.NotEnoughSpaceException) throw e
+            val msg = e.message.orEmpty()
+            if (msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true)) {
+                throw FileUtils.NotEnoughSpaceException(knownSize.coerceAtLeast(0L), FileUtils.freeBytes(context.cacheDir))
+            }
+            throw e
+        }
+    }
+
+    fun cancelHomeIncomingUpload(incomingId: String) {
+        activeStagingCancels[incomingId]?.complete(Unit)
+        val item = homeIncomingUploadStore.get(incomingId) ?: return
+        homeIncomingUploadStore.markCancelled(incomingId)
+        item.transferKey?.let { transferRepository.cancelTransfer(it) }
+        item.splitGroupId?.let { groupId ->
+            transferRepository.cancelTransfer("split_lane_$groupId")
+        }
+    }
+
+    fun retryHomeIncomingUpload(incomingId: String) {
+        val item = homeIncomingUploadStore.get(incomingId) ?: return
+        if (!item.canRetry) {
+            scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                Toast.makeText(context, R.string.incoming_retry_source_missing, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        item.transferKey?.let { transferRepository.removeTransfer(it) }
+        homeIncomingUploadStore.resetForRetry(incomingId)
+
+        val splitGroup = item.splitGroupId
+        if (!splitGroup.isNullOrBlank()) {
+            val savedSplit = runCatching { splitJobStore.load(splitGroup) }.getOrNull()
+            if (savedSplit != null && File(savedSplit.sourcePath).isFile) {
+                if (activeSplitGroups.add(splitGroup)) {
+                    scope.launch {
+                        try {
+                            if (runSplitJob(savedSplit, resumed = true, incomingId = incomingId)) {
+                                scheduleSplitRetry(splitGroup)
+                            }
+                        } finally {
+                            activeSplitGroups.remove(splitGroup)
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        val retryFile = item.retryFilePath?.let { File(it) }?.takeIf { it.isFile }
+        val retryUri = item.retryUri?.takeIf { it.isNotBlank() }?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
+        when {
+            retryFile != null -> {
+                val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
+                launchHomeIncomingUpload(
+                    refreshed,
+                    PendingUploadSource.FromFile(retryFile, refreshed.fileName, retryFile.length(), refreshed.mimeType)
+                )
+            }
+            retryUri != null -> {
+                val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
+                launchHomeIncomingUpload(
+                    refreshed,
+                    PendingUploadSource.FromUri(retryUri, refreshed.fileName, refreshed.totalSize, refreshed.mimeType)
+                )
+            }
+            else -> {
+                homeIncomingUploadStore.markFailed(incomingId, context.getString(R.string.upload_source_gone))
+                scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                    Toast.makeText(context, R.string.incoming_retry_source_missing, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun removeHomeIncomingUpload(incomingId: String) {
+        val item = homeIncomingUploadStore.get(incomingId)
+        if (item?.isActive == true) {
+            cancelHomeIncomingUpload(incomingId)
+        }
+        item?.transferKey?.let { transferRepository.removeTransfer(it) }
+        item?.jobKey?.let { key ->
+            if (key !in runningUploadJobs) runCatching { uploadJobStore.delete(key) }
+        }
+        item?.splitGroupId?.let { groupId ->
+            if (groupId !in activeSplitGroups) {
+                runCatching { splitJobStore.delete(groupId) }
+                setSplitStatus(groupId, null)
+            }
+        }
+        homeIncomingUploadStore.remove(incomingId)
+    }
+
     fun uploadFile(
         filePath: String,
         originalFileName: String,
         chatId: Long? = null,
         virtualFolderId: String? = null,
         encryptFile: Boolean = false,
-        sendAsDirectMedia: Boolean = false
+        sendAsDirectMedia: Boolean = false,
+        incomingId: String? = null,
+        stagedFromUri: Boolean = false
     ) {
         val targetChatId = chatId ?: savedMessagesChatId
         if (targetChatId == 0L) {
@@ -2950,8 +3327,11 @@ class DriveRepository @Inject constructor(
                 fetchFiles()
                 val id = kotlinx.coroutines.withTimeoutOrNull(30_000L) { _savedMessagesChatIdFlow.first { it != 0L } }
                 if (id != null) {
-                    uploadFile(filePath, originalFileName, null, virtualFolderId, encryptFile, sendAsDirectMedia)
+                    uploadFile(filePath, originalFileName, null, virtualFolderId, encryptFile, sendAsDirectMedia, incomingId, stagedFromUri)
                 } else {
+                    if (incomingId != null) {
+                        homeIncomingUploadStore.markFailed(incomingId, context.getString(R.string.incoming_phase_failed))
+                    }
                     transferRepository.addTransfer(
                         0, "upload_failed_" + System.nanoTime(), originalFileName, false,
                         File(filePath).length(), status = TransferRepository.Status.FAILED
@@ -2969,6 +3349,7 @@ class DriveRepository @Inject constructor(
         val uploadSignature = "$targetChatId|${virtualFolderId ?: "0"}|$originalFileName|${sourceFile.length()}"
         if (!inFlightUploads.add(uploadSignature)) {
             CacheFiles.deleteStagedUploadCopy(context, sourceFile)
+            incomingId?.let { homeIncomingUploadStore.remove(it) }
             reportDuplicateSkipped()
             return
         }
@@ -2977,75 +3358,82 @@ class DriveRepository @Inject constructor(
             val uploadSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
             val groupId = FileUtils.generateSplitGroupId()
             activeSplitGroups.add(groupId)
+            val totalPartsEstimate = SplitParts.partCount(sourceFile.length(), FileUtils.MAX_FILE_SIZE)
+            incomingId?.let { homeIncomingUploadStore.bindSplitGroup(it, groupId, totalPartsEstimate) }
             scope.launch {
-                splitUploadMutex.withLock {
-                    val totalSize = sourceFile.length()
-                    val placeholderId = "prep_${System.nanoTime()}"
-                    var saved = false
-                    try {
-                        // The whole file goes into the job folder (private storage, never swept as cache).
-                        // A part is cut from it only just before it is sent: file + one part of space.
-                        val dir = splitJobStore.jobDir(groupId).apply { mkdirs() }
-                        val sourceInJob = File(dir, "source")
-                        val moved = CacheFiles.isStagedUploadCopy(context, sourceFile) && sourceFile.renameTo(sourceInJob)
-                        if (moved) {
-                            sourceFile.parentFile?.let { d -> if (d.listFiles().isNullOrEmpty()) d.delete() }
-                        } else {
-                            if (!FileUtils.hasEnoughSpace(context, totalSize + FileUtils.MAX_FILE_SIZE, dir)) {
-                                splitJobStore.delete(groupId)
-                                CacheFiles.deleteStagedUploadCopy(context, sourceFile)
-                                transferRepository.addTransfer(
-                                    0, placeholderId, originalFileName, false, totalSize,
-                                    status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.split_no_space)
-                                )
-                                return@withLock
-                            }
-                            transferRepository.addTransfer(0, placeholderId, originalFileName, false, totalSize, status = context.getString(R.string.splitting_file, ""))
-                            copyWithProgress(sourceFile, sourceInJob) { progress ->
-                                transferRepository.updateTransferManual(placeholderId, progress, context.getString(R.string.splitting_file_perc, (progress * 100).toInt()), throttled = true)
-                            }
-                            transferRepository.removeTransfer(placeholderId)
-                            CacheFiles.deleteStagedUploadCopy(context, sourceFile)
-                        }
-                        if (sourceInJob.length() != totalSize || totalSize <= 0L) throw java.io.IOException("The file changed while it was prepared")
-                        val job = SplitUploadJob(
-                            groupId = groupId,
-                            slot = uploadSlot,
-                            fileName = originalFileName,
-                            chatId = targetChatId,
-                            virtualFolderId = virtualFolderId,
-                            encrypt = shouldEncrypt,
-                            originalTimestampMillis = originalTimestampMillis,
-                            totalSize = totalSize,
-                            partCount = SplitParts.partCount(totalSize, FileUtils.MAX_FILE_SIZE),
-                            createdAt = System.currentTimeMillis(),
-                            sourcePath = sourceInJob.absolutePath,
-                            partSize = FileUtils.MAX_FILE_SIZE
-                        )
-                        splitJobStore.save(job)
-                        saved = true
-                        if (runSplitJob(job, resumed = false)) scheduleSplitRetry(groupId)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e("DriveRepo", "Split upload failed", e)
-                        if (saved) {
-                            // The journal is on disk: never throw a started upload away, try again later.
-                            scheduleSplitRetry(groupId)
-                        } else {
-                            transferRepository.removeTransfer(placeholderId)
-                            transferRepository.addTransfer(
-                                0, placeholderId + "_f", originalFileName, false, totalSize,
-                                status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.split_fail)
-                            )
-                            CacheFiles.deleteStagedUploadCopy(context, sourceFile)
+                val totalSize = sourceFile.length()
+                val placeholderId = "prep_${System.nanoTime()}"
+                var saved = false
+                try {
+                    // The whole file goes into the job folder (private storage, never swept as cache).
+                    // A part is cut from it only just before it is sent: file + one part of space.
+                    val dir = splitJobStore.jobDir(groupId).apply { mkdirs() }
+                    val sourceInJob = File(dir, "source")
+                    val moved = CacheFiles.isStagedUploadCopy(context, sourceFile) && sourceFile.renameTo(sourceInJob)
+                    if (moved) {
+                        sourceFile.parentFile?.let { d -> if (d.listFiles().isNullOrEmpty()) d.delete() }
+                    } else {
+                        if (!FileUtils.hasEnoughSpace(context, totalSize + FileUtils.MAX_FILE_SIZE, dir)) {
                             splitJobStore.delete(groupId)
-                            setSplitStatus(groupId, null)
+                            CacheFiles.deleteStagedUploadCopy(context, sourceFile)
+                            val msg = context.getString(R.string.split_no_space)
+                            incomingId?.let { homeIncomingUploadStore.markFailed(it, msg) }
+                            transferRepository.addTransfer(
+                                0, placeholderId, originalFileName, false, totalSize,
+                                status = TransferRepository.Status.FAILED + ": " + msg
+                            )
+                            return@launch
                         }
-                    } finally {
-                        activeSplitGroups.remove(groupId)
-                        inFlightUploads.remove(uploadSignature)
+                        transferRepository.addTransfer(0, placeholderId, originalFileName, false, totalSize, status = context.getString(R.string.splitting_file, ""))
+                        copyWithProgress(sourceFile, sourceInJob) { progress ->
+                            transferRepository.updateTransferManual(placeholderId, progress, context.getString(R.string.splitting_file_perc, (progress * 100).toInt()), throttled = true)
+                            incomingId?.let {
+                                homeIncomingUploadStore.updateProgress(it, HomeIncomingPhase.PREPARING, (progress * 0.05f).coerceIn(0f, 0.05f))
+                            }
+                        }
+                        transferRepository.removeTransfer(placeholderId)
+                        CacheFiles.deleteStagedUploadCopy(context, sourceFile)
                     }
+                    if (sourceInJob.length() != totalSize || totalSize <= 0L) throw java.io.IOException("The file changed while it was prepared")
+                    val job = SplitUploadJob(
+                        groupId = groupId,
+                        slot = uploadSlot,
+                        fileName = originalFileName,
+                        chatId = targetChatId,
+                        virtualFolderId = virtualFolderId,
+                        encrypt = shouldEncrypt,
+                        originalTimestampMillis = originalTimestampMillis,
+                        totalSize = totalSize,
+                        partCount = SplitParts.partCount(totalSize, FileUtils.MAX_FILE_SIZE),
+                        createdAt = System.currentTimeMillis(),
+                        sourcePath = sourceInJob.absolutePath,
+                        partSize = FileUtils.MAX_FILE_SIZE
+                    )
+                    splitJobStore.save(job)
+                    saved = true
+                    if (runSplitJob(job, resumed = false, incomingId = incomingId)) scheduleSplitRetry(groupId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("DriveRepo", "Split upload failed", e)
+                    if (saved) {
+                        // The journal is on disk: never throw a started upload away, try again later.
+                        scheduleSplitRetry(groupId)
+                    } else {
+                        transferRepository.removeTransfer(placeholderId)
+                        val msg = context.getString(R.string.split_fail)
+                        incomingId?.let { homeIncomingUploadStore.markFailed(it, msg) }
+                        transferRepository.addTransfer(
+                            0, placeholderId + "_f", originalFileName, false, totalSize,
+                            status = TransferRepository.Status.FAILED + ": " + msg
+                        )
+                        CacheFiles.deleteStagedUploadCopy(context, sourceFile)
+                        splitJobStore.delete(groupId)
+                        setSplitStatus(groupId, null)
+                    }
+                } finally {
+                    activeSplitGroups.remove(groupId)
+                    inFlightUploads.remove(uploadSignature)
                 }
             }
         } else {
@@ -3057,8 +3445,9 @@ class DriveRepository @Inject constructor(
             )
             val release: (Long?) -> Unit = { inFlightUploads.remove(uploadSignature) }
             if (job != null) {
+                incomingId?.let { homeIncomingUploadStore.bindJobKey(it, job.key) }
                 runningUploadJobs.add(job.key)
-                startJobUpload(job, release)
+                startJobUpload(job, release, incomingId = incomingId, stagedFromUri = stagedFromUri)
             } else {
                 uploadSinglePart(
                     filePath = filePath,
@@ -3069,7 +3458,9 @@ class DriveRepository @Inject constructor(
                     encryptFile = shouldEncrypt,
                     sendAsDirectMedia = sendAsDirectMedia,
                     originalTimestampMillis = originalTimestampMillis,
-                    onUploadFinished = release
+                    onUploadFinished = release,
+                    incomingId = incomingId,
+                    stagedFromUri = stagedFromUri
                 )
             }
         }
@@ -3111,7 +3502,15 @@ class DriveRepository @Inject constructor(
         /** Journal of a small upload ([UploadJobStore]); it is finished or kept here (3.15.0). */
         jobKey: String? = null,
         /** Where working copies (exact name, encrypted) are made; default: the app cache. */
-        workDir: java.io.File? = null
+        workDir: java.io.File? = null,
+        /** Associated Home in-folder placeholder id, if started from Home or resumed into Home. */
+        incomingId: String? = null,
+        /** True when this file was staged from a picker URI (used for smooth progress scaling). */
+        stagedFromUri: Boolean = false,
+        /** True for parts sent inside [runSplitJob], which already holds the single big upload lane. */
+        bypassUploadLane: Boolean = false,
+        /** Optional callback for split-part upload progress (0..1). */
+        onPartProgress: ((Float) -> Unit)? = null
     ) {
         startTransferService()
         val isSecure = encryptFile || isChatSecure(targetChatId) || (virtualFolderId != null && isVirtualFolderSecure(virtualFolderId))
@@ -3126,6 +3525,7 @@ class DriveRepository @Inject constructor(
         // Create a unique key for the queue
         val tempId = "up_${System.nanoTime()}"
         runCatching { onQueued?.invoke(tempId) }
+        incomingId?.let { homeIncomingUploadStore.bindTransferKey(it, tempId) }
         val finishReported = java.util.concurrent.atomic.AtomicBoolean(false)
         val reportFinished: (Long?) -> Unit = { id ->
             if (finishReported.compareAndSet(false, true)) runCatching { onUploadFinished?.invoke(id) }
@@ -3133,18 +3533,40 @@ class DriveRepository @Inject constructor(
         val uploadSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val cancelSignal = transferRepository.cancelSignal(tempId)
         val baseDir = workDir ?: jobKey?.let { uploadJobStore.jobDir(it) } ?: context.cacheDir
+        val totalFileSize = File(filePath).length()
+
+        if (onPartProgress != null) {
+            transferRepository.registerUploadProgressListener(tempId, onPartProgress)
+        } else if (incomingId != null) {
+            transferRepository.registerUploadProgressListener(tempId) { raw ->
+                homeIncomingUploadStore.updateProgress(
+                    incomingId,
+                    HomeIncomingPhase.UPLOADING,
+                    IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.UPLOADING, raw, isSecure, stagedFromUri)
+                )
+            }
+        }
 
         transferRepository.enqueueTransfer(
             fileId = 0,
             remoteUniqueId = tempId,
             fileName = originalFileName,
             isDownload = false,
-            totalSize = File(filePath).length(),
+            totalSize = totalFileSize,
             localPath = if (isSecure) null else filePath, // Track by path if not encrypting
+            isBigUpload = UploadLaneScheduler.isBigFile(totalFileSize, isSplit = deleteSourceAfter),
+            bypassUploadLane = bypassUploadLane,
             onDropped = {
-                // Taken out of the queue before it ran (cancel): the journal goes with it.
+                // Taken out of the queue before it ran (cancel): preserve retry copy if needed, then drop journal.
+                val preserved = if (incomingId != null && onPartProgress == null && homeIncomingUploadStore.get(incomingId)?.retryUri.isNullOrBlank()) {
+                    homeIncomingUploadStore.preserveRetryFile(incomingId, File(filePath), originalFileName)
+                } else null
                 jobKey?.let { uploadJobStore.delete(it); runningUploadJobs.remove(it) }
+                transferRepository.unregisterUploadProgressListener(tempId)
                 transferRepository.releaseUpload(tempId)
+                if (incomingId != null && onPartProgress == null) {
+                    homeIncomingUploadStore.markCancelled(incomingId, preserved)
+                }
                 reportFinished(null)
             }
         ) {
@@ -3209,6 +3631,13 @@ class DriveRepository @Inject constructor(
                             context.getString(R.string.encrypting_perc, (progress * 100).toInt()),
                             throttled = true
                         )
+                        if (incomingId != null && onPartProgress == null) {
+                            homeIncomingUploadStore.updateProgress(
+                                incomingId,
+                                HomeIncomingPhase.LOCKING,
+                                IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.LOCKING, progress, true, stagedFromUri)
+                            )
+                        }
                     }
                     finalPath = tempEncFile!!.absolutePath
                     finalCaption = if (caption != null) "$caption [ENC]" else "$originalFileName [ENC]"
@@ -3224,6 +3653,13 @@ class DriveRepository @Inject constructor(
             // Synchronously bind finalPath to the active transfer BEFORE calling SendMessage so 0%->100% UpdateFile events always match
             transferRepository.updateTransferBindingSync(tempId, tempId, 0, finalPath)
             transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.UPLOADING)
+            if (incomingId != null && onPartProgress == null) {
+                homeIncomingUploadStore.updateProgress(
+                    incomingId,
+                    HomeIncomingPhase.UPLOADING,
+                    IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.UPLOADING, 0f, isSecure, stagedFromUri)
+                )
+            }
 
             // Build 100% lossless Telegram message content:
             // Never use InputMessagePhoto because Telegram compresses photos, strips EXIF metadata, and discards original filenames.
@@ -3300,22 +3736,25 @@ class DriveRepository @Inject constructor(
                             localPath = if (isSecure) null else filePath,
                             originalTimestamp = resolvedOrigTs
                         )
-                        // Insert provisional item immediately so user sees the file in the folder right away
-                        scope.launch {
-                            val provisionalEntity = mapMessageToEntity(targetChatId, result)
-                            if (provisionalEntity != null) {
-                                driveDao.insertItemsPreservingStarred(
-                                    listOf(
-                                        provisionalEntity.copy(
-                                            name = originalFileName,
-                                            size = exactOriginalSize ?: provisionalEntity.size,
-                                            virtualParentId = resolvedVfId,
-                                            isEncrypted = isSecure,
-                                            createdAt = resolvedOrigTs,
-                                            thumbnailPath = provisionalEntity.thumbnailPath ?: generatedThumbInfo?.first
+                        // Insert provisional item only when no Home incoming placeholder is already representing
+                        // this upload in the folder (prevents duplicate cards while uploading).
+                        if (incomingId == null) {
+                            scope.launch {
+                                val provisionalEntity = mapMessageToEntity(targetChatId, result)
+                                if (provisionalEntity != null) {
+                                    driveDao.insertItemsPreservingStarred(
+                                        listOf(
+                                            provisionalEntity.copy(
+                                                name = originalFileName,
+                                                size = exactOriginalSize ?: provisionalEntity.size,
+                                                virtualParentId = resolvedVfId,
+                                                isEncrypted = isSecure,
+                                                createdAt = resolvedOrigTs,
+                                                thumbnailPath = provisionalEntity.thumbnailPath ?: generatedThumbInfo?.first
+                                            )
                                         )
                                     )
-                                )
+                                }
                             }
                         }
 
@@ -3402,6 +3841,9 @@ class DriveRepository @Inject constructor(
                                 )
                             )
                         }
+                        if (incomingId != null && onPartProgress == null) {
+                            homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = sentMsg.id)
+                        }
                         transferRepository.updateTransferManual(activeUniqueId, 1.0f, TransferRepository.Status.COMPLETED)
                         if (activeUniqueId != tempId) {
                             transferRepository.updateTransferManual(tempId, 1.0f, TransferRepository.Status.COMPLETED)
@@ -3426,10 +3868,21 @@ class DriveRepository @Inject constructor(
                             // (not counted as a failure; Gallery and Vault already did this).
                             floodWaits++
                             val waitSec = (wait + 1).coerceAtMost(MAX_FLOOD_WAIT_SEC)
-                            transferRepository.updateTransferManual(tempId, 0f, context.getString(R.string.upload_flood_wait, waitSec))
+                            val waitText = context.getString(R.string.upload_flood_wait, waitSec)
+                            transferRepository.updateTransferManual(tempId, 0f, waitText)
+                            if (incomingId != null && onPartProgress == null) {
+                                homeIncomingUploadStore.updateProgress(incomingId, HomeIncomingPhase.WAITING, 0f, statusDetail = waitText)
+                            }
                             kotlinx.coroutines.withTimeoutOrNull(waitSec * 1000L) { cancelSignal.await() }
                             checkCancel()
                             transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.UPLOADING)
+                            if (incomingId != null && onPartProgress == null) {
+                                homeIncomingUploadStore.updateProgress(
+                                    incomingId,
+                                    HomeIncomingPhase.UPLOADING,
+                                    IncomingUploadMatcher.scaledProgress(HomeIncomingPhase.UPLOADING, 0f, isSecure, stagedFromUri)
+                                )
+                            }
                             continue
                         }
                         failReason = outcome.error?.message?.takeIf { it.isNotBlank() } ?: "Send failed"
@@ -3456,6 +3909,14 @@ class DriveRepository @Inject constructor(
                         transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.CANCELLED)
                     } else if (finishedMessageId == null) {
                         transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + (failReason ?: "Upload failed"))
+                    }
+                    // Preserve a local retry copy for non-URI Home uploads before temp/journal files are deleted.
+                    var preservedRetryPath: String? = null
+                    if (incomingId != null && onPartProgress == null && finishedMessageId == null) {
+                        val existingPlaceholder = homeIncomingUploadStore.get(incomingId)
+                        if (existingPlaceholder?.retryUri.isNullOrBlank()) {
+                            preservedRetryPath = homeIncomingUploadStore.preserveRetryFile(incomingId, java.io.File(filePath), originalFileName)
+                        }
                     }
                     // Working copies are never needed again: a later try makes new ones.
                     try {
@@ -3490,7 +3951,15 @@ class DriveRepository @Inject constructor(
                     } catch (e: Exception) {
                         Log.e("DriveRepo", "Failed to cleanup temp files", e)
                     }
+                    transferRepository.unregisterUploadProgressListener(tempId)
                     transferRepository.releaseUpload(tempId)
+                    if (incomingId != null && onPartProgress == null) {
+                        if (cancelled) {
+                            homeIncomingUploadStore.markCancelled(incomingId, preservedRetryPath)
+                        } else if (finishedMessageId == null) {
+                            homeIncomingUploadStore.markFailed(incomingId, failReason ?: context.getString(R.string.incoming_phase_failed), preservedRetryPath)
+                        }
+                    }
                     reportFinished(finishedMessageId)
                 }
             }
@@ -4199,7 +4668,39 @@ class DriveRepository @Inject constructor(
      *
      * Returns true when the job paused and should be tried again later.
      */
-    private suspend fun runSplitJob(start: SplitUploadJob, resumed: Boolean): Boolean {
+    private suspend fun runSplitJob(start: SplitUploadJob, resumed: Boolean, incomingId: String? = null): Boolean {
+        val effectiveIncomingId = incomingId ?: seedIncomingPlaceholderForSplitJob(start)
+        val laneKey = "split_lane_${start.groupId}"
+        val laneCancelSignal = transferRepository.cancelSignal(laneKey)
+        return try {
+            transferRepository.withUploadLane(laneKey, isBig = true, cancelSignal = laneCancelSignal) {
+                splitUploadMutex.withLock {
+                    runSplitJobInBigLane(start, resumed, effectiveIncomingId)
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (laneCancelSignal.isCompleted) {
+                homeIncomingUploadStore.markCancelled(effectiveIncomingId)
+                // Clean up journal if cancelled while waiting for the big lane.
+                val ids = LinkedHashSet<Long>(start.doneIds)
+                findPartCopies(start.slot, start.chatId, start.groupId, start.partCount)?.values?.flatten()?.forEach { ids += it.messageId }
+                val gone = deleteMessagesConfirmed(start.slot, start.chatId, ids.toList())
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == start.slot) {
+                    gone.forEach { driveDao.deleteItemCompletely(it, start.chatId) }
+                }
+                splitJobStore.delete(start.groupId)
+                splitRetryDelayMs.remove(start.groupId)
+                setSplitStatus(start.groupId, null)
+                false
+            } else {
+                throw e
+            }
+        } finally {
+            transferRepository.releaseUpload(laneKey)
+        }
+    }
+
+    private suspend fun runSplitJobInBigLane(start: SplitUploadJob, resumed: Boolean, effectiveIncomingId: String): Boolean {
         var job = start
         val runStartedAt = System.currentTimeMillis()
         val holdKey = "split_${job.groupId}"
@@ -4210,6 +4711,13 @@ class DriveRepository @Inject constructor(
             if (running) {
                 val n = (job.doneIds.size + 1).coerceAtMost(job.partCount)
                 transferRepository.holdService(holdKey, job.fileName + " · " + context.getString(R.string.split_uploading_n, n, job.partCount))
+                homeIncomingUploadStore.updateSplitParts(
+                    id = effectiveIncomingId,
+                    doneParts = job.doneIds.size,
+                    totalParts = job.partCount,
+                    progress = IncomingUploadMatcher.splitProgress(job.doneIds.size, job.partCount, 0f),
+                    statusDetail = context.getString(R.string.incoming_part_progress, n, job.partCount)
+                )
             }
         }
         transferRepository.removeTransfer(splitPausedKey(job.groupId))
@@ -4306,6 +4814,7 @@ class DriveRepository @Inject constructor(
                             val startedAt = System.currentTimeMillis()
                             val finished = kotlinx.coroutines.CompletableDeferred<Long?>()
                             var transferKey: String? = null
+                            val partLabel = context.getString(R.string.incoming_part_progress, index + 1, job.partCount)
                             uploadSinglePart(
                                 part.absolutePath,
                                 job.fileName,
@@ -4318,8 +4827,22 @@ class DriveRepository @Inject constructor(
                                 originalTimestampMillis = job.originalTimestampMillis,
                                 onUploadFinished = { messageId -> finished.complete(messageId) },
                                 keepSourceOnFailure = true,
-                                onQueued = { transferKey = it },
-                                workDir = splitJobStore.jobDir(job.groupId)
+                                onQueued = { key ->
+                                    transferKey = key
+                                    homeIncomingUploadStore.bindTransferKey(effectiveIncomingId, key)
+                                },
+                                workDir = splitJobStore.jobDir(job.groupId),
+                                incomingId = effectiveIncomingId,
+                                bypassUploadLane = true,
+                                onPartProgress = { partProg ->
+                                    homeIncomingUploadStore.updateSplitParts(
+                                        id = effectiveIncomingId,
+                                        doneParts = job.doneIds.size,
+                                        totalParts = job.partCount,
+                                        progress = IncomingUploadMatcher.splitProgress(job.doneIds.size, job.partCount, partProg),
+                                        statusDetail = partLabel
+                                    )
+                                }
                             )
                             val messageId = finished.await()
                             if (messageId != null && messageId != 0L) {
@@ -4376,10 +4899,14 @@ class DriveRepository @Inject constructor(
                 splitRetryDelayMs.remove(job.groupId)
                 setSplitStatus(job.groupId, null)
                 if (fatal) {
+                    val reason = context.getString(R.string.split_source_lost)
+                    homeIncomingUploadStore.markFailed(effectiveIncomingId, reason)
                     transferRepository.addTransfer(
                         0, "split_failed_" + job.groupId, job.fileName, false, job.totalSize,
-                        status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.split_source_lost)
+                        status = TransferRepository.Status.FAILED + ": " + reason
                     )
+                } else {
+                    homeIncomingUploadStore.markCancelled(effectiveIncomingId)
                 }
                 return false
             }
@@ -4392,6 +4919,11 @@ class DriveRepository @Inject constructor(
                 splitJobStore.delete(job.groupId)
                 splitRetryDelayMs.remove(job.groupId)
                 setSplitStatus(job.groupId, null)
+                homeIncomingUploadStore.markCompleted(
+                    effectiveIncomingId,
+                    finalMessageId = job.doneIds.firstOrNull(),
+                    splitGroupId = job.groupId
+                )
                 return false
             }
             waitForAccount -> {
@@ -4401,9 +4933,11 @@ class DriveRepository @Inject constructor(
             else -> {
                 // Paused: the journal and the file stay, the upload continues later by itself.
                 publish(running = false)
+                val pausedMsg = context.getString(R.string.split_upload_paused)
+                homeIncomingUploadStore.markFailed(effectiveIncomingId, pausedMsg)
                 transferRepository.addTransfer(
                     0, splitPausedKey(job.groupId), job.fileName, false,
-                    job.totalSize, status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.split_upload_paused)
+                    job.totalSize, status = TransferRepository.Status.FAILED + ": " + pausedMsg
                 )
                 return true
             }
@@ -4464,15 +4998,22 @@ class DriveRepository @Inject constructor(
         null
     }
 
-    private fun startJobUpload(job: UploadJob, onFinished: ((Long?) -> Unit)? = null) {
+    private fun startJobUpload(
+        job: UploadJob,
+        onFinished: ((Long?) -> Unit)? = null,
+        incomingId: String? = null,
+        stagedFromUri: Boolean = false
+    ) {
         runningUploadJobs.add(job.key)
         if (!File(job.sourcePath).isFile) {
             uploadJobStore.delete(job.key)
             runningUploadJobs.remove(job.key)
+            val reason = context.getString(R.string.upload_source_gone)
+            incomingId?.let { homeIncomingUploadStore.markFailed(it, reason) }
             runCatching { onFinished?.invoke(null) }
             transferRepository.addTransfer(
                 0, "upload_gone_" + job.key, job.fileName, false, job.size,
-                status = TransferRepository.Status.FAILED + ": " + context.getString(R.string.upload_source_gone)
+                status = TransferRepository.Status.FAILED + ": " + reason
             )
             return
         }
@@ -4486,7 +5027,9 @@ class DriveRepository @Inject constructor(
             sendAsDirectMedia = job.sendAsDirectMedia,
             originalTimestampMillis = job.originalTimestampMillis,
             onUploadFinished = onFinished,
-            jobKey = job.key
+            jobKey = job.key,
+            incomingId = incomingId,
+            stagedFromUri = stagedFromUri
         )
     }
 
@@ -4537,6 +5080,7 @@ class DriveRepository @Inject constructor(
 
     private suspend fun resumeUploadJob(job: UploadJob) {
         runningUploadJobs.add(job.key)
+        val incomingId = seedIncomingPlaceholderForUploadJob(job)
         val copies = findUploadCopies(job)
         if (copies == null) {
             runningUploadJobs.remove(job.key) // Telegram did not answer: try again on the next trigger
@@ -4551,12 +5095,20 @@ class DriveRepository @Inject constructor(
                 Log.i("DriveRepo", "Upload ${job.key} had arrived before the app closed")
                 uploadJobStore.delete(job.key)
                 runningUploadJobs.remove(job.key)
+                homeIncomingUploadStore.remove(incomingId)
                 fetchFiles(if (job.chatId == savedMessagesChatId) null else job.chatId, forceRefresh = true)
             }
-            is UploadResumePlan.Action.Send -> startJobUpload(job)
+            is UploadResumePlan.Action.Send -> startJobUpload(job, incomingId = incomingId)
             is UploadResumePlan.Action.Wait -> scope.launch {
                 // TDLib continues this send by itself after the restart: wait for it, never send twice.
                 val rowKey = "resume_" + job.key
+                homeIncomingUploadStore.bindTransferKey(incomingId, rowKey)
+                homeIncomingUploadStore.updateProgress(
+                    incomingId,
+                    HomeIncomingPhase.UPLOADING,
+                    0.5f,
+                    statusDetail = context.getString(R.string.incoming_phase_resuming)
+                )
                 transferRepository.addTransfer(0, rowKey, job.fileName, false, job.size, status = context.getString(R.string.upload_resuming))
                 startTransferService()
                 transferRepository.holdService(rowKey, job.fileName + " · " + context.getString(R.string.upload_resuming))
@@ -4568,14 +5120,17 @@ class DriveRepository @Inject constructor(
                         ?.let { m -> (m.content as? TdApi.MessageDocument)?.document?.document?.id ?: (m.content as? TdApi.MessageVideo)?.video?.video?.id } ?: 0
                     transferRepository.registerActiveSend(rowKey, TransferRepository.ActiveSend(job.chatId, action.messageId, fileId, job.slot))
                     val signal = transferRepository.cancelSignal(rowKey)
-                    when (awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal)) {
+                    when (val outcome = awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal)) {
                         is SendOutcome.Sent -> {
                             transferRepository.updateTransferManual(rowKey, 1f, TransferRepository.Status.COMPLETED)
+                            homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = outcome.message.id)
                             uploadJobStore.delete(job.key)
                             runningUploadJobs.remove(job.key)
                         }
                         is SendOutcome.Cancelled -> {
                             deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
+                            val preserved = homeIncomingUploadStore.preserveRetryFile(incomingId, File(job.sourcePath), job.fileName)
+                            homeIncomingUploadStore.markCancelled(incomingId, preserved)
                             uploadJobStore.delete(job.key)
                             runningUploadJobs.remove(job.key)
                         }
@@ -4583,7 +5138,7 @@ class DriveRepository @Inject constructor(
                             // Failed or stuck: remove that copy and send the file again.
                             deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
                             transferRepository.removeTransfer(rowKey)
-                            startJobUpload(job)
+                            startJobUpload(job, incomingId = incomingId)
                         }
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -4639,21 +5194,23 @@ class DriveRepository @Inject constructor(
             val jobs = runCatching { splitJobStore.loadAll() }.getOrDefault(emptyList())
                 .filter { it.slot == slot && activeSplitGroups.add(it.groupId) }
             if (jobs.isEmpty()) return@launch
-            jobs.forEach { setSplitStatus(it.groupId, SplitUploadStatus(it.doneIds.size, it.partCount, it.totalSize, false)) }
+            jobs.forEach {
+                setSplitStatus(it.groupId, SplitUploadStatus(it.doneIds.size, it.partCount, it.totalSize, false))
+                seedIncomingPlaceholderForSplitJob(it)
+            }
             for (job in jobs) {
-                splitUploadMutex.withLock {
-                    try {
-                        // Read the journal again: it may have moved on while this waited for the lock.
-                        val current = splitJobStore.load(job.groupId)
-                        if (current != null && runSplitJob(current, resumed = true)) scheduleSplitRetry(job.groupId)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e("DriveRepo", "Resuming split upload ${job.groupId} failed", e)
-                        scheduleSplitRetry(job.groupId)
-                    } finally {
-                        activeSplitGroups.remove(job.groupId)
-                    }
+                try {
+                    // Read the journal again: it may have moved on while waiting for the big lane.
+                    val current = splitJobStore.load(job.groupId)
+                    val incomingId = "split_${job.groupId}"
+                    if (current != null && runSplitJob(current, resumed = true, incomingId = incomingId)) scheduleSplitRetry(job.groupId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("DriveRepo", "Resuming split upload ${job.groupId} failed", e)
+                    scheduleSplitRetry(job.groupId)
+                } finally {
+                    activeSplitGroups.remove(job.groupId)
                 }
             }
         }

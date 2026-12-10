@@ -652,4 +652,22 @@
     <string name="no_browser_found">No browser found to open the link.</string>
     <string name="two_step_page_title">Enter your Telegram password</string>
     <string name="two_step_forgot_title">Forgot your password?</string>
+
+    <!-- In-folder uploads & parallel upload lanes (3.16.0-beta) -->
+    <string name="incoming_phase_waiting">Waiting…</string>
+    <string name="incoming_phase_preparing">Preparing…</string>
+    <string name="incoming_phase_locking">Encrypting…</string>
+    <string name="incoming_phase_uploading">Uploading…</string>
+    <string name="incoming_phase_resuming">Resuming…</string>
+    <string name="incoming_phase_failed">Upload failed</string>
+    <string name="incoming_phase_cancelled">Cancelled</string>
+    <string name="incoming_part_progress">Part %1$d/%2$d</string>
+    <string name="incoming_retry">Retry</string>
+    <string name="incoming_remove">Remove</string>
+    <string name="incoming_cancel">Cancel upload</string>
+    <string name="incoming_upload_in_progress_toast">Still uploading… it will open once finished.</string>
+    <string name="incoming_retry_source_missing">Original file is no longer accessible. Pick it again to upload.</string>
+    <string name="uploading_parallel_banner">Uploading %1$d files</string>
+    <string name="uploading_parallel_queued_banner">Uploading %1$d files · %2$d waiting</string>
+    <string name="uploading_parallel_notif">Uploading %1$d of %2$d (%3$d running)</string>
 </resources>

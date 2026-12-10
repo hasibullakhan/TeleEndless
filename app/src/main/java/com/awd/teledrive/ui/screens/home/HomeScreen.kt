@@ -197,7 +197,10 @@ import com.awd.teledrive.ui.screens.common.rememberThumbnailRequest
 import com.awd.teledrive.core.ConnectivityObserver
 import com.awd.teledrive.core.utils.FileUtils
 import com.awd.teledrive.data.model.TransferInfo
+import com.awd.teledrive.data.repository.HomeIncomingUpload
+import com.awd.teledrive.data.repository.PendingUploadSource
 import com.awd.teledrive.data.repository.TelegramUserProfile
+import com.awd.teledrive.data.repository.TransferRepository
 import com.awd.teledrive.domain.model.DriveItem
 import com.awd.teledrive.domain.model.MoveCopyDestination
 import com.awd.teledrive.ui.screens.auth.TeleNestWelcomeSplashScreen
@@ -232,6 +235,7 @@ fun HomeScreen(
 ) {
     val folderContent by viewModel.folderContent.collectAsState()
     val items = folderContent?.items ?: emptyList()
+    val incomingUploads by viewModel.folderIncomingUploads.collectAsState()
     val allFolders by viewModel.allFolders.collectAsState()
     val totalStorageUsed by viewModel.totalStorageUsed.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
@@ -267,6 +271,7 @@ fun HomeScreen(
 
     HomeContent(
         items = items,
+        incomingUploads = incomingUploads,
         allFolders = allFolders,
         activeTransfers = viewModel.activeTransfers,
         totalStorageUsed = totalStorageUsed,
@@ -308,6 +313,10 @@ fun HomeScreen(
         isPasswordSet = viewModel.isPasswordSet(),
         onUploadFile = viewModel::uploadFile,
         onUploadBatch = viewModel::uploadBatch,
+        onUploadSources = viewModel::uploadSources,
+        onCancelIncomingUpload = viewModel::cancelIncomingUpload,
+        onRetryIncomingUpload = viewModel::retryIncomingUpload,
+        onRemoveIncomingUpload = viewModel::removeIncomingUpload,
         onDeleteItems = viewModel::deleteItems,
         onPermanentlyDeleteItems = viewModel::permanentlyDeleteItems,
         onRestoreItems = viewModel::restoreItemsFromTrash,
@@ -338,6 +347,7 @@ fun HomeScreen(
 @Composable
 fun HomeContent(
     items: List<DriveItem>,
+    incomingUploads: List<HomeIncomingUpload> = emptyList(),
     allFolders: List<DriveItem.Folder> = emptyList(),
     activeTransfers: StateFlow<List<TransferInfo>>? = null,
     totalStorageUsed: Long,
@@ -382,6 +392,14 @@ fun HomeContent(
         { files, _, encrypt, direct, _ ->
             files.forEach { (file, name) -> onUploadFile(file.absolutePath, name, encrypt, direct) }
         },
+    onUploadSources: (List<PendingUploadSource>, MoveCopyDestination?, Boolean, Boolean, String?) -> Unit =
+        { sources, destination, encrypt, direct, password ->
+            val files = sources.filterIsInstance<PendingUploadSource.FromFile>().map { it.file to it.displayName }
+            if (files.isNotEmpty()) onUploadBatch(files, destination, encrypt, direct, password)
+        },
+    onCancelIncomingUpload: (String) -> Unit = {},
+    onRetryIncomingUpload: (String) -> Unit = {},
+    onRemoveIncomingUpload: (String) -> Unit = {},
     onDeleteItems: (List<DriveItem>) -> Unit,
     onPermanentlyDeleteItems: (List<DriveItem>) -> Unit = {},
     onRestoreItems: (List<DriveItem>) -> Unit = {},
@@ -474,7 +492,7 @@ fun HomeContent(
     var folderToMove by remember { mutableStateOf<DriveItem.Folder?>(null) }
     var folderToDownload by remember { mutableStateOf<DriveItem.Folder?>(null) }
     var largeFileToUpload by remember { mutableStateOf<Pair<File, String>?>(null) }
-    var pendingUploadFiles by remember { mutableStateOf<List<Pair<File, String>>>(emptyList()) }
+    var pendingUploadSources by remember { mutableStateOf<List<PendingUploadSource>>(emptyList()) }
     var uploadTargetDestination by remember { mutableStateOf<MoveCopyDestination?>(null) }
     var showUploadDestinationPicker by remember { mutableStateOf(false) }
     var encryptBeforeUpload by remember { mutableStateOf(false) }
@@ -485,109 +503,88 @@ fun HomeContent(
     val transferState = activeTransfers?.collectAsState()
     val activeTransferCount by remember(transferState) { derivedStateOf { transferState?.value?.size ?: 0 } }
 
+    // Reads lightweight URI metadata only (no byte copy yet) so the confirmation dialog opens
+    // immediately; actual staging runs in the background while in-folder placeholders show progress.
     fun preparePickedFiles(uris: List<android.net.Uri>, encrypt: Boolean, shared: Boolean = false) {
         if (uris.isEmpty() || preparationJob?.isActive == true) return
-        preparationProgress = 0 to uris.size
         preparationJob = scope.launch {
-            val prepared = mutableListOf<Pair<File, String>>()
-            var handedOff = false
-            // 3.15.0: a full phone is said plainly (it used to look like "unreadable files").
-            var noSpace: FileUtils.NotEnoughSpaceException? = null
+            val resolved = mutableListOf<PendingUploadSource>()
             try {
                 withContext(Dispatchers.IO) {
-                    val buffer = ByteArray(64 * 1024)
-                    uris.forEachIndexed { index, uri ->
+                    uris.forEach { uri ->
                         ensureActive()
-                        if (noSpace != null) return@forEachIndexed
-                        var partialStage: File? = null
                         try {
-                            val knownSize = runCatching {
-                                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
-                            }.getOrNull() ?: -1L
-                            if (knownSize > 0L) FileUtils.requireSpace(knownSize, context.cacheDir)
-                            val stageDir = File.createTempFile("stage_", ".tmp", context.cacheDir)
-                            partialStage = stageDir
                             val name = File(FileUtils.resolveUriFileName(context, uri)).name
                                 .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "File"
-                            check(stageDir.delete() && stageDir.mkdir())
-                            val file = File(stageDir, name)
-                            val input = context.contentResolver.openInputStream(uri)
-                                ?: throw java.io.IOException("File could not be opened")
-                            input.use {
-                                file.outputStream().use { output ->
-                                    while (true) {
-                                        ensureActive()
-                                        val count = input.read(buffer)
-                                        if (count < 0) break
-                                        output.write(buffer, 0, count)
+                            var size = -1L
+                            runCatching {
+                                context.contentResolver.query(
+                                    uri,
+                                    arrayOf(OpenableColumns.SIZE),
+                                    null,
+                                    null,
+                                    null
+                                )?.use { cursor ->
+                                    if (cursor.moveToFirst()) {
+                                        val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                                        if (idx >= 0 && !cursor.isNull(idx)) size = cursor.getLong(idx)
                                     }
                                 }
                             }
-                            prepared.add(file to name)
-                        } catch (error: kotlinx.coroutines.CancellationException) {
-                            partialStage?.deleteRecursively()
-                            throw error
-                        } catch (error: FileUtils.NotEnoughSpaceException) {
-                            partialStage?.deleteRecursively()
-                            noSpace = error
-                        } catch (error: Exception) {
-                            partialStage?.deleteRecursively()
-                            val msg = error.message.orEmpty()
-                            if (msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true)) {
-                                noSpace = FileUtils.NotEnoughSpaceException(0L, FileUtils.freeBytes(context.cacheDir))
+                            if (size < 0L) {
+                                size = runCatching {
+                                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                                }.getOrNull() ?: -1L
                             }
-                        }
-                        if (index == uris.lastIndex || (index + 1) % 8 == 0) {
-                            withContext(Dispatchers.Main) { preparationProgress = index + 1 to uris.size }
+                            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                                ?.takeIf { it.isNotBlank() && it != "*/*" }
+                                ?: FileUtils.getMimeType(name)
+                            resolved.add(
+                                PendingUploadSource.FromUri(
+                                    uri = uri,
+                                    displayName = name,
+                                    sizeBytes = size.coerceAtLeast(0L),
+                                    mimeType = mime
+                                )
+                            )
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
                         }
                     }
                 }
-                val spaceError = noSpace
-                if (spaceError != null) {
+                if (resolved.size != uris.size) {
                     Toast.makeText(
                         context,
-                        context.getString(
-                            R.string.not_enough_space,
-                            android.text.format.Formatter.formatShortFileSize(context, spaceError.needed),
-                            android.text.format.Formatter.formatShortFileSize(context, spaceError.free)
-                        ),
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else if (prepared.size != uris.size) {
-                    Toast.makeText(
-                        context,
-                        context.getString(R.string.upload_unreadable_files, uris.size - prepared.size),
+                        context.getString(R.string.upload_unreadable_files, uris.size - resolved.size),
                         Toast.LENGTH_LONG
                     ).show()
                 }
-                if (prepared.isNotEmpty()) {
+                if (resolved.isNotEmpty()) {
                     encryptBeforeUpload = encrypt
                     sendAsDirectMedia = false
                     inlineMasterPassword = ""
                     uploadTargetDestination = null
-                    pendingUploadFiles = prepared
+                    pendingUploadSources = resolved
                     showUploadDestinationPicker = shared
-                    handedOff = true
                 }
             } finally {
                 preparationProgress = null
-                if (!handedOff) {
-                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                        prepared.forEach { (file, _) -> file.parentFile?.deleteRecursively() }
-                    }
-                }
             }
         }
     }
 
     fun dismissPendingUploads() {
-        val files = pendingUploadFiles
-        pendingUploadFiles = emptyList()
+        val sources = pendingUploadSources
+        pendingUploadSources = emptyList()
         uploadTargetDestination = null
         scope.launch(Dispatchers.IO) {
-            files.forEach { (file, _) ->
-                file.delete()
-                file.parentFile?.takeIf { it.name.startsWith("stage_") }?.delete()
+            sources.filterIsInstance<PendingUploadSource.FromFile>().forEach { src ->
+                val parent = src.file.parentFile
+                if (parent != null && parent.name.startsWith("stage_")) {
+                    src.file.delete()
+                    parent.delete()
+                }
             }
         }
     }
@@ -599,7 +596,9 @@ fun HomeContent(
     // Handle files shared from external apps (Gallery, File Manager, Google Photos, etc.)
     LaunchedEffect(pendingSharedFiles) {
         if (pendingSharedFiles.isNotEmpty()) {
-            val readyFiles = pendingSharedFiles.toList()
+            val readySources = pendingSharedFiles.map { (file, name) ->
+                PendingUploadSource.FromFile(file, name)
+            }
             onClearPendingSharedFiles()
             encryptBeforeUpload = false
             sendAsDirectMedia = false
@@ -611,7 +610,7 @@ fun HomeContent(
                 targetChatId = currentFolderId ?: 0L,
                 targetVirtualId = currentVirtualFolderId
             )
-            pendingUploadFiles = readyFiles
+            pendingUploadSources = readySources
             // Open the folder selector immediately so user can pick where to upload shared files
             showUploadDestinationPicker = true
         }
@@ -657,7 +656,7 @@ fun HomeContent(
         sendAsDirectMedia = false
         inlineMasterPassword = ""
         uploadTargetDestination = null
-        pendingUploadFiles = listOf(file to file.name)
+        pendingUploadSources = listOf(PendingUploadSource.FromFile(file, file.name))
     }
     val launchCamera: () -> Unit = {
         try {
@@ -914,7 +913,7 @@ fun HomeContent(
         )
     }
 
-    if (showUploadDestinationPicker && pendingUploadFiles.isNotEmpty()) {
+    if (showUploadDestinationPicker && pendingUploadSources.isNotEmpty()) {
         val availableFolders = if (allFolders.isNotEmpty()) allFolders else items.filterIsInstance<DriveItem.Folder>()
         MoveCopyFolderDialog(
             isCopy = true,
@@ -922,7 +921,7 @@ fun HomeContent(
             folders = availableFolders,
             currentFolderId = null,
             currentVirtualFolderId = "0",
-            itemCount = pendingUploadFiles.size,
+            itemCount = pendingUploadSources.size,
             onDismiss = { showUploadDestinationPicker = false },
             onCreateNewFolder = { folderName, isVirtual, parentVfId, onResult ->
                 onCreateFolderForPicker(folderName, isVirtual, parentVfId, onResult)
@@ -934,11 +933,8 @@ fun HomeContent(
         )
     }
 
-    if (pendingUploadFiles.isNotEmpty() && !showUploadDestinationPicker) {
-        val fileSizes by androidx.compose.runtime.produceState(emptyList<Long>(), pendingUploadFiles) {
-            value = withContext(Dispatchers.IO) { pendingUploadFiles.map { it.first.length() } }
-        }
-        val totalBytes = remember(fileSizes) { fileSizes.sum() }
+    if (pendingUploadSources.isNotEmpty() && !showUploadDestinationPicker) {
+        val totalBytes = remember(pendingUploadSources) { pendingUploadSources.sumOf { it.sizeBytes.coerceAtLeast(0L) } }
         val needsNewPassword = encryptBeforeUpload && !isPasswordSet
         val activeDestLabel = uploadTargetDestination?.label
             ?: currentFolderName
@@ -957,7 +953,7 @@ fun HomeContent(
             },
             title = {
                 Text(
-                    text = "Upload ${pendingUploadFiles.size} File${if (pendingUploadFiles.size > 1) "s" else ""}",
+                    text = "Upload ${pendingUploadSources.size} File${if (pendingUploadSources.size > 1) "s" else ""}",
                     fontWeight = FontWeight.Bold
                 )
             },
@@ -970,14 +966,14 @@ fun HomeContent(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            pendingUploadFiles.take(3).forEachIndexed { index, (_, name) ->
+                            pendingUploadSources.take(3).forEach { source ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = name,
+                                        text = source.displayName,
                                         style = MaterialTheme.typography.bodySmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -985,15 +981,15 @@ fun HomeContent(
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = fileSizes.getOrNull(index)?.let(::formatSize).orEmpty(),
+                                        text = if (source.sizeBytes > 0L) formatSize(source.sizeBytes) else "",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
-                            if (pendingUploadFiles.size > 3) {
+                            if (pendingUploadSources.size > 3) {
                                 Text(
-                                    text = "+${pendingUploadFiles.size - 3} more files...",
+                                    text = "+${pendingUploadSources.size - 3} more files...",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -1174,14 +1170,15 @@ fun HomeContent(
                     enabled = !needsNewPassword || inlineMasterPassword.length >= 4,
                     onClick = {
                         val newPassword = inlineMasterPassword.takeIf { needsNewPassword }
-                        val filesToProcess = pendingUploadFiles
-                        pendingUploadFiles = emptyList()
-                        onUploadBatch(filesToProcess, uploadTargetDestination, encryptBeforeUpload, sendAsDirectMedia, newPassword)
+                        val sourcesToProcess = pendingUploadSources
+                        val chosenDest = uploadTargetDestination
+                        pendingUploadSources = emptyList()
                         uploadTargetDestination = null
                         inlineMasterPassword = ""
+                        onUploadSources(sourcesToProcess, chosenDest, encryptBeforeUpload, sendAsDirectMedia, newPassword)
                         Toast.makeText(
                             context,
-                            "Uploading ${filesToProcess.size} file(s) to $activeDestLabel",
+                            "Uploading ${sourcesToProcess.size} file(s) to $activeDestLabel",
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -2596,7 +2593,7 @@ fun HomeContent(
                         }
                     }
 
-                    if (items.isEmpty()) {
+                    if (items.isEmpty() && incomingUploads.isEmpty()) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 val emptyIcon = when {
@@ -2711,18 +2708,40 @@ fun HomeContent(
                                     }
                                 }
 
-                                if (fileItems.isNotEmpty()) {
+                                if (fileItems.isNotEmpty() || incomingUploads.isNotEmpty()) {
                                     item(
                                         key = "header_files",
                                         span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
                                         contentType = "section_header"
                                     ) {
                                         GoogleDriveSectionHeader(
-                                            title = "Files (${fileItems.size})",
+                                            title = "Files (${fileItems.size + incomingUploads.size})",
                                             sortOrder = if (folderItems.isEmpty()) sortOrder else null,
                                             sortAscending = sortAscending,
                                             onToggleSortDirection = onToggleSortDirection
                                         )
+                                    }
+                                    if (incomingUploads.isNotEmpty()) {
+                                        items(
+                                            items = incomingUploads,
+                                            key = { "incoming_${it.id}" },
+                                            contentType = { "incoming_grid" }
+                                        ) { upload ->
+                                            HomeIncomingGridCard(
+                                                item = upload,
+                                                onTapActive = {
+                                                    Toast.makeText(
+                                                        context,
+                                                        R.string.incoming_upload_in_progress_toast,
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                },
+                                                onCancel = { onCancelIncomingUpload(upload.id) },
+                                                onRetry = { onRetryIncomingUpload(upload.id) },
+                                                onRemove = { onRemoveIncomingUpload(upload.id) },
+                                                modifier = Modifier.animateItem()
+                                            )
+                                        }
                                     }
                                     items(
                                         items = fileItems,
@@ -2785,18 +2804,40 @@ fun HomeContent(
                                     }
                                 }
 
-                                if (fileItems.isNotEmpty()) {
+                                if (fileItems.isNotEmpty() || incomingUploads.isNotEmpty()) {
                                     item(
                                         key = "header_files",
                                         contentType = "section_header"
                                     ) {
                                         GoogleDriveSectionHeader(
-                                            title = "Files (${fileItems.size})",
+                                            title = "Files (${fileItems.size + incomingUploads.size})",
                                             sortOrder = if (folderItems.isEmpty()) sortOrder else null,
                                             sortAscending = sortAscending,
                                             onToggleSortDirection = onToggleSortDirection,
                                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                                         )
+                                    }
+                                    if (incomingUploads.isNotEmpty()) {
+                                        items(
+                                            items = incomingUploads,
+                                            key = { "incoming_${it.id}" },
+                                            contentType = { "incoming_list" }
+                                        ) { upload ->
+                                            HomeIncomingListItem(
+                                                item = upload,
+                                                onTapActive = {
+                                                    Toast.makeText(
+                                                        context,
+                                                        R.string.incoming_upload_in_progress_toast,
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                },
+                                                onCancel = { onCancelIncomingUpload(upload.id) },
+                                                onRetry = { onRetryIncomingUpload(upload.id) },
+                                                onRemove = { onRemoveIncomingUpload(upload.id) },
+                                                modifier = Modifier.animateItem()
+                                            )
+                                        }
                                     }
                                     items(
                                         items = fileItems,
@@ -2840,9 +2881,38 @@ private fun HomeTransferBanner(
         enter = fadeIn() + slideInVertically(),
         exit = fadeOut() + slideOutVertically()
     ) {
-        val primaryTransfer = activeTransfers.firstOrNull()
+        val runningUploads = activeTransfers.filter { !it.isDownload && it.status != TransferRepository.Status.QUEUED }
+        val queuedUploads = activeTransfers.filter { !it.isDownload && it.status == TransferRepository.Status.QUEUED }
+        val primaryTransfer = runningUploads.firstOrNull()
+            ?: activeTransfers.firstOrNull { it.status != TransferRepository.Status.QUEUED }
+            ?: activeTransfers.firstOrNull()
         if (primaryTransfer != null) {
-            val pct = (primaryTransfer.progress * 100).toInt().coerceIn(0, 100)
+            val isMultiParallelUpload = runningUploads.size > 1
+            val combinedProgress = if (isMultiParallelUpload) {
+                val totalBytes = runningUploads.sumOf { it.totalSize.coerceAtLeast(0L) }
+                if (totalBytes > 0L) {
+                    val doneBytes = runningUploads.sumOf { (it.progress.coerceIn(0f, 1f) * it.totalSize.coerceAtLeast(0L)).toLong() }
+                    (doneBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    (runningUploads.sumOf { it.progress.coerceIn(0f, 1f).toDouble() } / runningUploads.size).toFloat().coerceIn(0f, 1f)
+                }
+            } else {
+                primaryTransfer.progress.coerceIn(0f, 1f)
+            }
+            val pct = (combinedProgress * 100).toInt().coerceIn(0, 100)
+            val bannerTitle = when {
+                isMultiParallelUpload && queuedUploads.isNotEmpty() ->
+                    stringResource(R.string.uploading_parallel_queued_banner, runningUploads.size, queuedUploads.size)
+                isMultiParallelUpload ->
+                    stringResource(R.string.uploading_parallel_banner, runningUploads.size)
+                else -> buildString {
+                    append(if (primaryTransfer.isDownload) "Downloading " else "Uploading ")
+                    append(primaryTransfer.fileName)
+                    if (activeTransfers.size > 1) {
+                        append(" (+${activeTransfers.size - 1} more)")
+                    }
+                }
+            }
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
                 shape = RoundedCornerShape(14.dp),
@@ -2857,7 +2927,7 @@ private fun HomeTransferBanner(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(
-                            imageVector = if (primaryTransfer.isDownload) Icons.Default.Download else Icons.Default.CloudUpload,
+                            imageVector = if (primaryTransfer.isDownload && !isMultiParallelUpload) Icons.Default.Download else Icons.Default.CloudUpload,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp)
@@ -2865,13 +2935,7 @@ private fun HomeTransferBanner(
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = buildString {
-                                    append(if (primaryTransfer.isDownload) "Downloading " else "Uploading ")
-                                    append(primaryTransfer.fileName)
-                                    if (activeTransfers.size > 1) {
-                                        append(" (+${activeTransfers.size - 1} more)")
-                                    }
-                                },
+                                text = bannerTitle,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -2884,21 +2948,23 @@ private fun HomeTransferBanner(
                                 color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f)
                             )
                         }
-                        IconButton(
-                            onClick = { onCancelTransfer(primaryTransfer.remoteUniqueId) },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Cancel transfer",
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.size(16.dp)
-                            )
+                        if (!isMultiParallelUpload) {
+                            IconButton(
+                                onClick = { onCancelTransfer(primaryTransfer.remoteUniqueId) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Cancel transfer",
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                     Spacer(Modifier.height(6.dp))
                     LinearProgressIndicator(
-                        progress = { primaryTransfer.progress.coerceIn(0f, 1f) },
+                        progress = { combinedProgress },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(4.dp)

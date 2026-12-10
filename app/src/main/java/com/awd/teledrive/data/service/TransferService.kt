@@ -262,8 +262,13 @@ class TransferService : Service() {
                         )
                     } else {
                         val currentIndex = (completedSessionItems.size + 1).coerceAtMost(totalBatchCount)
+                        val runningCount = activeSessionItems.count { it.status != TransferRepository.Status.QUEUED }
                         val text = if (isUploadingSession) {
-                            getString(R.string.uploading_batch_progress, currentIndex, totalBatchCount)
+                            if (runningCount > 1) {
+                                getString(R.string.uploading_parallel_notif, currentIndex, totalBatchCount, runningCount)
+                            } else {
+                                getString(R.string.uploading_batch_progress, currentIndex, totalBatchCount)
+                            }
                         } else {
                             getString(R.string.downloading_batch_progress, currentIndex, totalBatchCount)
                         }

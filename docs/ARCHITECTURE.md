@@ -308,15 +308,15 @@ sequenceDiagram
     participant M as Cloud manifest
 
     U->>H: select files, tap upload
-    H->>D: uploadFile for each file (submission scope, one at a time)
-    Note over D: duplicate guard (chat, folder, name, size), free space check
+    H->>D: submitHomeUploadBatch (instant in-folder placeholders, background staging)
+    Note over D: duplicate guard (chat, folder, name, size), free space check, small/big staging isolation
     D->>D: UploadJobStore: move the staged copy into upload_jobs/key, write job.json
     D->>T: enqueueTransfer
-    Note over T: one active transfer, the next starts when this one ends
+    Note over T: UploadLaneScheduler: up to 3 parallel uploads (max 1 big >= 256 MB or split)
     T->>TD: SendMessage document
     alt sent
         TD-->>D: UpdateMessageSendSucceeded
-        D->>R: store item with its virtual folder
+        D->>R: store item with its virtual folder (hands over placeholder cleanly)
         D->>M: place mark with time, saved after 800 ms
         D->>D: delete the job
     else FLOOD_WAIT or 429
@@ -327,10 +327,10 @@ sequenceDiagram
     else user cancel
         D->>TD: DeleteMessages temp message (stops TDLib)
     end
-    T-->>U: progress and notification
+    T-->>U: progress, in-folder placeholder updates and notification
 ```
 
-- After an app kill, `resumeUploadJobs` (same triggers as split uploads) reads the local history for a copy with the same caption: sent = done, still sending = wait, failed or none = send again (max 5 attempts).
+- After an app kill, `resumeUploadJobs` (same triggers as split uploads) reads the local history for a copy with the same caption: sent = done, still sending = wait, failed or none = send again (max 5 attempts). Pending upload and split journals also seed `HomeIncomingUploadStore` placeholders on startup.
 - Encryption streams through `StreamingGcm` (AES-CTR + GHASH, byte-identical to `AES/GCM/NoPadding`), so a big file never sits in memory.
 
 ### 6.1b Big files (over 1.95 GB) since 3.14.3-beta
@@ -522,10 +522,11 @@ stateDiagram-v2
     Cancelled --> [*]
 ```
 
-- Drive runs **one transfer at a time**; the queue always moves on when a transfer's work ends (success, failure or exception).
-- A file update from TDLib only matches a transfer by local path, unique id or a real file id. Thumbnail, Vault and manifest transfers are never attached to a running upload.
+- Drive uploads run up to **3 in parallel** via `UploadLaneScheduler` (max **1 big** file `>= 256 MB` or split `> 2 GB` at a time, keeping at least 2 lanes open for smaller files). Downloads stay sequential (1 at a time in an independent queue). Each lane always releases in `finally` when a transfer ends (success, failure, or exception).
+- `HomeIncomingUploadStore` tracks active, failed, and cancelled uploads per account slot so Home Grid and List views render instant in-folder cards with local thumbnails and zero-flicker hand-over once confirmed.
+- A file update from TDLib only matches a transfer by local path, unique id or a real file id (scoped to the owning account slot). Thumbnail, Vault and manifest transfers are never attached to a running upload.
 - Transfer ids can change while a file is sent (temporary message id, then the real one); a migration chain keeps late updates attached to the right row.
-- `TransferService` is a foreground service with a notification; Gallery has its own foreground job.
+- `TransferService` is a foreground service with a notification (showing concurrent upload count when multiple uploads run); Gallery has its own foreground job.
 - The Vault has its own upload queue (3 workers, in memory).
 
 ## 11. Accounts and sessions
