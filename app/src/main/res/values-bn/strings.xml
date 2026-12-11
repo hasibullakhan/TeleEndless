@@ -668,4 +668,13 @@
     <string name="uploading_parallel_queued_banner">%1$dটি আপলোড হচ্ছে · %2$dটি অপেক্ষায়</string>
     <string name="uploading_parallel_notif">%2$dটির মধ্যে %1$dটি আপলোড হচ্ছে (%3$dটি একসাথে)</string>
     <string name="folder_creating_wait">ফোল্ডার তৈরি হচ্ছে, একটু অপেক্ষা করুন…</string>
+
+    <!-- Offline Mode hierarchy (3.16.4) -->
+    <string name="offline_section_title">অফলাইন</string>
+    <string name="offline_mode_banner">অফলাইন মোড · ফোনে সেভ করা ফোল্ডার ও ফাইল দেখাচ্ছে</string>
+    <string name="offline_storage_banner">TeleEndless অফলাইন স্টোরেজে সেভ আছে · ইন্টারনেট ছাড়াই যেকোনো সময় দেখা যাবে</string>
+    <string name="offline_empty_title">এখনও কোনো অফলাইন ফাইল বা ফোল্ডার নেই</string>
+    <string name="offline_empty_subtitle">যেকোনো ফাইল বা ফোল্ডারের ৩-ডট মেনুতে ট্যাপ করে \"Make available offline\" দিন</string>
+    <string name="offline_folder_empty_title">এই ফোল্ডারে এখনও কোনো অফলাইন ফাইল নেই</string>
+    <string name="offline_folder_empty_subtitle">ফাইলগুলো অফলাইনে ডাউনলোড শেষ হলেই এখানে দেখাবে</string>
 </resources>

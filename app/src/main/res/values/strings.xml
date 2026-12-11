@@ -671,4 +671,13 @@
     <string name="uploading_parallel_queued_banner">Uploading %1$d files · %2$d waiting</string>
     <string name="uploading_parallel_notif">Uploading %1$d of %2$d (%3$d running)</string>
     <string name="folder_creating_wait">Setting up folder, please wait…</string>
+
+    <!-- Offline Mode hierarchy (3.16.4) -->
+    <string name="offline_section_title">Offline</string>
+    <string name="offline_mode_banner">Offline mode · Viewing folders &amp; files saved on your device</string>
+    <string name="offline_storage_banner">Saved inside TeleEndless offline storage · Available anytime without internet</string>
+    <string name="offline_empty_title">No offline files or folders yet</string>
+    <string name="offline_empty_subtitle">Tap the 3-dot menu on any file or folder and select \"Make available offline\"</string>
+    <string name="offline_folder_empty_title">No offline files in this folder yet</string>
+    <string name="offline_folder_empty_subtitle">Files inside this folder will appear here once downloaded for offline use</string>
 </resources>

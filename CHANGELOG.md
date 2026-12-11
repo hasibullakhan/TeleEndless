@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.16.4 (2026-12-11)
+
+**Zero-byte file uploads, real Offline Mode folders, smoother large uploads & all 3.16 improvements**
+- **0-byte / empty files now upload & download cleanly:** Empty `0 B` files (such as blank PDFs, text files, or notes) no longer fail with Telegram's `"File must be non-empty"` error. Unencrypted 0-byte files are uploaded safely via a 1-byte placeholder tagged `[EMPTY0]`, displayed as `0 B` with their exact filename, and restored back to exact `0 B` on download or offline save. Encrypted 0-byte files also round-trip cleanly.
+- **Hierarchical Offline Mode for folders:** Marking any Virtual Folder or Channel Folder available offline now recursively saves the folder, all nested subfolders, and all files inside it. Offline Mode now shows your offline folders as navigable folders (with offline-only item counts, sizes, `Offline › Folder › Subfolder` breadcrumbs, and proper Back navigation) alongside standalone offline files, and offline folder marks survive cloud syncs.
+- **Smoother bulk uploads (100–300+ files without UI lag):** Fixed compounding performance bottlenecks during big upload batches by moving `TransferService` work off the main thread with throttled notifications, replacing per-tick SQLite writes with an in-memory live progress overlay, bounding upload staging concurrency, coalescing local manifest writes and thumbnail updates, and isolating Home upload progress recompositions to the file list pane.
+- **Includes all verified improvements since 3.14.0:** Stable-only in-app updates, 3 parallel Home upload lanes with instant in-folder cards and fast multi-file Preparing dialog, chronological phone-date & selection-order upload preservation, clean immediate upload cancel, Select All for folders & mixed lists, instant Home & Vault folder creation, fast batched bulk delete/restore, auto-loading & auto-decrypting full-screen viewer, resumable >2 GB split uploads & direct video streaming, and multi-account/security hardening.
+
 ## 3.16.3-beta (2026-12-11)
 
 **Fast multi-file upload preparation with visible Preparing progress & instant Home folder creation (test version)**

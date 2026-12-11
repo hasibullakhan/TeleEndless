@@ -163,4 +163,25 @@ class EncryptionManagerTest {
         manager.decryptFileWithAny(enc, dec, listOf("e".repeat(64), "custom", "the-old-default"))
         assertTrue(plainBytes.contentEquals(dec.readBytes()))
     }
+
+    @Test
+    fun zeroByteFile_roundTrip_passwordAndKeyed() = runBlocking {
+        val empty = tmp.newFile("empty.pdf")
+        assertEquals(0L, empty.length())
+
+        val encPassword = tmp.newFile("empty-pw.enc")
+        val decPassword = tmp.newFile("empty-pw.dec")
+        manager.encryptFile(empty, encPassword, "pw-zero")
+        assertTrue("Encrypted 0-byte file must be non-empty for Telegram", encPassword.length() > 0L)
+        manager.decryptFile(encPassword, decPassword, "pw-zero")
+        assertEquals(0L, decPassword.length())
+
+        val key = "f".repeat(64)
+        val encKeyed = tmp.newFile("empty-key.enc")
+        val decKeyed = tmp.newFile("empty-key.dec")
+        manager.encryptFileWithKey(empty, encKeyed, key)
+        assertTrue("Keyed encrypted 0-byte file must be non-empty for Telegram", encKeyed.length() > 0L)
+        manager.decryptFileWithAny(encKeyed, decKeyed, listOf(key))
+        assertEquals(0L, decKeyed.length())
+    }
 }

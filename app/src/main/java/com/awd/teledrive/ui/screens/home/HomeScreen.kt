@@ -242,7 +242,6 @@ fun HomeScreen(
 ) {
     val folderContent by viewModel.folderContent.collectAsState()
     val items = folderContent?.items ?: emptyList()
-    val incomingUploads by viewModel.folderIncomingUploads.collectAsState()
     val allFolders by viewModel.allFolders.collectAsState()
     val totalStorageUsed by viewModel.totalStorageUsed.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
@@ -271,6 +270,7 @@ fun HomeScreen(
 
     LaunchedEffect(pendingShortcut) {
         pendingShortcut?.let { target ->
+            viewModel.setSection(HomeSection.HOME)
             viewModel.navigateToFolder(target.chatId, target.virtualId, target.folderName)
             com.awd.teledrive.MainActivity.clearPendingShortcutFolder()
         }
@@ -278,7 +278,7 @@ fun HomeScreen(
 
     HomeContent(
         items = items,
-        incomingUploads = incomingUploads,
+        incomingUploadsFlow = viewModel.folderIncomingUploads,
         allFolders = allFolders,
         activeTransfers = viewModel.activeTransfers,
         totalStorageUsed = totalStorageUsed,
@@ -355,6 +355,7 @@ fun HomeScreen(
 fun HomeContent(
     items: List<DriveItem>,
     incomingUploads: List<HomeIncomingUpload> = emptyList(),
+    incomingUploadsFlow: StateFlow<List<HomeIncomingUpload>>? = null,
     allFolders: List<DriveItem.Folder> = emptyList(),
     activeTransfers: StateFlow<List<TransferInfo>>? = null,
     totalStorageUsed: Long,
@@ -769,8 +770,8 @@ fun HomeContent(
             showNewSheet -> showNewSheet = false
             isSearchActive -> isSearchActive = false
             isSelectionMode -> selectedItems = emptySet()
-            currentSection != HomeSection.HOME -> onSelectSection(HomeSection.HOME)
             (currentFolderId != null || currentVirtualFolderId != "0") -> navigateBackWithState()
+            currentSection != HomeSection.HOME -> onSelectSection(HomeSection.HOME)
             else -> {
                 if (backPressedOnce) {
                     (context as? android.app.Activity)?.finish()
@@ -1947,8 +1948,8 @@ fun HomeContent(
             AnimatedContent(
                 targetState = when {
                     isSelectionMode -> "selection"
-                    currentSection != HomeSection.HOME && !isSearchActive -> "section_${currentSection.name}"
                     (currentFolderId != null || currentVirtualFolderId != "0") && !isSearchActive -> "folder"
+                    currentSection != HomeSection.HOME && !isSearchActive -> "section_${currentSection.name}"
                     else -> "main"
                 },
                 transitionSpec = {
@@ -2126,7 +2127,7 @@ fun HomeContent(
                     state.startsWith("section_") -> {
                         val sectionTitle = when (currentSection) {
                             HomeSection.RECENT -> "Recent"
-                            HomeSection.OFFLINE -> "Offline"
+                            HomeSection.OFFLINE -> stringResource(R.string.offline_section_title)
                             HomeSection.TRASH -> "Trash"
                             HomeSection.HOME -> stringResource(R.string.my_drive)
                         }
@@ -2172,46 +2173,61 @@ fun HomeContent(
                                 FilterSortRow(
                                     filterType = filterType,
                                     sortOrder = sortOrder,
+                                    sortAscending = sortAscending,
                                     onSetFilterType = onSetFilterType,
                                     onSetSortOrder = onSetSortOrder,
+                                    onToggleSortDirection = onToggleSortDirection,
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
                                 )
                             }
                         }
                     }
                     state == "folder" -> {
-                        val breadcrumbFolders = remember(currentFolderId, currentVirtualFolderId, allFolders, currentFolderName) {
-                            val trail = mutableListOf<DriveItem.Folder>()
-                            if (currentFolderId != null) {
-                                allFolders.find { !it.isVirtual && it.telegramChatId == currentFolderId }?.let { chFolder ->
-                                    trail.add(chFolder)
-                                }
-                            }
-                            if (currentVirtualFolderId != "0") {
-                                val vfChain = mutableListOf<DriveItem.Folder>()
-                                var cursorId: String? = currentVirtualFolderId
-                                val visited = mutableSetOf<String>()
-                                var depth = 0
-                                while (cursorId != null && cursorId != "0" && depth < 250 && visited.add(cursorId)) {
-                                    val found = allFolders.find { it.isVirtual && it.virtualId == cursorId }
-                                    if (found != null) {
-                                        vfChain.add(0, found)
-                                        cursorId = found.virtualParentId
-                                    } else {
-                                        break
+                        val isInOfflineSection = currentSection == HomeSection.OFFLINE
+                        val breadcrumbFolders = remember(currentSection, currentFolderId, currentVirtualFolderId, allFolders, currentFolderName) {
+                            if (currentSection == HomeSection.OFFLINE) {
+                                com.awd.teledrive.data.repository.OfflineHierarchyHelper.buildOfflineBreadcrumbs(
+                                    currentFolderId = currentFolderId,
+                                    currentVirtualFolderId = currentVirtualFolderId,
+                                    allFolders = allFolders
+                                )
+                            } else {
+                                val trail = mutableListOf<DriveItem.Folder>()
+                                if (currentFolderId != null) {
+                                    allFolders.find { !it.isVirtual && it.telegramChatId == currentFolderId }?.let { chFolder ->
+                                        trail.add(chFolder)
                                     }
-                                    depth++
                                 }
-                                trail.addAll(vfChain)
+                                if (currentVirtualFolderId != "0") {
+                                    val vfChain = mutableListOf<DriveItem.Folder>()
+                                    var cursorId: String? = currentVirtualFolderId
+                                    val visited = mutableSetOf<String>()
+                                    var depth = 0
+                                    while (cursorId != null && cursorId != "0" && depth < 250 && visited.add(cursorId)) {
+                                        val found = allFolders.find { it.isVirtual && it.virtualId == cursorId }
+                                        if (found != null) {
+                                            vfChain.add(0, found)
+                                            cursorId = found.virtualParentId
+                                        } else {
+                                            break
+                                        }
+                                        depth++
+                                    }
+                                    trail.addAll(vfChain)
+                                }
+                                trail
                             }
-                            trail
                         }
 
                         Column {
                             TopAppBar(
                                 title = {
                                     Text(
-                                        text = currentFolderName ?: stringResource(R.string.my_drive),
+                                        text = currentFolderName ?: if (isInOfflineSection) {
+                                            stringResource(R.string.offline_section_title)
+                                        } else {
+                                            stringResource(R.string.my_drive)
+                                        },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         style = MaterialTheme.typography.titleLarge
@@ -2223,14 +2239,16 @@ fun HomeContent(
                                     }
                                 },
                                 actions = {
-                                    IconButton(
-                                        onClick = {
-                                            isVirtualFolder = true
-                                            isSecureFolder = false
-                                            showFolderDialog = true
+                                    if (!isInOfflineSection) {
+                                        IconButton(
+                                            onClick = {
+                                                isVirtualFolder = true
+                                                isSecureFolder = false
+                                                showFolderDialog = true
+                                            }
+                                        ) {
+                                            Icon(Icons.Default.CreateNewFolder, contentDescription = stringResource(R.string.create_folder))
                                         }
-                                    ) {
-                                        Icon(Icons.Default.CreateNewFolder, contentDescription = stringResource(R.string.create_folder))
                                     }
                                     IconButton(onClick = { isSearchActive = true }) {
                                         Icon(Icons.Default.Search, contentDescription = stringResource(R.string.search_telenest))
@@ -2261,14 +2279,18 @@ fun HomeContent(
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.Home,
+                                                imageVector = if (isInOfflineSection) Icons.Default.OfflinePin else Icons.Default.Home,
                                                 contentDescription = null,
                                                 tint = MaterialTheme.colorScheme.primary,
                                                 modifier = Modifier.size(14.dp)
                                             )
                                             Spacer(Modifier.width(4.dp))
                                             Text(
-                                                text = stringResource(R.string.my_drive),
+                                                text = if (isInOfflineSection) {
+                                                    stringResource(R.string.offline_section_title)
+                                                } else {
+                                                    stringResource(R.string.my_drive)
+                                                },
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = MaterialTheme.colorScheme.primary,
                                                 fontWeight = FontWeight.SemiBold
@@ -2540,7 +2562,7 @@ fun HomeContent(
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = if (currentSection == HomeSection.OFFLINE) {
-                                        "Offline mode • Viewing files saved on your device"
+                                        stringResource(R.string.offline_mode_banner)
                                     } else {
                                         stringResource(R.string.offline_msg)
                                     },
@@ -2626,7 +2648,7 @@ fun HomeContent(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "Saved inside TeleEndless offline storage • Available anytime without internet",
+                                    text = stringResource(R.string.offline_storage_banner),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -2634,284 +2656,347 @@ fun HomeContent(
                         }
                     }
 
-                    if (items.isEmpty() && incomingUploads.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                val emptyIcon = when {
-                                    searchQuery.isNotEmpty() -> Icons.Default.SearchOff
-                                    currentSection == HomeSection.TRASH -> Icons.Outlined.Delete
-                                    currentSection == HomeSection.OFFLINE -> Icons.Outlined.OfflinePin
-                                    currentSection == HomeSection.RECENT -> Icons.Outlined.Schedule
-                                    else -> Icons.Default.CloudQueue
-                                }
-                                val emptyTitle = when {
-                                    searchQuery.isNotEmpty() -> stringResource(R.string.no_results)
-                                    currentSection == HomeSection.TRASH -> "Trash is empty"
-                                    currentSection == HomeSection.OFFLINE -> "No offline files yet"
-                                    currentSection == HomeSection.RECENT -> "No recent uploads in the last 7 days"
-                                    else -> stringResource(R.string.drive_empty)
-                                }
-                                val emptySubtitle = when {
-                                    searchQuery.isNotEmpty() -> ""
-                                    currentSection == HomeSection.TRASH -> "Deleted files & folders stay here for 30 days before permanent removal"
-                                    currentSection == HomeSection.OFFLINE -> "Tap the 3-dot menu on any file and select \"Make available offline\""
-                                    currentSection == HomeSection.RECENT -> "Files you upload will appear here for 7 days"
-                                    else -> stringResource(R.string.tap_to_add)
-                                }
-                                Icon(
-                                    imageVector = emptyIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(80.dp),
-                                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
-                                )
-                                Spacer(modifier = Modifier.height(16.dp))
-                                Text(
-                                    text = emptyTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (emptySubtitle.isNotEmpty()) {
-                                    Text(
-                                        text = emptySubtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.outline,
-                                        modifier = Modifier.padding(top = 4.dp, start = 32.dp, end = 32.dp)
+                    val handleItemClick: (DriveItem) -> Unit = { item ->
+                        val isSelected = selectedItems.contains(item.uniqueKey)
+                        if (isSelectionMode) {
+                            selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
+                        } else if (currentSection == HomeSection.TRASH) {
+                            activeMenuDriveItem = item
+                        } else {
+                            if (item is DriveItem.File) onNavigateToPreview(item)
+                            else if (item is DriveItem.Folder) {
+                                if (item.isCreating && !item.isVirtual) {
+                                    Toast.makeText(
+                                        context,
+                                        context.getString(R.string.folder_creating_wait),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    navigateToFolderWithState(
+                                        if (item.isVirtual) currentFolderId else item.telegramChatId,
+                                        item.virtualId,
+                                        item.name
                                     )
                                 }
                             }
                         }
-                    } else {
-                        val isTrashSection = currentSection == HomeSection.TRASH
-                        val folderItems = remember(items) { items.filterIsInstance<DriveItem.Folder>() }
-                        val fileItems = remember(items) { items.filterIsInstance<DriveItem.File>() }
-
-                        val handleItemClick: (DriveItem) -> Unit = { item ->
-                            val isSelected = selectedItems.contains(item.uniqueKey)
-                            if (isSelectionMode) {
-                                selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
-                            } else if (isTrashSection) {
-                                activeMenuDriveItem = item
-                            } else {
-                                if (item is DriveItem.File) onNavigateToPreview(item)
-                                else if (item is DriveItem.Folder) {
-                                    if (item.isCreating && !item.isVirtual) {
-                                        Toast.makeText(
-                                            context,
-                                            context.getString(R.string.folder_creating_wait),
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    } else {
-                                        navigateToFolderWithState(
-                                            if (item.isVirtual) currentFolderId else item.telegramChatId,
-                                            item.virtualId,
-                                            item.name
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (isGridView) {
-                            LazyVerticalGrid(
-                                state = gridState,
-                                columns = GridCells.Fixed(2),
-                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                if (folderItems.isNotEmpty()) {
-                                    item(
-                                        key = "header_folders",
-                                        span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
-                                        contentType = "section_header"
-                                    ) {
-                                        GoogleDriveSectionHeader(
-                                            title = "Folders (${folderItems.size})",
-                                            sortOrder = sortOrder,
-                                            sortAscending = sortAscending,
-                                            onToggleSortDirection = onToggleSortDirection
-                                        )
-                                    }
-                                    items(
-                                        items = folderItems,
-                                        key = { it.uniqueKey },
-                                        contentType = { "folder_grid" }
-                                    ) { item ->
-                                        val isSelected = selectedItems.contains(item.uniqueKey)
-                                        DriveGridItem(
-                                            item = item,
-                                            isSelected = isSelected,
-                                            isTrashMode = isTrashSection,
-                                            onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
-                                            onStarClick = { onToggleStarred(item) },
-                                            onShareClick = { shareItem = item },
-                                            onDownloadClick = { folderToDownload = item },
-                                            onMoreClick = { activeMenuDriveItem = item },
-                                            modifier = Modifier.animateItem()
-                                        )
-                                    }
-                                }
-
-                                if (fileItems.isNotEmpty() || incomingUploads.isNotEmpty()) {
-                                    item(
-                                        key = "header_files",
-                                        span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
-                                        contentType = "section_header"
-                                    ) {
-                                        GoogleDriveSectionHeader(
-                                            title = "Files (${fileItems.size + incomingUploads.size})",
-                                            sortOrder = if (folderItems.isEmpty()) sortOrder else null,
-                                            sortAscending = sortAscending,
-                                            onToggleSortDirection = onToggleSortDirection
-                                        )
-                                    }
-                                    if (incomingUploads.isNotEmpty()) {
-                                        items(
-                                            items = incomingUploads,
-                                            key = { "incoming_${it.id}" },
-                                            contentType = { "incoming_grid" }
-                                        ) { upload ->
-                                            HomeIncomingGridCard(
-                                                item = upload,
-                                                onTapActive = {
-                                                    Toast.makeText(
-                                                        context,
-                                                        R.string.incoming_upload_in_progress_toast,
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                },
-                                                onCancel = { onCancelIncomingUpload(upload.id) },
-                                                onRetry = { onRetryIncomingUpload(upload.id) },
-                                                onRemove = { onRemoveIncomingUpload(upload.id) },
-                                                modifier = Modifier.animateItem()
-                                            )
-                                        }
-                                    }
-                                    items(
-                                        items = fileItems,
-                                        key = { it.uniqueKey },
-                                        contentType = { "file_grid" }
-                                    ) { item ->
-                                        val isSelected = selectedItems.contains(item.uniqueKey)
-                                        DriveGridItem(
-                                            item = item,
-                                            isSelected = isSelected,
-                                            isTrashMode = isTrashSection,
-                                            onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
-                                            onStarClick = { onToggleStarred(item) },
-                                            onShareClick = { shareItem = item },
-                                            onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
-                                            onMoreClick = { activeMenuDriveItem = item },
-                                            modifier = Modifier.animateItem()
-                                        )
-                                    }
-                                }
-                            }
-                        } else {
-                            LazyColumn(
-                                state = listState,
-                                contentPadding = PaddingValues(top = 4.dp, bottom = 88.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                if (folderItems.isNotEmpty()) {
-                                    item(
-                                        key = "header_folders",
-                                        contentType = "section_header"
-                                    ) {
-                                        GoogleDriveSectionHeader(
-                                            title = "Folders (${folderItems.size})",
-                                            sortOrder = sortOrder,
-                                            sortAscending = sortAscending,
-                                            onToggleSortDirection = onToggleSortDirection,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                    items(
-                                        items = folderItems,
-                                        key = { it.uniqueKey },
-                                        contentType = { "folder_list" }
-                                    ) { item ->
-                                        val isSelected = selectedItems.contains(item.uniqueKey)
-                                        DriveListItem(
-                                            item = item,
-                                            isSelected = isSelected,
-                                            isTrashMode = isTrashSection,
-                                            onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
-                                            onStarClick = { onToggleStarred(item) },
-                                            onShareClick = { shareItem = item },
-                                            onDownloadClick = { folderToDownload = item },
-                                            onMoreClick = { activeMenuDriveItem = item },
-                                            modifier = Modifier.animateItem()
-                                        )
-                                    }
-                                }
-
-                                if (fileItems.isNotEmpty() || incomingUploads.isNotEmpty()) {
-                                    item(
-                                        key = "header_files",
-                                        contentType = "section_header"
-                                    ) {
-                                        GoogleDriveSectionHeader(
-                                            title = "Files (${fileItems.size + incomingUploads.size})",
-                                            sortOrder = if (folderItems.isEmpty()) sortOrder else null,
-                                            sortAscending = sortAscending,
-                                            onToggleSortDirection = onToggleSortDirection,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                    if (incomingUploads.isNotEmpty()) {
-                                        items(
-                                            items = incomingUploads,
-                                            key = { "incoming_${it.id}" },
-                                            contentType = { "incoming_list" }
-                                        ) { upload ->
-                                            HomeIncomingListItem(
-                                                item = upload,
-                                                onTapActive = {
-                                                    Toast.makeText(
-                                                        context,
-                                                        R.string.incoming_upload_in_progress_toast,
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                },
-                                                onCancel = { onCancelIncomingUpload(upload.id) },
-                                                onRetry = { onRetryIncomingUpload(upload.id) },
-                                                onRemove = { onRemoveIncomingUpload(upload.id) },
-                                                modifier = Modifier.animateItem()
-                                            )
-                                        }
-                                    }
-                                    items(
-                                        items = fileItems,
-                                        key = { it.uniqueKey },
-                                        contentType = { "file_list" }
-                                    ) { item ->
-                                        val isSelected = selectedItems.contains(item.uniqueKey)
-                                        DriveListItem(
-                                            item = item,
-                                            isSelected = isSelected,
-                                            isTrashMode = isTrashSection,
-                                            onClick = { handleItemClick(item) },
-                                            onLongClick = { if (!isSelectionMode) selectedItems = setOf(item.uniqueKey) },
-                                            onStarClick = { onToggleStarred(item) },
-                                            onShareClick = { shareItem = item },
-                                            onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
-                                            onMoreClick = { activeMenuDriveItem = item },
-                                            modifier = Modifier.animateItem()
-                                        )
-                                    }
-                                }
-                            }
-                        }
                     }
+
+                    HomeItemsBody(
+                        items = items,
+                        incomingUploadsFlow = incomingUploadsFlow,
+                        fallbackIncomingUploads = incomingUploads,
+                        currentSection = currentSection,
+                        isInsideFolder = currentFolderId != null || currentVirtualFolderId != "0",
+                        searchQuery = searchQuery,
+                        isGridView = isGridView,
+                        listState = listState,
+                        gridState = gridState,
+                        sortOrder = sortOrder,
+                        sortAscending = sortAscending,
+                        selectedItems = selectedItems,
+                        isSelectionMode = isSelectionMode,
+                        onToggleSortDirection = onToggleSortDirection,
+                        onSelectItems = { selectedItems = it },
+                        onItemClick = handleItemClick,
+                        onToggleStarred = onToggleStarred,
+                        onShareItem = { shareItem = it },
+                        onDownloadFolder = { folderToDownload = it },
+                        onDownloadFile = onDownloadFile,
+                        onOpenItemMenu = { activeMenuDriveItem = it },
+                        onCancelIncomingUpload = onCancelIncomingUpload,
+                        onRetryIncomingUpload = onRetryIncomingUpload,
+                        onRemoveIncomingUpload = onRemoveIncomingUpload
+                    )
                 }
             }
         }
     }
+    }
+}
+
+@Composable
+private fun HomeItemsBody(
+    items: List<DriveItem>,
+    incomingUploadsFlow: StateFlow<List<HomeIncomingUpload>>?,
+    fallbackIncomingUploads: List<HomeIncomingUpload>,
+    currentSection: HomeSection,
+    isInsideFolder: Boolean,
+    searchQuery: String,
+    isGridView: Boolean,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
+    sortOrder: SortOrder,
+    sortAscending: Boolean,
+    selectedItems: Set<String>,
+    isSelectionMode: Boolean,
+    onToggleSortDirection: () -> Unit,
+    onSelectItems: (Set<String>) -> Unit,
+    onItemClick: (DriveItem) -> Unit,
+    onToggleStarred: (DriveItem) -> Unit,
+    onShareItem: (DriveItem) -> Unit,
+    onDownloadFolder: (DriveItem.Folder) -> Unit,
+    onDownloadFile: (Long, Long, String) -> Unit,
+    onOpenItemMenu: (DriveItem) -> Unit,
+    onCancelIncomingUpload: (String) -> Unit,
+    onRetryIncomingUpload: (String) -> Unit,
+    onRemoveIncomingUpload: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val fallbackFlow = remember(fallbackIncomingUploads) {
+        kotlinx.coroutines.flow.MutableStateFlow(fallbackIncomingUploads)
+    }
+    val incomingUploads by (incomingUploadsFlow ?: fallbackFlow).collectAsState()
+
+    if (items.isEmpty() && incomingUploads.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val emptyIcon = when {
+                    searchQuery.isNotEmpty() -> Icons.Default.SearchOff
+                    currentSection == HomeSection.TRASH -> Icons.Outlined.Delete
+                    currentSection == HomeSection.OFFLINE -> Icons.Outlined.OfflinePin
+                    currentSection == HomeSection.RECENT -> Icons.Outlined.Schedule
+                    else -> Icons.Default.CloudQueue
+                }
+                val emptyTitle = when {
+                    searchQuery.isNotEmpty() -> stringResource(R.string.no_results)
+                    currentSection == HomeSection.TRASH -> "Trash is empty"
+                    currentSection == HomeSection.OFFLINE && isInsideFolder -> stringResource(R.string.offline_folder_empty_title)
+                    currentSection == HomeSection.OFFLINE -> stringResource(R.string.offline_empty_title)
+                    currentSection == HomeSection.RECENT -> "No recent uploads in the last 7 days"
+                    else -> stringResource(R.string.drive_empty)
+                }
+                val emptySubtitle = when {
+                    searchQuery.isNotEmpty() -> ""
+                    currentSection == HomeSection.TRASH -> "Deleted files & folders stay here for 30 days before permanent removal"
+                    currentSection == HomeSection.OFFLINE && isInsideFolder -> stringResource(R.string.offline_folder_empty_subtitle)
+                    currentSection == HomeSection.OFFLINE -> stringResource(R.string.offline_empty_subtitle)
+                    currentSection == HomeSection.RECENT -> "Files you upload will appear here for 7 days"
+                    else -> stringResource(R.string.tap_to_add)
+                }
+                Icon(
+                    imageVector = emptyIcon,
+                    contentDescription = null,
+                    modifier = Modifier.size(80.dp),
+                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = emptyTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (emptySubtitle.isNotEmpty()) {
+                    Text(
+                        text = emptySubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 4.dp, start = 32.dp, end = 32.dp)
+                    )
+                }
+            }
+        }
+    } else {
+        val isTrashSection = currentSection == HomeSection.TRASH
+        val folderItems = remember(items) { items.filterIsInstance<DriveItem.Folder>() }
+        val fileItems = remember(items) { items.filterIsInstance<DriveItem.File>() }
+
+        if (isGridView) {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(2),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (folderItems.isNotEmpty()) {
+                    item(
+                        key = "header_folders",
+                        span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                        contentType = "section_header"
+                    ) {
+                        GoogleDriveSectionHeader(
+                            title = "Folders (${folderItems.size})",
+                            sortOrder = sortOrder,
+                            sortAscending = sortAscending,
+                            onToggleSortDirection = onToggleSortDirection
+                        )
+                    }
+                    items(
+                        items = folderItems,
+                        key = { it.uniqueKey },
+                        contentType = { "folder_grid" }
+                    ) { item ->
+                        val isSelected = selectedItems.contains(item.uniqueKey)
+                        DriveGridItem(
+                            item = item,
+                            isSelected = isSelected,
+                            isTrashMode = isTrashSection,
+                            onClick = { onItemClick(item) },
+                            onLongClick = { if (!isSelectionMode) onSelectItems(setOf(item.uniqueKey)) },
+                            onStarClick = { onToggleStarred(item) },
+                            onShareClick = { onShareItem(item) },
+                            onDownloadClick = { onDownloadFolder(item) },
+                            onMoreClick = { onOpenItemMenu(item) },
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                }
+
+                if (fileItems.isNotEmpty() || incomingUploads.isNotEmpty()) {
+                    item(
+                        key = "header_files",
+                        span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                        contentType = "section_header"
+                    ) {
+                        GoogleDriveSectionHeader(
+                            title = "Files (${fileItems.size + incomingUploads.size})",
+                            sortOrder = if (folderItems.isEmpty()) sortOrder else null,
+                            sortAscending = sortAscending,
+                            onToggleSortDirection = onToggleSortDirection
+                        )
+                    }
+                    if (incomingUploads.isNotEmpty()) {
+                        items(
+                            items = incomingUploads,
+                            key = { "incoming_${it.id}" },
+                            contentType = { "incoming_grid" }
+                        ) { upload ->
+                            HomeIncomingGridCard(
+                                item = upload,
+                                onTapActive = {
+                                    Toast.makeText(
+                                        context,
+                                        R.string.incoming_upload_in_progress_toast,
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onCancel = { onCancelIncomingUpload(upload.id) },
+                                onRetry = { onRetryIncomingUpload(upload.id) },
+                                onRemove = { onRemoveIncomingUpload(upload.id) },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
+                    }
+                    items(
+                        items = fileItems,
+                        key = { it.uniqueKey },
+                        contentType = { "file_grid" }
+                    ) { item ->
+                        val isSelected = selectedItems.contains(item.uniqueKey)
+                        DriveGridItem(
+                            item = item,
+                            isSelected = isSelected,
+                            isTrashMode = isTrashSection,
+                            onClick = { onItemClick(item) },
+                            onLongClick = { if (!isSelectionMode) onSelectItems(setOf(item.uniqueKey)) },
+                            onStarClick = { onToggleStarred(item) },
+                            onShareClick = { onShareItem(item) },
+                            onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
+                            onMoreClick = { onOpenItemMenu(item) },
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(top = 4.dp, bottom = 88.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (folderItems.isNotEmpty()) {
+                    item(
+                        key = "header_folders",
+                        contentType = "section_header"
+                    ) {
+                        GoogleDriveSectionHeader(
+                            title = "Folders (${folderItems.size})",
+                            sortOrder = sortOrder,
+                            sortAscending = sortAscending,
+                            onToggleSortDirection = onToggleSortDirection,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
+                    items(
+                        items = folderItems,
+                        key = { it.uniqueKey },
+                        contentType = { "folder_list" }
+                    ) { item ->
+                        val isSelected = selectedItems.contains(item.uniqueKey)
+                        DriveListItem(
+                            item = item,
+                            isSelected = isSelected,
+                            isTrashMode = isTrashSection,
+                            onClick = { onItemClick(item) },
+                            onLongClick = { if (!isSelectionMode) onSelectItems(setOf(item.uniqueKey)) },
+                            onStarClick = { onToggleStarred(item) },
+                            onShareClick = { onShareItem(item) },
+                            onDownloadClick = { onDownloadFolder(item) },
+                            onMoreClick = { onOpenItemMenu(item) },
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                }
+
+                if (fileItems.isNotEmpty() || incomingUploads.isNotEmpty()) {
+                    item(
+                        key = "header_files",
+                        contentType = "section_header"
+                    ) {
+                        GoogleDriveSectionHeader(
+                            title = "Files (${fileItems.size + incomingUploads.size})",
+                            sortOrder = if (folderItems.isEmpty()) sortOrder else null,
+                            sortAscending = sortAscending,
+                            onToggleSortDirection = onToggleSortDirection,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (incomingUploads.isNotEmpty()) {
+                        items(
+                            items = incomingUploads,
+                            key = { "incoming_${it.id}" },
+                            contentType = { "incoming_list" }
+                        ) { upload ->
+                            HomeIncomingListItem(
+                                item = upload,
+                                onTapActive = {
+                                    Toast.makeText(
+                                        context,
+                                        R.string.incoming_upload_in_progress_toast,
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onCancel = { onCancelIncomingUpload(upload.id) },
+                                onRetry = { onRetryIncomingUpload(upload.id) },
+                                onRemove = { onRemoveIncomingUpload(upload.id) },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
+                    }
+                    items(
+                        items = fileItems,
+                        key = { it.uniqueKey },
+                        contentType = { "file_list" }
+                    ) { item ->
+                        val isSelected = selectedItems.contains(item.uniqueKey)
+                        DriveListItem(
+                            item = item,
+                            isSelected = isSelected,
+                            isTrashMode = isTrashSection,
+                            onClick = { onItemClick(item) },
+                            onLongClick = { if (!isSelectionMode) onSelectItems(setOf(item.uniqueKey)) },
+                            onStarClick = { onToggleStarred(item) },
+                            onShareClick = { onShareItem(item) },
+                            onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
+                            onMoreClick = { onOpenItemMenu(item) },
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

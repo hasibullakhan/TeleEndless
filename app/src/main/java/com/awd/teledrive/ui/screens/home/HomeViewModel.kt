@@ -8,6 +8,7 @@ import com.awd.teledrive.data.repository.AuthRepository
 import com.awd.teledrive.data.repository.DriveRepository
 import com.awd.teledrive.data.repository.HomeIncomingUpload
 import com.awd.teledrive.data.repository.IncomingUploadMatcher
+import com.awd.teledrive.data.repository.OfflineHierarchyHelper
 import com.awd.teledrive.data.repository.PendingUploadSource
 import com.awd.teledrive.data.repository.ShareRepository
 import com.awd.teledrive.data.repository.TelegramUserProfile
@@ -197,9 +198,11 @@ class HomeViewModel @Inject constructor(
             HomeSection.RECENT -> driveRepository.getRecentFilesFlow().map { list ->
                 if (query.isBlank()) list else list.filter { it.name.contains(query, ignoreCase = true) }
             }
-            HomeSection.OFFLINE -> driveRepository.getOfflineItemsFlow().map { list ->
-                if (query.isBlank()) list else list.filter { it.name.contains(query, ignoreCase = true) }
-            }
+            HomeSection.OFFLINE -> driveRepository.getOfflineItemsFlow(
+                folderId = folderId,
+                virtualParentId = virtualId,
+                searchQuery = query
+            )
             HomeSection.TRASH -> driveRepository.getTrashedItemsFlow().map { list ->
                 if (query.isBlank()) list else list.filter { it.name.contains(query, ignoreCase = true) }
             }
@@ -367,8 +370,9 @@ class HomeViewModel @Inject constructor(
     }
 
     fun setSection(section: HomeSection) {
+        val previousSection = _currentSection.value
         _currentSection.value = section
-        if (section != HomeSection.HOME) {
+        if (section != HomeSection.HOME || previousSection == HomeSection.OFFLINE) {
             _currentFolderId.value = null
             _currentVirtualFolderId.value = "0"
             _currentFolderName.value = null
@@ -409,17 +413,38 @@ class HomeViewModel @Inject constructor(
     }
 
     fun navigateToFolder(folderId: Long?, virtualId: String?, folderName: String?) {
-        _currentSection.value = HomeSection.HOME
+        val stayingInOffline = _currentSection.value == HomeSection.OFFLINE
+        if (!stayingInOffline) {
+            _currentSection.value = HomeSection.HOME
+        }
         val previousFolderId = _currentFolderId.value
         _currentFolderId.value = folderId
         _currentVirtualFolderId.value = virtualId ?: "0"
         _currentFolderName.value = folderName
-        if (folderId != previousFolderId) {
+        if (!stayingInOffline && folderId != previousFolderId) {
             fetchItems()
         }
     }
 
     fun navigateBack() {
+        if (_currentSection.value == HomeSection.OFFLINE) {
+            val target = OfflineHierarchyHelper.resolveOfflineBackTarget(
+                currentFolderId = _currentFolderId.value,
+                currentVirtualFolderId = _currentVirtualFolderId.value,
+                allFolders = allFolders.value
+            )
+            if (target != null) {
+                _currentFolderId.value = target.folderId
+                _currentVirtualFolderId.value = target.virtualFolderId
+                _currentFolderName.value = target.folderName
+            } else {
+                _currentSection.value = HomeSection.HOME
+                _currentFolderId.value = null
+                _currentVirtualFolderId.value = "0"
+                _currentFolderName.value = null
+            }
+            return
+        }
         if (_currentSection.value != HomeSection.HOME) {
             _currentSection.value = HomeSection.HOME
             return

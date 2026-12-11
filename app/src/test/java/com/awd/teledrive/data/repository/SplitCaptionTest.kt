@@ -56,4 +56,34 @@ class SplitCaptionTest {
         val plainRenamed = SplitCaption.renameCaption(plainOld, "report [2026] | final.pdf")
         assertEquals("report [2026] | final.pdf [VF:work] [OTIME:99999] [ENC]", plainRenamed)
     }
+
+    @Test
+    fun emptyZeroTag_appendDetectStripAndPreserve() {
+        val raw = "Gmail - [Confirmation].pdf [VF:vf_docs] [OTIME:1733900000000]"
+        val tagged = SplitCaption.appendEmptyZeroTag(raw)
+        assertEquals("$raw [EMPTY0]", tagged)
+        // Idempotent when appended twice
+        assertEquals(tagged, SplitCaption.appendEmptyZeroTag(tagged))
+
+        org.junit.Assert.assertTrue(SplitCaption.isEmptyZeroCaption(tagged))
+        org.junit.Assert.assertFalse(SplitCaption.isEmptyZeroCaption(raw))
+        assertEquals("Gmail - [Confirmation].pdf", SplitCaption.stripMetadataTags(tagged))
+        assertEquals("vf_docs", SplitCaption.parseVirtualFolderTag(tagged))
+        assertEquals(1733900000000L, SplitCaption.parseOriginalTimestampTag(tagged))
+
+        val moved = SplitCaption.buildTargetCaption(
+            existingCaption = tagged,
+            fileName = "Gmail - [Confirmation].pdf",
+            targetVirtualFolderId = "vf_archive",
+            isEncrypted = false
+        )
+        org.junit.Assert.assertTrue(SplitCaption.isEmptyZeroCaption(moved))
+        assertEquals("vf_archive", SplitCaption.parseVirtualFolderTag(moved))
+        assertEquals("Gmail - [Confirmation].pdf", SplitCaption.stripMetadataTags(moved))
+
+        val renamed = SplitCaption.renameCaption(moved, "Receipt [2026] | empty.pdf")
+        org.junit.Assert.assertTrue(SplitCaption.isEmptyZeroCaption(renamed))
+        assertEquals("Receipt [2026] | empty.pdf", SplitCaption.stripMetadataTags(renamed))
+        assertEquals("vf_archive", SplitCaption.parseVirtualFolderTag(renamed))
+    }
 }

@@ -18,7 +18,10 @@ object SplitCaption {
         val originalName: String
     )
 
+    const val EMPTY_ZERO_TAG = "[EMPTY0]"
+
     private val trailingEncRegex = Regex("\\s*\\[ENC\\]\\s*$")
+    private val trailingEmptyRegex = Regex("\\s*\\[EMPTY0\\]\\s*$")
     private val trailingOtimeRegex = Regex("\\s*\\[OTIME:(\\d+)\\]\\s*$")
     private val trailingVfRegex = Regex("\\s*\\[VF:([^\\]]+)\\]\\s*$")
 
@@ -26,7 +29,8 @@ object SplitCaption {
         val body: String,
         val vf: String?,
         val otime: Long?,
-        val encrypted: Boolean
+        val encrypted: Boolean,
+        val emptyZero: Boolean
     )
 
     /** Peels off known trailing metadata tags from the end of [caption] in any order. */
@@ -35,11 +39,18 @@ object SplitCaption {
         var vf: String? = null
         var otime: Long? = null
         var encrypted = false
+        var emptyZero = false
         while (true) {
             val encMatch = trailingEncRegex.find(remaining)
             if (encMatch != null) {
                 encrypted = true
                 remaining = remaining.substring(0, encMatch.range.first).trimEnd()
+                continue
+            }
+            val emptyMatch = trailingEmptyRegex.find(remaining)
+            if (emptyMatch != null) {
+                emptyZero = true
+                remaining = remaining.substring(0, emptyMatch.range.first).trimEnd()
                 continue
             }
             val otimeMatch = trailingOtimeRegex.find(remaining)
@@ -56,7 +67,30 @@ object SplitCaption {
             }
             break
         }
-        return StrippedTrailing(remaining, vf, otime, encrypted)
+        return StrippedTrailing(remaining, vf, otime, encrypted, emptyZero)
+    }
+
+    /** True when the caption marks an unencrypted 0-byte file uploaded with a 1-byte placeholder. */
+    fun isEmptyZeroCaption(caption: String?): Boolean {
+        if (caption.isNullOrBlank()) return false
+        return stripTrailingTags(caption).emptyZero || caption.contains(EMPTY_ZERO_TAG)
+    }
+
+    /** Appends [EMPTY_ZERO_TAG] once to [caption] without duplicating an existing tag. */
+    fun appendEmptyZeroTag(caption: String): String {
+        val trimmed = caption.trim()
+        if (isEmptyZeroCaption(trimmed)) return trimmed
+        return if (trimmed.isEmpty()) EMPTY_ZERO_TAG else "$trimmed $EMPTY_ZERO_TAG"
+    }
+
+    /** Removes all internal metadata tags from [caption], leaving the clean display name. */
+    fun stripMetadataTags(caption: String): String {
+        return caption
+            .replace(Regex("\\[VF:.*?\\]"), "")
+            .replace(Regex("\\[OTIME:\\d+\\]"), "")
+            .replace("[ENC]", "")
+            .replace(EMPTY_ZERO_TAG, "")
+            .trim()
     }
 
     /** Parses `[TD_SPLIT|ID:...|PART:i/n|NAME:...]` even when the filename contains `]` or `|`. */
@@ -117,10 +151,12 @@ object SplitCaption {
     ): String {
         val splitMeta = parseSplitMetadata(existingCaption)
         val existingOtime = parseOriginalTimestampTag(existingCaption)
+        val isEmptyZero = !isEncrypted && isEmptyZeroCaption(existingCaption)
         val otime = existingOtime ?: originalTimestamp.takeIf { it > 0L }
         val vfTag = if (targetVirtualFolderId != "0" && targetVirtualFolderId.isNotBlank()) "[VF:$targetVirtualFolderId]" else ""
         val otimeTag = otime?.let { "[OTIME:$it]" }
         val encTag = if (isEncrypted) "[ENC]" else ""
+        val emptyTag = if (isEmptyZero) EMPTY_ZERO_TAG else ""
         return if (splitMeta != null) {
             val splitTag = "[TD_SPLIT|ID:${splitMeta.groupId}|PART:${splitMeta.partIndex}/${splitMeta.totalParts}|NAME:${splitMeta.originalName}]"
             buildString {
@@ -135,6 +171,7 @@ object SplitCaption {
                 if (vfTag.isNotEmpty()) append(" ").append(vfTag)
                 if (otimeTag != null) append(" ").append(otimeTag)
                 if (encTag.isNotEmpty()) append(" ").append(encTag)
+                if (emptyTag.isNotEmpty()) append(" ").append(emptyTag)
             }.trim()
         }
     }
@@ -146,6 +183,7 @@ object SplitCaption {
         val vfTag = stripped.vf?.let { "[VF:$it]" } ?: ""
         val otimeTag = stripped.otime?.let { "[OTIME:$it]" }
         val encTag = if (stripped.encrypted) "[ENC]" else ""
+        val emptyTag = if (stripped.emptyZero && !stripped.encrypted) EMPTY_ZERO_TAG else ""
         return if (splitMeta != null) {
             val splitTag = "[TD_SPLIT|ID:${splitMeta.groupId}|PART:${splitMeta.partIndex}/${splitMeta.totalParts}|NAME:$newName]"
             buildString {
@@ -160,6 +198,7 @@ object SplitCaption {
                 if (vfTag.isNotEmpty()) append(" ").append(vfTag)
                 if (otimeTag != null) append(" ").append(otimeTag)
                 if (encTag.isNotEmpty()) append(" ").append(encTag)
+                if (emptyTag.isNotEmpty()) append(" ").append(emptyTag)
             }.trim()
         }
     }

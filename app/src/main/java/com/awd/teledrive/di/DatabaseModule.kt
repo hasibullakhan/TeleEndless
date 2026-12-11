@@ -295,6 +295,9 @@ private class SwitchableDriveDao(
     override suspend fun updateOfflineState(id: Long, parentChatId: Long, isOffline: Boolean, offlinePath: String?) =
         currentDao().updateOfflineState(id, parentChatId, isOffline, offlinePath)
 
+    override suspend fun updateVirtualFolderOfflineState(virtualId: String, isOffline: Boolean) =
+        currentDao().updateVirtualFolderOfflineState(virtualId, isOffline)
+
     override suspend fun updateVirtualParent(messageId: Long, virtualFolderId: String) =
         currentDao().updateVirtualParent(messageId, virtualFolderId)
 

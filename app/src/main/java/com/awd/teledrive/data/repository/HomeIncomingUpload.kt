@@ -255,10 +255,17 @@ class HomeIncomingUploadStore @Inject constructor(
         private const val HANDOVER_GRACE_MS = 5_000L
         private const val THUMB_SHORT_SIDE = 420
         private const val THUMB_JPEG_QUALITY = 82
+        private const val THUMB_FLUSH_DELAY_MS = 150L
+        private const val PROGRESS_MIN_INTERVAL_MS = 200L
+        private const val PROGRESS_MIN_STEP = 0.02f
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val thumbSemaphore = Semaphore(2)
+    private val pendingThumbUpdates = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val lastProgressEmitMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var thumbFlushJob: kotlinx.coroutines.Job? = null
     private val _uploads = MutableStateFlow<List<HomeIncomingUpload>>(emptyList())
     val uploads: StateFlow<List<HomeIncomingUpload>> = _uploads.asStateFlow()
 
@@ -320,6 +327,8 @@ class HomeIncomingUploadStore @Inject constructor(
         statusDetail: String? = null
     ) {
         val quantized = ((progress.coerceIn(0f, 1f) * 100f).toInt()) / 100f
+        val nowMs = System.currentTimeMillis()
+        var committed = false
         _uploads.update { existing ->
             val idx = existing.indexOfFirst { it.id == id }
             if (idx < 0) return@update existing
@@ -338,12 +347,19 @@ class HomeIncomingUploadStore @Inject constructor(
                 }
                 else -> maxOf(current.progress, quantized)
             }
-            if (current.phase == phase &&
-                abs(current.progress - nextProgress) < 0.005f &&
-                current.statusDetail == statusDetail
-            ) {
-                return@update existing
+            val samePhaseAndDetail = current.phase == phase && current.statusDetail == statusDetail
+            if (samePhaseAndDetail) {
+                val delta = abs(current.progress - nextProgress)
+                if (delta < 0.005f) return@update existing
+                val lastEmit = lastProgressEmitMs[id] ?: 0L
+                if (phase == HomeIncomingPhase.UPLOADING &&
+                    delta < PROGRESS_MIN_STEP &&
+                    nowMs - lastEmit < PROGRESS_MIN_INTERVAL_MS
+                ) {
+                    return@update existing
+                }
             }
+            committed = true
             existing.toMutableList().apply {
                 set(
                     idx,
@@ -355,6 +371,9 @@ class HomeIncomingUploadStore @Inject constructor(
                     )
                 )
             }
+        }
+        if (committed) {
+            lastProgressEmitMs[id] = nowMs
         }
     }
 
@@ -496,8 +515,46 @@ class HomeIncomingUploadStore @Inject constructor(
     }
 
     private fun cleanupFiles(id: String) {
+        pendingThumbUpdates.remove(id)
+        lastProgressEmitMs.remove(id)
         runCatching { thumbFileFor(id).delete() }
         runCatching { retryDirFor(id).deleteRecursively() }
+    }
+
+    private fun enqueueThumbUpdate(id: String, path: String) {
+        pendingThumbUpdates[id] = path
+        val existing = thumbFlushJob
+        if (existing != null && existing.isActive) return
+        thumbFlushJob = scope.launch {
+            delay(THUMB_FLUSH_DELAY_MS)
+            thumbFlushJob = null
+            flushPendingThumbUpdates()
+        }
+    }
+
+    private fun flushPendingThumbUpdates() {
+        if (pendingThumbUpdates.isEmpty()) return
+        val batch = HashMap<String, String>(pendingThumbUpdates.size)
+        val iterator = pendingThumbUpdates.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            batch[entry.key] = entry.value
+            iterator.remove()
+        }
+        if (batch.isEmpty()) return
+        _uploads.update { existing ->
+            var changed = false
+            val updated = existing.map { item ->
+                val thumb = batch[item.id]
+                if (thumb != null && item.localThumbPath != thumb) {
+                    changed = true
+                    item.copy(localThumbPath = thumb)
+                } else {
+                    item
+                }
+            }
+            if (changed) updated else existing
+        }
     }
 
     /**
@@ -534,12 +591,16 @@ class HomeIncomingUploadStore @Inject constructor(
         mimeType: String,
         fileName: String
     ) {
+        if (sourceFile != null && sourceFile.length() == 0L) return
         val resolvedMime = mimeType.takeIf { it.isNotBlank() && it != "application/octet-stream" }
             ?: FileUtils.getMimeType(fileName)
         val kind = PreviewImages.kindOf(resolvedMime, fileName) ?: return
         scope.launch {
             thumbSemaphore.withPermit {
                 val existing = get(id) ?: return@withPermit
+                if (sourceFile == null && existing.totalSize == 0L && existing.stagedFromUri) {
+                    return@withPermit
+                }
                 if (!existing.localThumbPath.isNullOrBlank() && File(existing.localThumbPath).isFile) {
                     return@withPermit
                 }
@@ -559,7 +620,7 @@ class HomeIncomingUploadStore @Inject constructor(
                     }
                 } == true
                 if (ok && target.isFile && get(id) != null) {
-                    update(id) { it.copy(localThumbPath = target.absolutePath) }
+                    enqueueThumbUpdate(id, target.absolutePath)
                 } else if (!ok) {
                     runCatching { target.delete() }
                 }

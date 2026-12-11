@@ -30,7 +30,7 @@ class TransferService : Service() {
     @Inject
     lateinit var transferRepository: TransferRepository
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val NOTIFICATION_ID = 1001
     private val COMPLETED_NOTIFICATION_ID = 1003
     private val CHANNEL_ID = "transfer_channel"
@@ -48,7 +48,10 @@ class TransferService : Service() {
     // so an empty list right after a start must not stop the service immediately.
     private var sawActiveEver = false
     private var sawActiveSinceStart = false
+    @Volatile
     private var lastForegroundNotification: android.app.Notification? = null
+    private var lastNotifKey: String? = null
+    private var lastNotifPostedAtMs: Long = 0L
     private val appLogoBitmap: android.graphics.Bitmap? by lazy {
         try {
             android.graphics.BitmapFactory.decodeResource(resources, R.drawable.ic_telenest_logo)
@@ -62,6 +65,7 @@ class TransferService : Service() {
         const val ACTION_CANCEL_ALL = "com.awd.teledrive.ACTION_CANCEL_ALL"
         const val EXTRA_UNIQUE_ID = "extra_unique_id"
         private const val START_GRACE_MS = 15_000L
+        private const val NOTIF_MIN_INTERVAL_MS = 500L
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -161,12 +165,19 @@ class TransferService : Service() {
                 if (transferring.isEmpty() && holds.isNotEmpty()) {
                     // A big upload is between two parts (or waiting to continue): never stop here,
                     // Android would not let the app start the service again from the background.
-                    val held = createNotification(holds.values.first(), 0f, true, null, true, indeterminate = true)
-                    lastForegroundNotification = held
-                    notificationManager.notify(NOTIFICATION_ID, held)
+                    val holdText = holds.values.first()
+                    val notifKey = "hold|$holdText"
+                    if (notifKey != lastNotifKey) {
+                        val held = createNotification(holdText, 0f, true, null, true, indeterminate = true)
+                        lastForegroundNotification = held
+                        lastNotifKey = notifKey
+                        lastNotifPostedAtMs = System.currentTimeMillis()
+                        notificationManager.notify(NOTIFICATION_ID, held)
+                    }
                     return@collectLatest
                 }
                 if (transferring.isEmpty()) {
+                    lastNotifKey = null
                     if (!summaryShown && sawActiveEver && completed.isNotEmpty()) {
                         val completedUploads = completed.filter { !it.isDownload }
                         val completedDownloads = completed.filter { it.isDownload }
@@ -243,7 +254,10 @@ class TransferService : Service() {
 
                     val percentage = (progress * 100f).roundToInt().coerceIn(0, 100)
 
-                    val notification = if (totalBatchCount == 1 && activeSessionItems.size == 1) {
+                    val notifContent: String
+                    val notifUniqueId: String?
+                    val notifIsMulti: Boolean
+                    if (totalBatchCount == 1 && activeSessionItems.size == 1) {
                         val transfer = activeSessionItems.first()
                         val text = when {
                             holds.isNotEmpty() && !transfer.isDownload -> holds.values.first()
@@ -254,12 +268,9 @@ class TransferService : Service() {
                             transfer.isDownload -> getString(R.string.downloading_file, transfer.fileName)
                             else -> getString(R.string.uploading_file, transfer.fileName)
                         }
-                        createNotification(
-                            "$text ($percentage%)",
-                            progress,
-                            true,
-                            transfer.remoteUniqueId
-                        )
+                        notifContent = "$text ($percentage%)"
+                        notifUniqueId = transfer.remoteUniqueId
+                        notifIsMulti = false
                     } else {
                         val currentIndex = (completedSessionItems.size + 1).coerceAtMost(totalBatchCount)
                         val runningCount = activeSessionItems.count { it.status != TransferRepository.Status.QUEUED }
@@ -272,11 +283,32 @@ class TransferService : Service() {
                         } else {
                             getString(R.string.downloading_batch_progress, currentIndex, totalBatchCount)
                         }
-                        createNotification("$text ($percentage%)", progress, true, null, true)
+                        notifContent = "$text ($percentage%)"
+                        notifUniqueId = null
+                        notifIsMulti = true
                     }
 
+                    val notifKey = "$notifContent|$percentage|$notifIsMulti|${notifUniqueId.orEmpty()}"
+                    if (notifKey == lastNotifKey) {
+                        return@collectLatest
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    val elapsed = nowMs - lastNotifPostedAtMs
+                    if (lastNotifKey != null && elapsed < NOTIF_MIN_INTERVAL_MS) {
+                        delay(NOTIF_MIN_INTERVAL_MS - elapsed)
+                        if (isStopping) return@collectLatest
+                    }
+                    val notification = createNotification(
+                        notifContent,
+                        progress,
+                        true,
+                        notifUniqueId,
+                        notifIsMulti
+                    )
                     if (!isStopping) {
                         lastForegroundNotification = notification
+                        lastNotifKey = notifKey
+                        lastNotifPostedAtMs = System.currentTimeMillis()
                         notificationManager.notify(NOTIFICATION_ID, notification)
                     }
                 }

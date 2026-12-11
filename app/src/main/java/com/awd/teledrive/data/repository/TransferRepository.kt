@@ -107,26 +107,72 @@ class TransferRepository @Inject constructor(
     /** True when "cancel all" was pressed after [sinceMs]. */
     fun cancelAllPressedSince(sinceMs: Long): Boolean = cancelAllAt >= sinceMs
 
+    private data class LiveProgressTick(
+        val progress: Float,
+        val downloadedSize: Long,
+        val status: String
+    )
+
+    // In-memory lookup index + live progress overlay so high-frequency TDLib UpdateFile packets
+    // never hammer SQLite or trigger 300-row table re-reads on every network chunk.
+    private val inMemoryTransfers = java.util.concurrent.ConcurrentHashMap<String, TransferEntity>()
+    private val keyByLocalPath = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val keyBySlotFileId = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, String>()
+    private val lastDbPersistMap = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Float>>()
+    private val _liveProgressOverlay = MutableStateFlow<Map<String, LiveProgressTick>>(emptyMap())
+
+    private fun indexTransferInMemory(entity: TransferEntity, slot: String) {
+        inMemoryTransfers[entity.remoteUniqueId] = entity
+        entity.localPath?.takeIf { it.isNotEmpty() }?.let { keyByLocalPath[it] = entity.remoteUniqueId }
+        if (entity.fileId != 0) {
+            keyBySlotFileId[slot to entity.fileId] = entity.remoteUniqueId
+        }
+    }
+
+    private fun removeTransferFromMemory(key: String) {
+        val removed = inMemoryTransfers.remove(key)
+        removed?.localPath?.let { keyByLocalPath.remove(it, key) }
+        keyByLocalPath.entries.removeIf { it.value == key }
+        keyBySlotFileId.entries.removeIf { it.value == key }
+        lastDbPersistMap.remove(key)
+        if (_liveProgressOverlay.value.containsKey(key)) {
+            _liveProgressOverlay.value = _liveProgressOverlay.value - key
+        }
+    }
+
+    private fun clearTransfersFromMemory() {
+        inMemoryTransfers.clear()
+        keyByLocalPath.clear()
+        keyBySlotFileId.clear()
+        lastDbPersistMap.clear()
+        if (_liveProgressOverlay.value.isNotEmpty()) {
+            _liveProgressOverlay.value = emptyMap()
+        }
+    }
+
     // In-memory preview transfer state so opening files in PreviewScreen never triggers phantom notification bar downloads
     private val _previewTransfers = MutableStateFlow<Map<String, TransferInfo>>(emptyMap())
     val previewTransfers: StateFlow<Map<String, TransferInfo>> = _previewTransfers.asStateFlow()
 
-    val transfers = transferDao.getAllTransfersFlow()
-        .map { entities ->
-            entities.associateBy({ it.remoteUniqueId }, { entity ->
-                TransferInfo(
-                    fileId = entity.fileId,
-                    remoteUniqueId = entity.remoteUniqueId,
-                    fileName = entity.fileName,
-                    progress = entity.progress,
-                    isDownload = entity.isDownload,
-                    status = entity.status,
-                    totalSize = entity.totalSize,
-                    downloadedSize = entity.downloadedSize,
-                    localPath = entity.localPath
-                )
-            })
-        }
+    val transfers = kotlinx.coroutines.flow.combine(
+        transferDao.getAllTransfersFlow(),
+        _liveProgressOverlay
+    ) { entities, overlay ->
+        entities.associateBy({ it.remoteUniqueId }, { entity ->
+            val tick = if (!isTerminalStatus(entity.status)) overlay[entity.remoteUniqueId] else null
+            TransferInfo(
+                fileId = entity.fileId,
+                remoteUniqueId = entity.remoteUniqueId,
+                fileName = entity.fileName,
+                progress = tick?.progress ?: entity.progress,
+                isDownload = entity.isDownload,
+                status = tick?.status ?: entity.status,
+                totalSize = entity.totalSize,
+                downloadedSize = tick?.downloadedSize ?: entity.downloadedSize,
+                localPath = entity.localPath
+            )
+        })
+    }
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     init {
@@ -186,10 +232,85 @@ class TransferRepository @Inject constructor(
                 }
 
                 // Fast-path skip: do not lock dbMutex or query Room for background thumbnail downloads when no user transfer exists
-                val hasAnyTrackedTransfer = transfers.value.isNotEmpty() || transferSlots.isNotEmpty() || synchronized(queueLock) {
+                val hasAnyTrackedTransfer = inMemoryTransfers.isNotEmpty() || transfers.value.isNotEmpty() || transferSlots.isNotEmpty() || synchronized(queueLock) {
                     !uploadScheduler.isIdle() || activeDownloadId != null || downloadQueue.isNotEmpty()
                 }
                 if (!hasAnyTrackedTransfer) return@collect
+
+                // Fast in-memory match first: skips dbMutex + 3 SQLite SELECTs for 99% of non-tracked TDLib file packets.
+                val cachedKey = (if (localPath.isNotEmpty()) keyByLocalPath[localPath] else null)
+                    ?: (if (uniqueId.isNotEmpty() && inMemoryTransfers.containsKey(uniqueId)) uniqueId else null)
+                    ?: (if (fileId != 0) keyBySlotFileId[slot to fileId] else null)
+                val cachedEntity = cachedKey?.let { inMemoryTransfers[it] }
+                if (cachedEntity != null) {
+                    if (isTerminalStatus(cachedEntity.status) || cachedEntity.remoteUniqueId in savingDownloads) return@collect
+                    val isDownload = cachedEntity.isDownload
+                    val isCompleted = if (isDownload) file.local.isDownloadingCompleted else file.remote.isUploadingCompleted
+                    val totalSize = when {
+                        cachedEntity.totalSize > 0L -> cachedEntity.totalSize
+                        file.expectedSize > 0L -> file.expectedSize
+                        file.size > 0L -> file.size
+                        else -> 0L
+                    }
+                    val currentSize = if (isDownload) file.local.downloadedSize else file.remote.uploadedSize
+                    val rawProgress = if (totalSize > 0L) (currentSize.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f) else cachedEntity.progress
+                    val isEffectivelyCompleted = isDownload && isCompleted
+                    val progress = when {
+                        isEffectivelyCompleted -> 1.0f
+                        !isDownload -> rawProgress.coerceAtMost(0.99f)
+                        else -> maxOf(cachedEntity.progress, rawProgress).coerceAtMost(0.99f)
+                    }
+                    val status = when {
+                        isEffectivelyCompleted -> Status.COMPLETED
+                        isDownload && file.local.isDownloadingActive -> Status.DOWNLOADING
+                        !isDownload && (file.remote.isUploadingActive || file.remote.uploadedSize > 0L || isCompleted) -> Status.UPLOADING
+                        file.local.canBeDownloaded.not() && isDownload && !file.local.isDownloadingCompleted -> Status.FAILED
+                        else -> cachedEntity.status
+                    }
+                    val needsMigration = (uniqueId.isNotEmpty() && cachedEntity.remoteUniqueId != uniqueId) ||
+                        (fileId != 0 && cachedEntity.fileId != fileId)
+                    val isTerminal = status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED
+                    val needsStatusChange = status != cachedEntity.status
+
+                    if (!isDownload && status == Status.UPLOADING) {
+                        val listener = uploadProgressListeners[cachedEntity.remoteUniqueId]
+                        if (listener != null) {
+                            runCatching { listener(progress) }
+                        }
+                    }
+
+                    // Pure in-progress packet: update in-memory overlay every ~220ms and only flush SQLite every ~1.5s / 5% jump.
+                    if (!isTerminal && !needsMigration && !needsStatusChange) {
+                        val now = System.currentTimeMillis()
+                        val lastUiTime = lastUpdateMap[cachedEntity.remoteUniqueId] ?: 0L
+                        val lastUiProg = lastProgressMap[cachedEntity.remoteUniqueId] ?: -1f
+                        if (now - lastUiTime >= 220L && kotlin.math.abs(progress - lastUiProg) >= 0.01f) {
+                            lastUpdateMap[cachedEntity.remoteUniqueId] = now
+                            lastProgressMap[cachedEntity.remoteUniqueId] = progress
+                            val effectiveDownloadedSize = maxOf(currentSize, (progress * totalSize).toLong())
+                            inMemoryTransfers[cachedEntity.remoteUniqueId] = cachedEntity.copy(
+                                progress = progress,
+                                downloadedSize = effectiveDownloadedSize
+                            )
+                            _liveProgressOverlay.value = _liveProgressOverlay.value + (
+                                cachedEntity.remoteUniqueId to LiveProgressTick(progress, effectiveDownloadedSize, status)
+                            )
+                            val (lastDbTime, lastDbProg) = lastDbPersistMap[cachedEntity.remoteUniqueId] ?: (0L to -1f)
+                            if (now - lastDbTime >= 1_500L && kotlin.math.abs(progress - lastDbProg) >= 0.05f) {
+                                lastDbPersistMap[cachedEntity.remoteUniqueId] = now to progress
+                                dbMutex.withLock {
+                                    val slotTransferDao = accountDatabaseManager.getDatabase(slot).transferDao()
+                                    slotTransferDao.updateProgress(cachedEntity.remoteUniqueId, progress, status, effectiveDownloadedSize)
+                                }
+                            }
+                        }
+                        return@collect
+                    }
+                } else if (inMemoryTransfers.isNotEmpty()) {
+                    // Check if any tracked transfer in this slot lacks a localPath/fileId binding yet before hitting SQLite.
+                    val hasUnbound = inMemoryTransfers.values.any { !isTerminalStatus(it.status) && (it.fileId == 0 || it.localPath.isNullOrEmpty()) }
+                    if (!hasUnbound) return@collect
+                }
 
                 // 2. Update active user-initiated uploads/downloads in the owning slot's Room DB atomically
                 dbMutex.withLock {
@@ -254,6 +375,17 @@ class TransferRepository @Inject constructor(
                         slotTransferDao.updateFileId(targetUniqueId, fileId)
                         idMigrated = true
                     }
+                    indexTransferInMemory(
+                        entity.copy(
+                            remoteUniqueId = targetUniqueId,
+                            fileId = if (fileId != 0) fileId else entity.fileId,
+                            localPath = localPath.takeIf { it.isNotEmpty() } ?: entity.localPath,
+                            progress = progress,
+                            status = status,
+                            downloadedSize = effectiveDownloadedSize
+                        ),
+                        slot
+                    )
 
                     if (!isDownload && status == Status.UPLOADING) {
                         val listener = uploadProgressListeners[targetUniqueId]
@@ -277,9 +409,15 @@ class TransferRepository @Inject constructor(
                                 } catch (_: Exception) {
                                     null
                                 }
+                                val srcFile = File(localPath)
+                                val isEmptyZero = driveItem != null && !driveItem.isEncrypted && driveItem.size == 0L && srcFile.length() <= 1L
                                 saveToPublicDownloadsFrom(savedName, driveItem?.createdAt?.takeIf { it > 0 }
-                                    ?: runCatching { com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(File(localPath)) }.getOrDefault(0L)
-                                ) { output -> File(localPath).inputStream().use { it.copyTo(output) } }
+                                    ?: runCatching { com.awd.teledrive.core.utils.FileUtils.extractOriginalTimestampMillis(srcFile) }.getOrDefault(0L)
+                                ) { output ->
+                                    if (!isEmptyZero) {
+                                        srcFile.inputStream().use { it.copyTo(output) }
+                                    }
+                                }
                             } catch (e: kotlinx.coroutines.CancellationException) {
                                 throw e
                             } catch (e: Exception) {
@@ -290,6 +428,7 @@ class TransferRepository @Inject constructor(
                                 savingDownloads -= savedId
                                 val finalStatus = if (ok) Status.COMPLETED else Status.FAILED
                                 slotTransferDao.updateProgress(savedId, if (ok) 1f else 0.99f, finalStatus, effectiveDownloadedSize)
+                                removeTransferFromMemory(savedId)
                                 onTransferEndedLocked(uniqueId, entity.remoteUniqueId, savedId, fileId, localPath, finalStatus, true, slotDriveDao)
                             }
                         }
@@ -298,17 +437,24 @@ class TransferRepository @Inject constructor(
 
                     val isTerminal = status == Status.COMPLETED || status == Status.FAILED || status == Status.CANCELLED
                     val now = System.currentTimeMillis()
-                    val lastTime = lastUpdateMap[targetUniqueId] ?: 0L
-                    val lastProg = lastProgressMap[targetUniqueId] ?: -1f
+                    val (lastDbTime, lastDbProg) = lastDbPersistMap[targetUniqueId] ?: (0L to -1f)
                     val shouldWriteProgress = isTerminal ||
                         idMigrated ||
                         status != entity.status ||
-                        (now - lastTime >= 180L && kotlin.math.abs(progress - lastProg) >= 0.008f)
+                        (now - lastDbTime >= 1_500L && kotlin.math.abs(progress - lastDbProg) >= 0.05f)
 
                     if (shouldWriteProgress) {
                         lastUpdateMap[targetUniqueId] = now
                         lastProgressMap[targetUniqueId] = progress
+                        lastDbPersistMap[targetUniqueId] = now to progress
                         slotTransferDao.updateProgress(targetUniqueId, progress, status, effectiveDownloadedSize)
+                        if (isTerminal) {
+                            removeTransferFromMemory(targetUniqueId)
+                        } else {
+                            _liveProgressOverlay.value = _liveProgressOverlay.value + (
+                                targetUniqueId to LiveProgressTick(progress, effectiveDownloadedSize, status)
+                            )
+                        }
                     }
 
                     if (isTerminal) {
@@ -440,6 +586,23 @@ class TransferRepository @Inject constructor(
             }
             if (localPath != null) {
                 dao.updateLocalPath(newUniqueId, localPath)
+            }
+            val ownerSlot = transferSlots[newUniqueId] ?: transferSlots[oldId] ?: accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            val oldMem = inMemoryTransfers.remove(oldId)
+            if (oldMem != null) {
+                if (oldId != newUniqueId) {
+                    removeTransferFromMemory(oldId)
+                }
+                indexTransferInMemory(
+                    oldMem.copy(
+                        remoteUniqueId = newUniqueId,
+                        fileId = if (newFileId != 0) newFileId else oldMem.fileId,
+                        localPath = localPath ?: oldMem.localPath
+                    ),
+                    ownerSlot
+                )
+            } else {
+                dao.getTransferByUniqueId(newUniqueId)?.let { indexTransferInMemory(it, ownerSlot) }
             }
         } catch (e: Exception) {
             Log.e("TransferRepo", "Migration failed in DB: ${e.message}")
@@ -673,19 +836,19 @@ class TransferRepository @Inject constructor(
                         cancelSignals.remove(key)
                         transferSlots[key] = ownerSlot
                     }
-                    transferDao.insertTransfer(
-                        TransferEntity(
-                            remoteUniqueId = key,
-                            fileId = fileId,
-                            fileName = fileName,
-                            progress = 0f,
-                            isDownload = false,
-                            status = Status.UPLOADING,
-                            totalSize = totalSize,
-                            downloadedSize = 0L,
-                            localPath = localPath
-                        )
+                    val entity = TransferEntity(
+                        remoteUniqueId = key,
+                        fileId = fileId,
+                        fileName = fileName,
+                        progress = 0f,
+                        isDownload = false,
+                        status = Status.UPLOADING,
+                        totalSize = totalSize,
+                        downloadedSize = 0L,
+                        localPath = localPath
                     )
+                    transferDao.insertTransfer(entity)
+                    indexTransferInMemory(entity, ownerSlot)
                 }
                 launchTransferTask(PendingTransfer(key, false, block, onDropped), releaseUploadLane = false)
                 return@launch
@@ -716,19 +879,19 @@ class TransferRepository @Inject constructor(
                     transferDao.clearCompleted()
                     if (!isDownload) transferDao.clearStaleDownloads()
                 }
-                transferDao.insertTransfer(
-                    TransferEntity(
-                        remoteUniqueId = key,
-                        fileId = fileId,
-                        fileName = fileName,
-                        progress = 0f,
-                        isDownload = isDownload,
-                        status = Status.QUEUED,
-                        totalSize = totalSize,
-                        downloadedSize = 0L,
-                        localPath = localPath
-                    )
+                val queuedEntity = TransferEntity(
+                    remoteUniqueId = key,
+                    fileId = fileId,
+                    fileName = fileName,
+                    progress = 0f,
+                    isDownload = isDownload,
+                    status = Status.QUEUED,
+                    totalSize = totalSize,
+                    downloadedSize = 0L,
+                    localPath = localPath
                 )
+                transferDao.insertTransfer(queuedEntity)
+                indexTransferInMemory(queuedEntity, ownerSlot)
                 // The processor and Cancel actions can only see work with a persisted transfer row.
                 synchronized(queueLock) {
                     val pending = PendingTransfer(key, isDownload, block, onDropped)
@@ -796,6 +959,8 @@ class TransferRepository @Inject constructor(
                     if (entity != null && !isTerminalStatus(entity.status)) {
                         val startStatus = if (entity.isDownload) Status.DOWNLOADING else Status.UPLOADING
                         transferDao.updateProgress(targetId, entity.progress, startStatus, entity.downloadedSize)
+                        val ownerSlot = transferSlots[targetId] ?: accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                        indexTransferInMemory(entity.copy(status = startStatus), ownerSlot)
                     }
                 }
 
@@ -815,6 +980,7 @@ class TransferRepository @Inject constructor(
                             val entity = transferDao.getTransferByUniqueId(targetId)
                             if (entity != null && !isTerminalStatus(entity.status)) {
                                 transferDao.updateProgress(targetId, entity.progress, Status.FAILED, entity.downloadedSize)
+                                removeTransferFromMemory(targetId)
                             }
                         }
                     }
@@ -888,6 +1054,10 @@ class TransferRepository @Inject constructor(
                     localPath = localPath
                 )
                 transferDao.insertTransfer(entity)
+                if (!isCompleted) {
+                    val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                    indexTransferInMemory(entity, slot)
+                }
             }
         }
     }
@@ -917,7 +1087,9 @@ class TransferRepository @Inject constructor(
                         status.startsWith("Gagal") ||
                         status.startsWith("Failed")
 
-                    val entity = transferDao.getTransferByUniqueId(resolvedId)
+                    val entity = inMemoryTransfers[resolvedId]
+                        ?: inMemoryTransfers[remoteUniqueId]
+                        ?: transferDao.getTransferByUniqueId(resolvedId)
                         ?: transferDao.getTransferByUniqueId(remoteUniqueId)
                     val actualId = entity?.remoteUniqueId ?: resolvedId
                     val totalSize = entity?.totalSize ?: 0L
@@ -928,6 +1100,17 @@ class TransferRepository @Inject constructor(
                         transferDao.updateProgressFull(actualId, clampedProgress, status, calculatedSize)
                     } else {
                         transferDao.updateProgressOnly(actualId, clampedProgress, status)
+                    }
+                    if (isTerminal) {
+                        removeTransferFromMemory(actualId)
+                        if (resolvedId != actualId) removeTransferFromMemory(resolvedId)
+                        if (remoteUniqueId != actualId) removeTransferFromMemory(remoteUniqueId)
+                    } else if (entity != null) {
+                        val slot = transferSlots[actualId] ?: accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                        indexTransferInMemory(entity.copy(progress = clampedProgress, status = status, downloadedSize = calculatedSize), slot)
+                        _liveProgressOverlay.value = _liveProgressOverlay.value + (
+                            actualId to LiveProgressTick(clampedProgress, calculatedSize, status)
+                        )
                     }
 
                     if (isTerminal) {
@@ -957,6 +1140,7 @@ class TransferRepository @Inject constructor(
         scope.launch {
             dbMutex.withLock {
                 transferDao.deleteTransfer(remoteUniqueId)
+                removeTransferFromMemory(remoteUniqueId)
             }
         }
     }
@@ -1095,6 +1279,7 @@ class TransferRepository @Inject constructor(
                     runCatching { removedPending?.onDropped?.invoke() }
                     targetIds.forEach { k ->
                         transferDao.updateProgress(k, 0f, Status.CANCELLED, 0L)
+                        removeTransferFromMemory(k)
                     }
                     return@withLock
                 }
@@ -1110,7 +1295,11 @@ class TransferRepository @Inject constructor(
                     }
                 }
                 transferDao.updateProgress(entity.remoteUniqueId, entity.progress, Status.CANCELLED, entity.downloadedSize)
-                targetIds.forEach { transferSlots.remove(it) }
+                removeTransferFromMemory(entity.remoteUniqueId)
+                targetIds.forEach {
+                    transferSlots.remove(it)
+                    removeTransferFromMemory(it)
+                }
             }
 
             synchronized(queueLock) {
@@ -1169,6 +1358,7 @@ class TransferRepository @Inject constructor(
                         }
                     }
                     transferSlots.clear()
+                    clearTransfersFromMemory()
                     transferDao.clearAll()
                 } catch (e: Exception) {
                     Log.e("TransferRepo", "Error cancelling all transfers: ${e.message}")

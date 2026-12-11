@@ -75,6 +75,10 @@ class DriveRepository @Inject constructor(
     private val splitUploadMutex = kotlinx.coroutines.sync.Mutex()
     private val smallStagingSemaphore = kotlinx.coroutines.sync.Semaphore(2)
     private val bigStagingSemaphore = kotlinx.coroutines.sync.Semaphore(1)
+    /** Bounds how many URI-backed uploads may be staged on disk ahead of the 3 active upload lanes. */
+    private val stagingPipelineWindow = kotlinx.coroutines.sync.Semaphore(6)
+    @Volatile
+    private var pendingManifestSaveJob: kotlinx.coroutines.Job? = null
     private val activeStagingCancels = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
     val homeIncomingUploads: kotlinx.coroutines.flow.StateFlow<List<HomeIncomingUpload>>
         get() = homeIncomingUploadStore.uploads
@@ -365,7 +369,6 @@ class DriveRepository @Inject constructor(
                         if (sendMeta != null) {
                             recentlyCreatedMessageIds[msg.id] = nowMs
                             pendingSendMetaMap[msg.id] = sendMeta
-                            saveLocalFileRename(msg.id, msg.chatId, sendMeta.fileName)
                             synchronized(manifestLock) {
                                 val updatedMappings = currentManifest.fileMappings.toMutableMap()
                                 updatedMappings.remove(oldId.toString())
@@ -374,8 +377,8 @@ class DriveRepository @Inject constructor(
                                     fileMappings = updatedMappings,
                                     updatedAt = nowMs / 1000
                                 )
-                                saveLocalManifest()
                             }
+                            scheduleSaveLocalManifest()
                         }
 
                         val mappedEntity = mapMessageToEntity(msg.chatId, msg)
@@ -393,11 +396,7 @@ class DriveRepository @Inject constructor(
                             val resolvedOrigTime = sendMeta?.originalTimestamp?.takeIf { it > 0L }
                                 ?: previousPendingEntity?.createdAt?.takeIf { it > 0L }
                                 ?: mappedEntity.createdAt
-                            saveLocalFileRename(msg.id, msg.chatId, resolvedName)
-                            saveLocalFileVirtualParent(msg.id, msg.chatId, resolvedVfId)
-                            if (resolvedOrigTime > 0L) {
-                                saveLocalFileOriginalTime(msg.id, msg.chatId, resolvedOrigTime)
-                            }
+                            saveLocalFileMetadataBatch(msg.id, msg.chatId, resolvedName, resolvedVfId, resolvedOrigTime)
                             val finalEntity = mappedEntity.copy(
                                 name = resolvedName,
                                 virtualParentId = resolvedVfId,
@@ -409,13 +408,17 @@ class DriveRepository @Inject constructor(
                             driveDao.insertItemsPreservingStarred(listOf(finalEntity))
                             recentlyCreatedMessageIds[msg.id] = System.currentTimeMillis()
                             if (sendMeta?.handledByCaller != true && msg.chatId == savedMessagesChatId && savedMessagesChatId != 0L && finalEntity.splitGroupId == null && !finalEntity.isFolder) {
+                                var mappingChanged = false
                                 synchronized(manifestLock) {
-                                    val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                                    updatedMappings.remove(oldId.toString())
-                                    updatedMappings[msg.id.toString()] = resolvedVfId
-                                    currentManifest = currentManifest.copy(fileMappings = updatedMappings)
-                                    saveLocalManifest()
+                                    if (currentManifest.fileMappings[msg.id.toString()] != resolvedVfId || currentManifest.fileMappings.containsKey(oldId.toString())) {
+                                        val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                                        updatedMappings.remove(oldId.toString())
+                                        updatedMappings[msg.id.toString()] = resolvedVfId
+                                        currentManifest = currentManifest.copy(fileMappings = updatedMappings)
+                                        mappingChanged = true
+                                    }
                                 }
+                                if (mappingChanged) scheduleSaveLocalManifest()
                                 sendFileMetadata(msg.id, finalEntity.name, resolvedVfId, finalEntity.isEncrypted, finalEntity.createdAt)
                             }
                         }
@@ -519,17 +522,33 @@ class DriveRepository @Inject constructor(
     }
 
     private fun saveLocalManifest() {
+        pendingManifestSaveJob?.cancel()
+        pendingManifestSaveJob = null
         try {
-            val encoded = json.encodeToString(currentManifest)
+            val snapshot = synchronized(manifestLock) {
+                Triple(currentManifest, manifestMessageId, savedMessagesChatId)
+            }
+            val encoded = json.encodeToString(snapshot.first)
             val editor = manifestPrefs.edit()
                 .putString("manifest_json", encoded)
-                .putLong("manifest_message_id", manifestMessageId)
-            if (savedMessagesChatId != 0L) {
-                editor.putLong("saved_messages_chat_id", savedMessagesChatId)
+                .putLong("manifest_message_id", snapshot.second)
+            if (snapshot.third != 0L) {
+                editor.putLong("saved_messages_chat_id", snapshot.third)
             }
             editor.apply()
         } catch (e: Exception) {
             Log.e("DriveRepo", "Failed to save local manifest: ${e.message}")
+        }
+    }
+
+    /** Coalesces frequent per-file manifest saves during bulk uploads into a single JSON serialization every 500ms. */
+    private fun scheduleSaveLocalManifest() {
+        val existing = pendingManifestSaveJob
+        if (existing != null && existing.isActive) return
+        pendingManifestSaveJob = scope.launch {
+            kotlinx.coroutines.delay(500L)
+            pendingManifestSaveJob = null
+            saveLocalManifest()
         }
     }
 
@@ -575,6 +594,29 @@ class DriveRepository @Inject constructor(
             .apply()
     }
 
+    /** Writes rename, virtual parent, and original timestamp keys in a single SharedPreferences edit. */
+    private fun saveLocalFileMetadataBatch(
+        messageId: Long,
+        chatId: Long,
+        fileName: String,
+        virtualFolderId: String,
+        timestampMs: Long
+    ) {
+        val editor = manifestPrefs.edit()
+        if (fileName.isNotBlank()) {
+            editor.putString("file_rename_${chatId}_$messageId", fileName)
+            editor.putString("file_rename_0_$messageId", fileName)
+        }
+        val cleanVf = virtualFolderId.ifBlank { "0" }
+        editor.putString("file_vf_${chatId}_$messageId", cleanVf)
+        editor.putString("file_vf_0_$messageId", cleanVf)
+        if (timestampMs > 0L) {
+            editor.putLong("file_otime_${chatId}_$messageId", timestampMs)
+            editor.putLong("file_otime_0_$messageId", timestampMs)
+        }
+        editor.apply()
+    }
+
     private fun getLocalFileOriginalTime(messageId: Long, chatId: Long): Long? {
         val t1 = manifestPrefs.getLong("file_otime_${chatId}_$messageId", 0L)
         return if (t1 > 0L) t1 else null
@@ -602,11 +644,7 @@ class DriveRepository @Inject constructor(
         if (!splitOriginalName.isNullOrBlank()) {
             return cleanEncryptedFileName(splitOriginalName)
         }
-        val captionCleanName = caption
-            .replace(Regex("\\[VF:.*?\\]"), "")
-            .replace(Regex("\\[OTIME:\\d+\\]"), "")
-            .replace("[ENC]", "")
-            .trim()
+        val captionCleanName = SplitCaption.stripMetadataTags(caption)
         if (captionCleanName.isNotBlank() && !captionCleanName.startsWith("[TD_SPLIT")) {
             return cleanEncryptedFileName(captionCleanName)
         }
@@ -1949,23 +1987,13 @@ class DriveRepository @Inject constructor(
     @OptIn(FlowPreview::class)
     fun getAllAvailableFolders(): Flow<List<DriveItem.Folder>> {
         return combine(
-            driveDao.getAllFoldersIncludingTrashedFlow(),
-            driveDao.getAllFiles(),
+            driveIndexFlow,
             _folderColorVersion
-        ) { folderEntities, allFiles, _ ->
-            val allFoldersById = folderEntities.filter { !it.isVirtual }.associateBy { it.id }
-            val allVirtualFoldersById = folderEntities.filter { it.isVirtual && it.virtualId != null }
-                .associateBy { it.virtualId!! }
-            val activeFolders = folderEntities.filter { isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-            val uniqueFolders = deduplicateFolderEntities(activeFolders)
-            val uniqueFiles = allFiles
-                .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(uniqueFiles, uniqueFolders, buildSplitIndex(allFiles))
-            uniqueFolders.mapNotNull { entity ->
-                mapEntityToDriveItem(entity, uniqueFiles, uniqueFolders, statsIndex) as? DriveItem.Folder
+        ) { index, _ ->
+            index.uniqueAllFolders.mapNotNull { entity ->
+                mapEntityToDriveItem(entity, index.uniqueAllFiles, index.uniqueAllFolders, index.statsIndex) as? DriveItem.Folder
             }
-        }.debounce(40).distinctUntilChanged().flowOn(Dispatchers.Default)
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
     @OptIn(FlowPreview::class)
@@ -2072,27 +2100,38 @@ class DriveRepository @Inject constructor(
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
-    fun getOfflineItemsFlow(): Flow<List<DriveItem>> {
+    fun getOfflineItemsFlow(
+        folderId: Long? = null,
+        virtualParentId: String = "0",
+        searchQuery: String = ""
+    ): Flow<List<DriveItem>> {
         return combine(
-            driveDao.getOfflineItemsFlow(),
-            driveDao.getAllFiles(),
-            driveDao.getAllFoldersIncludingTrashedFlow(),
+            driveIndexFlow,
             _folderColorVersion
-        ) { entities, allFiles, allFolders, _ ->
-            val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
-            val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
-                .associateBy { it.virtualId!! }
-            val activeFolders = allFolders.filter { isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-            val activeFiles = allFiles
-                .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(activeFiles, activeFolders, buildSplitIndex(allFiles))
-            entities
-                .filter { (it.isFolder || it.partIndex == 0) && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                .distinctBy { if (it.isFolder && it.isVirtual) "vf_${it.virtualId}" else "${it.parentChatId}_${it.id}" }
-                .map { entity ->
-                    mapEntityToDriveItem(entity, activeFiles, activeFolders, statsIndex)
-                }
+        ) { index, _ ->
+            val validOfflineFiles = index.uniqueAllFiles.filter { entity ->
+                if (!entity.isOffline || entity.offlinePath.isNullOrEmpty()) return@filter false
+                val split = splitInfo(entity, index.statsIndex.splits)
+                val expectedSize = split?.size ?: entity.size
+                isOfflineFilePresentCached(entity.offlinePath) && (split == null || File(entity.offlinePath).length() == expectedSize)
+            }
+            val offlineFoldersAll = index.uniqueAllFolders.filter { it.isOffline }
+            val offlineStatsIndex = FolderStatsIndex(validOfflineFiles, offlineFoldersAll, index.statsIndex.splits)
+            val (visibleFolders, visibleFiles) = OfflineHierarchyHelper.visibleOfflineEntities(
+                allActiveFolders = index.uniqueAllFolders,
+                validOfflineFiles = validOfflineFiles,
+                currentFolderId = folderId,
+                currentVirtualFolderId = virtualParentId,
+                savedMessagesChatId = savedMessagesChatId,
+                searchQuery = searchQuery
+            )
+            val mappedFolders = visibleFolders.map { entity ->
+                mapEntityToDriveItem(entity, validOfflineFiles, offlineFoldersAll, offlineStatsIndex)
+            }
+            val mappedFiles = visibleFiles.map { entity ->
+                mapEntityToDriveItem(entity, validOfflineFiles, offlineFoldersAll, offlineStatsIndex)
+            }
+            mappedFolders + mappedFiles
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
@@ -2141,7 +2180,7 @@ class DriveRepository @Inject constructor(
                 .distinctBy { "${it.parentChatId}_${it.id}" }
             DriveIndex(allFoldersById, allVirtualFoldersById, uniqueAllFolders, uniqueAllFiles, FolderStatsIndex(uniqueAllFiles, uniqueAllFolders, buildSplitIndex(allFiles)))
         }
-            .debounce(30)
+            .debounce(120)
             .flowOn(Dispatchers.Default)
             .shareIn(scope, SharingStarted.WhileSubscribed(120_000), replay = 1)
     }
@@ -2567,8 +2606,11 @@ class DriveRepository @Inject constructor(
                     telegramClient.send(TdApi.DownloadFile(thumb.file.id, 1, 0, 0, false))
                 }
 
+                val isEmptyZero = !isEncrypted && SplitCaption.isEmptyZeroCaption(caption)
+                val logicalSize = if (isEmptyZero) 0L else content.document.document.expectedSize
+
                 DriveItemEntity(
-                    message.id, cleanName, content.document.document.expectedSize, mimeType, content.document.document.id, chatId, false,
+                    message.id, cleanName, logicalSize, mimeType, content.document.document.id, chatId, false,
                     thumbnailPath = thumb?.file?.local?.path?.takeIf { it.isNotEmpty() },
                     localPath = content.document.document.local.path.takeIf { it.isNotEmpty() },
                     createdAt = resolveOriginalTimestamp(message.id, chatId, caption, message.date),
@@ -2732,7 +2774,7 @@ class DriveRepository @Inject constructor(
         if (pendingSendMetaMap.containsKey(messageId) || recentlyCreatedMessageIds.containsKey(messageId)) return true
         if (currentManifest.secureFolderChatIds.contains(chatId)) return true
         val text = caption.trim()
-        if (text.contains("[TD_SPLIT|") || text.contains("[VF:") || text.contains("[OTIME:") || text.contains("[ENC]")) return true
+        if (text.contains("[TD_SPLIT|") || text.contains("[VF:") || text.contains("[OTIME:") || text.contains("[ENC]") || text.contains(SplitCaption.EMPTY_ZERO_TAG)) return true
         val key = messageId.toString()
         if (currentManifest.fileMappings.containsKey(key) || currentManifest.fileMetadataIds.containsKey(key)) return true
         if (currentManifest.trashedFileIds.containsKey("${chatId}_$messageId")) return true
@@ -3247,18 +3289,23 @@ class DriveRepository @Inject constructor(
         homeIncomingUploadStore.addBatch(entries.map { it.first })
         startTransferService()
 
-        // 2. Kick off local thumbnail generation immediately for every placeholder (including waiting ones).
+        // 2. Kick off local thumbnail generation immediately for non-empty placeholders.
         entries.forEach { (placeholder, source) ->
-            homeIncomingUploadStore.generateThumbnailAsync(
-                id = placeholder.id,
-                sourceUri = (source as? PendingUploadSource.FromUri)?.uri,
-                sourceFile = (source as? PendingUploadSource.FromFile)?.file,
-                mimeType = placeholder.mimeType,
-                fileName = placeholder.fileName
-            )
+            val knownEmpty = (source is PendingUploadSource.FromFile && source.file.length() == 0L) ||
+                (source is PendingUploadSource.FromUri && source.sizeBytes == 0L)
+            if (!knownEmpty) {
+                homeIncomingUploadStore.generateThumbnailAsync(
+                    id = placeholder.id,
+                    sourceUri = (source as? PendingUploadSource.FromUri)?.uri,
+                    sourceFile = (source as? PendingUploadSource.FromFile)?.file,
+                    mimeType = placeholder.mimeType,
+                    fileName = placeholder.fileName
+                )
+            }
         }
 
-        // 3. Stage & enqueue each file, isolating big-file copies from small-file copies.
+        // 3. Stage & enqueue each file with a bounded just-in-time staging window so 300-file batches
+        // never slam disk cache or spawn hundreds of simultaneous file copies.
         entries.forEach { (placeholder, source) ->
             launchHomeIncomingUpload(placeholder, source)
         }
@@ -3273,6 +3320,13 @@ class DriveRepository @Inject constructor(
         val itemTimestamp = source.originalTimestampMillis.takeIf { it > 0L } ?: placeholder.createdAt
 
         scope.launch {
+            var windowAcquired = false
+            val windowReleased = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun releaseWindow() {
+                if (windowAcquired && windowReleased.compareAndSet(false, true)) {
+                    stagingPipelineWindow.release()
+                }
+            }
             try {
                 when (source) {
                     is PendingUploadSource.FromFile -> {
@@ -3293,6 +3347,17 @@ class DriveRepository @Inject constructor(
                         )
                     }
                     is PendingUploadSource.FromUri -> {
+                        if (cancelSignal.isCompleted || transferRepository.cancelAllPressedSince(submittedAt)) {
+                            homeIncomingUploadStore.markCancelled(placeholder.id)
+                            return@launch
+                        }
+                        stagingPipelineWindow.acquire()
+                        windowAcquired = true
+                        if (cancelSignal.isCompleted || transferRepository.cancelAllPressedSince(submittedAt)) {
+                            homeIncomingUploadStore.markCancelled(placeholder.id)
+                            releaseWindow()
+                            return@launch
+                        }
                         semaphore.acquire()
                         val stagedFile: File? = try {
                             if (cancelSignal.isCompleted || transferRepository.cancelAllPressedSince(submittedAt)) {
@@ -3314,11 +3379,12 @@ class DriveRepository @Inject constructor(
                         if (stagedFile != null && !cancelSignal.isCompleted && !transferRepository.cancelAllPressedSince(submittedAt)) {
                             // Transition back to WAITING (0%) while waiting for one of the 3 active upload lanes,
                             // and ensure a crisp local thumbnail from the staged disk file if URI decoding failed.
+                            val stagedLength = stagedFile.length()
                             homeIncomingUploadStore.update(placeholder.id) { current ->
-                                if (current.totalSize <= 0L) current.copy(totalSize = stagedFile.length()) else current
+                                if (current.totalSize <= 0L && stagedLength > 0L) current.copy(totalSize = stagedLength) else current
                             }
                             homeIncomingUploadStore.updateProgress(placeholder.id, HomeIncomingPhase.WAITING, 0f)
-                            if (homeIncomingUploadStore.get(placeholder.id)?.localThumbPath.isNullOrBlank()) {
+                            if (stagedLength > 0L && homeIncomingUploadStore.get(placeholder.id)?.localThumbPath.isNullOrBlank()) {
                                 homeIncomingUploadStore.generateThumbnailAsync(
                                     id = placeholder.id,
                                     sourceUri = null,
@@ -3336,17 +3402,23 @@ class DriveRepository @Inject constructor(
                                 sendAsDirectMedia = placeholder.sendAsDirectMedia,
                                 incomingId = placeholder.id,
                                 stagedFromUri = true,
-                                originalTimestampMillis = itemTimestamp
+                                originalTimestampMillis = itemTimestamp,
+                                onFinished = { releaseWindow() }
                             )
-                        } else if (stagedFile != null) {
-                            CacheFiles.deleteStagedUploadCopy(context, stagedFile)
+                        } else {
+                            if (stagedFile != null) {
+                                CacheFiles.deleteStagedUploadCopy(context, stagedFile)
+                            }
                             homeIncomingUploadStore.markCancelled(placeholder.id)
+                            releaseWindow()
                         }
                     }
                 }
             } catch (_: UploadCancelled) {
                 homeIncomingUploadStore.markCancelled(placeholder.id)
+                releaseWindow()
             } catch (e: kotlinx.coroutines.CancellationException) {
+                releaseWindow()
                 throw e
             } catch (e: FileUtils.NotEnoughSpaceException) {
                 val msg = context.getString(
@@ -3355,9 +3427,11 @@ class DriveRepository @Inject constructor(
                     android.text.format.Formatter.formatShortFileSize(context, e.free)
                 )
                 homeIncomingUploadStore.markFailed(placeholder.id, msg)
+                releaseWindow()
             } catch (e: Exception) {
                 Log.e("DriveRepo", "Staging upload ${placeholder.fileName} failed", e)
                 homeIncomingUploadStore.markFailed(placeholder.id, e.message ?: context.getString(R.string.incoming_phase_failed))
+                releaseWindow()
             } finally {
                 activeStagingCancels.remove(placeholder.id, cancelSignal)
             }
@@ -3522,7 +3596,8 @@ class DriveRepository @Inject constructor(
         sendAsDirectMedia: Boolean = false,
         incomingId: String? = null,
         stagedFromUri: Boolean = false,
-        originalTimestampMillis: Long = 0L
+        originalTimestampMillis: Long = 0L,
+        onFinished: (() -> Unit)? = null
     ) {
         val targetChatId = chatId ?: savedMessagesChatId
         if (targetChatId == 0L) {
@@ -3541,7 +3616,8 @@ class DriveRepository @Inject constructor(
                         sendAsDirectMedia = sendAsDirectMedia,
                         incomingId = incomingId,
                         stagedFromUri = stagedFromUri,
-                        originalTimestampMillis = originalTimestampMillis
+                        originalTimestampMillis = originalTimestampMillis,
+                        onFinished = onFinished
                     )
                 } else {
                     if (incomingId != null) {
@@ -3551,6 +3627,7 @@ class DriveRepository @Inject constructor(
                         0, "upload_failed_" + System.nanoTime(), originalFileName, false,
                         File(filePath).length(), status = TransferRepository.Status.FAILED
                     )
+                    runCatching { onFinished?.invoke() }
                 }
             }
             return
@@ -3569,6 +3646,7 @@ class DriveRepository @Inject constructor(
             CacheFiles.deleteStagedUploadCopy(context, sourceFile)
             incomingId?.let { homeIncomingUploadStore.remove(it) }
             reportDuplicateSkipped()
+            runCatching { onFinished?.invoke() }
             return
         }
         if (sourceFile.length() > FileUtils.MAX_FILE_SIZE) {
@@ -3652,6 +3730,7 @@ class DriveRepository @Inject constructor(
                 } finally {
                     activeSplitGroups.remove(groupId)
                     inFlightUploads.remove(uploadSignature)
+                    runCatching { onFinished?.invoke() }
                 }
             }
         } else {
@@ -3661,7 +3740,10 @@ class DriveRepository @Inject constructor(
                 accountDatabaseManager.activeSlotId.value.ifBlank { "default" }, sourceFile, originalFileName,
                 targetChatId, virtualFolderId, shouldEncrypt, sendAsDirectMedia, resolvedOriginalTimestampMillis, captionText
             )
-            val release: (Long?) -> Unit = { inFlightUploads.remove(uploadSignature) }
+            val release: (Long?) -> Unit = {
+                inFlightUploads.remove(uploadSignature)
+                runCatching { onFinished?.invoke() }
+            }
             if (job != null) {
                 incomingId?.let { homeIncomingUploadStore.bindJobKey(it, job.key) }
                 runningUploadJobs.add(job.key)
@@ -3812,11 +3894,22 @@ class DriveRepository @Inject constructor(
             }
             val safeDiskName = com.awd.teledrive.core.utils.SafeFileName.of(originalFileName)
             val resolvedOrigTs = if (originalTimestampMillis > 0L) originalTimestampMillis else FileUtils.extractOriginalTimestampMillis(sourceDiskFile)
+            val isUnencryptedEmptyZero = !isSecure && sourceDiskFile.length() == 0L
             checkCancel()
-            // A copy with the exact name only when it fits; otherwise the file is sent as it is.
-            if (!isSecure && !deleteSourceAfter && sourceDiskFile.name != safeDiskName &&
+            if (isUnencryptedEmptyZero) {
+                // Telegram rejects 0-byte document uploads ("File must be non-empty").
+                // Send a 1-byte placeholder tagged [EMPTY0]; display as 0 B and strip back to 0 B on download/offline.
+                val exactNameDir = java.io.File(baseDir, "exact_${System.nanoTime()}").apply { mkdirs() }
+                val placeholderFile = java.io.File(exactNameDir, safeDiskName)
+                placeholderFile.writeBytes(byteArrayOf(0))
+                placeholderFile.setLastModified(resolvedOrigTs)
+                tempStageFile = placeholderFile
+                finalPath = placeholderFile.absolutePath
+                finalCaption = SplitCaption.appendEmptyZeroTag(finalCaption)
+            } else if (!isSecure && !deleteSourceAfter && sourceDiskFile.name != safeDiskName &&
                 FileUtils.freeBytes(baseDir) > sourceDiskFile.length() + FileUtils.SPACE_RESERVE
             ) {
+                // A copy with the exact name only when it fits; otherwise the file is sent as it is.
                 try {
                     val exactNameDir = java.io.File(baseDir, "exact_${System.nanoTime()}").apply { mkdirs() }
                     val exactFile = java.io.File(exactNameDir, safeDiskName)
@@ -3879,7 +3972,7 @@ class DriveRepository @Inject constructor(
             // Never use InputMessagePhoto because Telegram compresses photos, strips EXIF metadata, and discards original filenames.
             // Using InputMessageDocument guarantees 100% bit-for-bit original quality, original EXIF/file metadata, and exact filename for Photos, Videos, Audio, Documents, and APKs.
             val mimeType = FileUtils.getMimeType(originalFileName)
-            val generatedThumbInfo = if (!isSecure && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
+            val generatedThumbInfo = if (!isSecure && sourceDiskFile.length() > 0L && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
                 generatePreviewThumbnail(filePath, mimeType)?.also { tempThumbFile = java.io.File(it.first) }
             } else null
             val tdInputThumb = generatedThumbInfo?.let { (thumbPath, w, h) ->
@@ -3889,7 +3982,7 @@ class DriveRepository @Inject constructor(
             val formattedCaption = TdApi.FormattedText(finalCaption, emptyArray())
             val sendPath = finalPath
             fun buildContent(): TdApi.InputMessageContent = when {
-                !isSecure && sendAsDirectMedia && mimeType.startsWith("video/") -> {
+                !isSecure && !isUnencryptedEmptyZero && sendAsDirectMedia && mimeType.startsWith("video/") -> {
                     TdApi.InputMessageVideo().apply {
                         video = TdApi.InputFileLocal(sendPath)
                         thumbnail = tdInputThumb
@@ -3934,11 +4027,11 @@ class DriveRepository @Inject constructor(
                                 val updatedMappings = currentManifest.fileMappings.toMutableMap()
                                 updatedMappings[result.id.toString()] = resolvedVfId
                                 currentManifest = currentManifest.copy(fileMappings = updatedMappings)
-                                saveLocalManifest()
                             }
+                            scheduleSaveLocalManifest()
                         }
 
-                        val exactOriginalSize = if (!isSecure && sourceDiskFile.exists() && sourceDiskFile.length() > 0L) {
+                        val exactOriginalSize = if (!isSecure && sourceDiskFile.exists()) {
                             sourceDiskFile.length()
                         } else null
                         saveLocalFileOriginalTime(result.id, targetChatId, resolvedOrigTs)
@@ -4030,15 +4123,17 @@ class DriveRepository @Inject constructor(
                     is SendOutcome.Sent -> {
                         val sentMsg = outcome.message
                         finishedMessageId = sentMsg.id
-                        val exactOriginalSize = if (!isSecure && sourceDiskFile.exists() && sourceDiskFile.length() > 0L) {
+                        val exactOriginalSize = if (!isSecure && sourceDiskFile.exists()) {
                             sourceDiskFile.length()
                         } else null
                         val mapped = mapMessageToEntity(sentMsg.chatId, sentMsg)
                         if (mapped != null) {
                             // The sharp grid preview is made right now from the file on the phone, so the new
                             // file never looks blurry and never has to be downloaded again for its preview.
-                            makeUploadPreview(mapped.remoteUniqueId, originalFileName, java.io.File(filePath), isSecure, deleteSourceAfter)
-                            saveLocalFileOriginalTime(sentMsg.id, sentMsg.chatId, resolvedOrigTs)
+                            if (sourceDiskFile.length() > 0L) {
+                                makeUploadPreview(mapped.remoteUniqueId, originalFileName, java.io.File(filePath), isSecure, deleteSourceAfter)
+                            }
+                            saveLocalFileMetadataBatch(sentMsg.id, sentMsg.chatId, originalFileName, resolvedVfId, resolvedOrigTs)
                             val workingCopy = tempEncFile != null || tempStageFile != null
                             driveDao.insertItemsPreservingStarred(
                                 listOf(
@@ -4302,6 +4397,8 @@ class DriveRepository @Inject constructor(
 
     private fun generatePreviewThumbnail(sourcePath: String, mimeType: String): Triple<String, Int, Int>? {
         return try {
+            val sourceFile = java.io.File(sourcePath)
+            if (!sourceFile.isFile || sourceFile.length() == 0L) return null
             val thumbsDir = java.io.File(context.cacheDir, "thumbs").apply { mkdirs() }
             val rawBitmap: android.graphics.Bitmap? = when {
                 mimeType.startsWith("image/") -> {
@@ -4384,6 +4481,19 @@ class DriveRepository @Inject constructor(
             val split = caption?.let { parseSplitMetadata(it) }?.takeIf { it.totalParts > 1 }
             val entity = runCatching { driveDao.getItemById(messageId, chatId) }.getOrNull()
             val encrypted = entity?.isEncrypted == true || caption?.contains("[ENC]") == true
+            val isEmptyZero = !encrypted && split == null && (
+                SplitCaption.isEmptyZeroCaption(caption) ||
+                    (entity?.size == 0L && (tdFile.expectedSize <= 1L && tdFile.size <= 1L))
+                )
+            if (isEmptyZero) {
+                val saved = transferRepository.saveToPublicDownloadsFrom(fileName, entity?.createdAt ?: 0L) {
+                    // Exact 0-byte file: strip the 1-byte Telegram upload placeholder.
+                }
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, if (saved) R.string.save_success else R.string.save_file_error, Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
             if (split != null || encrypted) {
                 // Split files are joined from all their parts and encrypted files are decrypted before
                 // they are saved (before, only part 1 or the still-encrypted bytes were saved).
@@ -5958,11 +6068,32 @@ class DriveRepository @Inject constructor(
             val safeName = com.awd.teledrive.core.utils.SafeFileName.of(entity?.name ?: src.name)
             val offlineDir = File(context.filesDir, "offline_files/$slot").apply { mkdirs() }
             val destFile = File(offlineDir, "off_${chatId}_${messageId}_$safeName")
-            src.copyTo(destFile, overwrite = true)
+            if (entity != null && !entity.isEncrypted && entity.size == 0L && src.length() <= 1L) {
+                destFile.writeBytes(ByteArray(0))
+            } else {
+                src.copyTo(destFile, overwrite = true)
+            }
+            offlineFileExistsCache.remove(destFile.absolutePath)
             driveDao.updateOfflineState(messageId, chatId, true, destFile.absolutePath)
             destFile.absolutePath
         } catch (e: Exception) {
             Log.e("DriveRepo", "Failed to copy to offline storage: ${e.message}")
+            null
+        }
+    }
+
+    private suspend fun createEmptyOfflineFile(messageId: Long, chatId: Long, fileName: String): String? {
+        return try {
+            val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            val safeName = com.awd.teledrive.core.utils.SafeFileName.of(fileName)
+            val offlineDir = File(context.filesDir, "offline_files/$slot").apply { mkdirs() }
+            val destFile = File(offlineDir, "off_${chatId}_${messageId}_$safeName")
+            destFile.writeBytes(ByteArray(0))
+            offlineFileExistsCache.remove(destFile.absolutePath)
+            driveDao.updateOfflineState(messageId, chatId, true, destFile.absolutePath)
+            destFile.absolutePath
+        } catch (e: Exception) {
+            Log.e("DriveRepo", "Failed to create empty offline file: ${e.message}")
             null
         }
     }
@@ -5989,6 +6120,7 @@ class DriveRepository @Inject constructor(
                     joined.copyTo(dest, overwrite = true)
                     joined.delete()
                 }
+                offlineFileExistsCache.remove(dest.absolutePath)
                 accountDatabaseManager.getDatabase(slot).driveDao().updateOfflineState(file.id, file.parentChatId, true, dest.absolutePath)
                 transferRepository.updateTransferManual(key, 1f, TransferRepository.Status.COMPLETED)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -6004,17 +6136,31 @@ class DriveRepository @Inject constructor(
         if (items.isEmpty()) return
         scope.launch {
             val filesToProcess = mutableListOf<DriveItem.File>()
+            val hasFolders = items.any { it is DriveItem.Folder }
+            val allDbItems = if (hasFolders) driveDao.getAllItemsSync() else emptyList()
+            val allFolders = if (hasFolders) allDbItems.filter { it.isFolder && !it.isTrashed && !it.isSecure } else emptyList()
+            val allFiles = if (hasFolders) allDbItems.filter { !it.isFolder && !it.isTrashed } else emptyList()
+
             items.forEach { item ->
                 when (item) {
                     is DriveItem.File -> filesToProcess.add(item)
                     is DriveItem.Folder -> {
-                        driveDao.updateOfflineState(item.id, item.parentChatId, makeOffline, null)
-                        if (item.isVirtual && item.virtualId != null) {
-                            val children = driveDao.getItemsByVirtualParentSync(item.virtualId)
-                            children.filter { !it.isFolder && it.partIndex == 0 }.forEach { child ->
-                                (mapEntityToDriveItem(child, emptyList(), emptyList()) as? DriveItem.File)?.let {
-                                    filesToProcess.add(it)
-                                }
+                        val subtree = OfflineHierarchyHelper.collectSubtree(item, allFolders, allFiles)
+                        if (item.isVirtual && !item.virtualId.isNullOrBlank()) {
+                            driveDao.updateVirtualFolderOfflineState(item.virtualId, makeOffline)
+                        } else {
+                            driveDao.updateOfflineState(item.id, item.parentChatId, makeOffline, null)
+                        }
+                        subtree.folders.forEach { childFolder ->
+                            if (childFolder.isVirtual && !childFolder.virtualId.isNullOrBlank()) {
+                                driveDao.updateVirtualFolderOfflineState(childFolder.virtualId, makeOffline)
+                            } else {
+                                driveDao.updateOfflineState(childFolder.id, childFolder.parentChatId, makeOffline, null)
+                            }
+                        }
+                        subtree.files.forEach { childFile ->
+                            (mapEntityToDriveItem(childFile, emptyList(), emptyList()) as? DriveItem.File)?.let {
+                                filesToProcess.add(it)
                             }
                         }
                     }
@@ -6024,9 +6170,14 @@ class DriveRepository @Inject constructor(
             filesToProcess.distinctBy { "${it.parentChatId}_${it.id}" }.forEach { file ->
                 if (!makeOffline) {
                     try {
-                        file.offlinePath?.let { File(it).delete() }
+                        file.offlinePath?.let { path ->
+                            File(path).delete()
+                            offlineFileExistsCache.remove(path)
+                        }
                     } catch (_: Exception) {}
                     driveDao.updateOfflineState(file.id, file.parentChatId, false, null)
+                } else if (!file.isEncrypted && file.size == 0L && file.totalParts <= 1) {
+                    createEmptyOfflineFile(file.id, file.parentChatId, file.name)
                 } else if (file.isSplit && file.totalParts > 1) {
                     if (file.splitIncomplete || file.isSplitUploadPending) return@forEach
                     // A big file is kept offline as ONE joined file, never as its first part.
@@ -6057,7 +6208,7 @@ class DriveRepository @Inject constructor(
                                     val expectedSize = if (tdFile.expectedSize > 0L) tdFile.expectedSize else tdFile.size
                                     transferRepository.trackPreviewDownload(tdFile.id, tdFile.remote.uniqueId, file.name, expectedSize)
                                     userRequestedFileIds.add(tdFile.id)
-                        telegramClient.send(TdApi.DownloadFile(tdFile.id, 32, 0, 0, false))
+                                    telegramClient.send(TdApi.DownloadFile(tdFile.id, 32, 0, 0, false))
                                 }
                             }
                         }
@@ -7653,10 +7804,18 @@ class DriveRepository @Inject constructor(
                 driveKeyRing.encryptFile(localFile, tempEncFile!!) { }
                 finalPath = tempEncFile!!.absolutePath
                 finalCaption = "$captionStr [ENC]"
+            } else if (fileLength == 0L) {
+                val emptyDir = File(context.cacheDir, "empty_${System.nanoTime()}").apply { mkdirs() }
+                tempEncFile = File(emptyDir, com.awd.teledrive.core.utils.SafeFileName.of(localFile.name)).apply {
+                    writeBytes(byteArrayOf(0))
+                    setLastModified(origTs)
+                }
+                finalPath = tempEncFile!!.absolutePath
+                finalCaption = SplitCaption.appendEmptyZeroTag(finalCaption)
             }
 
             val mimeType = FileUtils.getMimeType(localFile.name)
-            val generatedThumbInfo = if (!isSecure && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
+            val generatedThumbInfo = if (!isSecure && fileLength > 0L && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
                 generatePreviewThumbnail(localFile.absolutePath, mimeType)
             } else null
             val tdInputThumb = generatedThumbInfo?.let { (thumbPath, w, h) ->
@@ -7803,9 +7962,7 @@ class DriveRepository @Inject constructor(
             if (tdFileId != 0) liveFileUploadBytes.remove(endSlot to tdFileId)
 
             if (finalMsg != null) {
-                saveLocalFileOriginalTime(finalMsg.id, finalMsg.chatId, origTs)
-                saveLocalFileRename(finalMsg.id, finalMsg.chatId, localFile.name)
-                saveLocalFileVirtualParent(finalMsg.id, finalMsg.chatId, resolvedVfId)
+                saveLocalFileMetadataBatch(finalMsg.id, finalMsg.chatId, localFile.name, resolvedVfId, origTs)
 
                 synchronized(manifestLock) {
                     val updatedMappings = currentManifest.fileMappings.toMutableMap()
@@ -7815,8 +7972,8 @@ class DriveRepository @Inject constructor(
                         fileMappings = updatedMappings,
                         updatedAt = System.currentTimeMillis() / 1000
                     )
-                    saveLocalManifest()
                 }
+                scheduleSaveLocalManifest()
 
                 val mapped = mapMessageToEntity(finalMsg.chatId, finalMsg)
                 if (mapped != null) {
@@ -7902,6 +8059,23 @@ class DriveRepository @Inject constructor(
             is TdApi.MessageAudio -> content.audio.audio
             else -> null
         } ?: return false
+
+        val isEmptyZero = !fileEntity.isEncrypted && (
+            SplitCaption.isEmptyZeroCaption(messageCaptionText(msgObj)) ||
+                (fileEntity.size == 0L && tdFile.expectedSize <= 1L && tdFile.size <= 1L)
+            )
+        if (isEmptyZero) {
+            return try {
+                destLocalFile.parentFile?.mkdirs()
+                destLocalFile.writeBytes(ByteArray(0))
+                FileUtils.restoreOriginalTimestampAndScan(context, destLocalFile, fileEntity.createdAt)
+                onProgress?.invoke(1.0f)
+                true
+            } catch (e: Exception) {
+                Log.e("DriveRepo", "Failed to write empty sync download: ${e.message}")
+                false
+            }
+        }
 
         var downloadedCachePath = tdFile.local.path
         val fileId = tdFile.id

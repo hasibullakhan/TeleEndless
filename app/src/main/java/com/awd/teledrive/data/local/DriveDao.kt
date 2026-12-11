@@ -226,6 +226,9 @@ interface DriveDao {
     @Query("UPDATE drive_items SET isOffline = :isOffline, offlinePath = :offlinePath WHERE id = :id AND parentChatId = :parentChatId")
     suspend fun updateOfflineState(id: Long, parentChatId: Long, isOffline: Boolean, offlinePath: String?)
 
+    @Query("UPDATE drive_items SET isOffline = :isOffline WHERE virtualId = :virtualId AND isFolder = 1")
+    suspend fun updateVirtualFolderOfflineState(virtualId: String, isOffline: Boolean)
+
     @Query("UPDATE drive_items SET virtualParentId = :virtualFolderId WHERE id = :messageId")
     suspend fun updateVirtualParent(messageId: Long, virtualFolderId: String)
 
@@ -324,7 +327,8 @@ interface DriveDao {
                 incoming.copy(
                     isStarred = old.isStarred || incoming.isStarred,
                     isTrashed = incoming.isTrashed,
-                    trashedAt = incoming.trashedAt
+                    trashedAt = incoming.trashedAt,
+                    isOffline = old.isOffline || incoming.isOffline
                 )
             } else {
                 incoming
