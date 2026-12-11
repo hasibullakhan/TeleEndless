@@ -560,7 +560,7 @@ function setLang(code,save){
   });
   $$("#langList button").forEach(function(b){b.classList.toggle("on",b.dataset.l===lang)});
   $("#langCode").textContent=lang==="bn"?"বাং":"EN";
-  document.title=lang==="bn"?"TeleEndless — Android-এর জন্য ডাউনলোড":"TeleEndless — Download for Android";
+  document.title=lang==="bn"?"TeleEndless — Android-এর জন্য ডাউনলোড":"TeleEndless — Turn Telegram into a Free Private Cloud Drive (Android)";
   var tut=$$("a[data-tut]");tut.forEach(function(a){a.href="https://tutorial.teleendless.com/?lang="+lang});
   if(REL)applyRel();
   if(save){try{localStorage.setItem("telenest-lang",lang)}catch(e){}}
