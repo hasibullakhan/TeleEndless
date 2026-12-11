@@ -44,6 +44,7 @@ class VaultViewModel @Inject constructor(
     val state = manager.state
     val entries = manager.entries
     val transfers = manager.transfers
+    val activeVaultMoveOps = manager.activeVaultMoveOps
     val syncing = manager.syncing
     val events = manager.events
 
@@ -394,6 +395,10 @@ class VaultViewModel @Inject constructor(
     fun move(items: List<VaultEntry>, target: String) {
         _selection.value = emptySet()
         if (items.isNotEmpty()) viewModelScope.launch { manager.move(items, target) }
+    }
+
+    fun cancelVaultMove(opId: String) {
+        manager.cancelVaultMove(opId)
     }
 
     fun trash(items: List<VaultEntry>) {

@@ -1,0 +1,212 @@
+package com.awd.teledrive.data.repository
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
+
+class MoveCopyJobsTest {
+
+    private fun sampleItem(
+        sourceChatId: Long = 100L,
+        sourceMessageId: Long = 10L,
+        state: MoveCopyItemState = MoveCopyItemState.PENDING,
+        isSplit: Boolean = false,
+        sentAtMs: Long = 0L,
+        remoteUniqueId: String = "uniq_$sourceMessageId"
+    ) = MoveCopyJobItem(
+        sourceChatId = sourceChatId,
+        sourceMessageId = sourceMessageId,
+        sourceVirtualId = "0",
+        fileName = "photo_$sourceMessageId.jpg",
+        size = 4096L,
+        mimeType = "image/jpeg",
+        isEncrypted = false,
+        originalTimestamp = 1_700_000_000_000L,
+        remoteUniqueId = remoteUniqueId,
+        state = state,
+        sentAtMs = sentAtMs,
+        isSplit = isSplit
+    )
+
+    @Test
+    fun storeRoundTripSaveUpdateLoadSlotIsolationAndDelete() {
+        val dir = createTempDirectory("move_copy_store_test").toFile()
+        try {
+            val store = MoveCopyJobStore(dir)
+            val jobA = MoveCopyJob(
+                jobId = "mc_1",
+                slot = "default",
+                isCopy = false,
+                destChatId = 100L,
+                destVirtualId = "vf_dest",
+                destLabel = "Work",
+                createdAt = 1000L,
+                items = listOf(sampleItem(sourceMessageId = 1L), sampleItem(sourceMessageId = 2L))
+            )
+            val jobB = MoveCopyJob(
+                jobId = "mc_2",
+                slot = "acc2",
+                isCopy = true,
+                destChatId = 200L,
+                destVirtualId = "0",
+                destLabel = "Backup",
+                createdAt = 2000L,
+                items = listOf(sampleItem(sourceChatId = 100L, sourceMessageId = 3L))
+            )
+
+            store.save(jobA)
+            store.save(jobB)
+
+            val loadedA = store.load("mc_1")
+            assertNotNull(loadedA)
+            assertEquals(jobA, loadedA)
+            assertEquals(listOf("mc_1"), store.loadForSlot("default").map { it.jobId })
+            assertEquals(listOf("mc_2"), store.loadForSlot("acc2").map { it.jobId })
+
+            // Simulate surviving a process kill mid-job after 1 item completed
+            store.update("mc_1") { job ->
+                job.copy(
+                    sameChatBatchedLocally = true,
+                    items = job.items.mapIndexed { idx, item ->
+                        if (idx == 0) item.copy(state = MoveCopyItemState.DONE)
+                        else item.copy(state = MoveCopyItemState.PENDING_CAPTION_SYNC)
+                    }
+                )
+            }
+
+            val reloaded = store.load("mc_1")!!
+            assertTrue(reloaded.sameChatBatchedLocally)
+            assertEquals(1, reloaded.doneCount)
+            assertEquals(1, reloaded.remainingCount)
+            assertFalse(reloaded.isComplete)
+
+            // Orphan directory detection
+            val orphan = File(dir, "orphan_partial").apply { mkdirs() }
+            assertEquals(listOf(orphan), store.orphanDirs())
+
+            // Slot deletion only removes that account's journals
+            store.deleteForSlot("acc2")
+            assertNull(store.load("mc_2"))
+            assertNotNull(store.load("mc_1"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun plannerClassifiesSameChatCrossChatSplitAndTwoPhaseStates() {
+        val pendingSameChat = sampleItem(sourceChatId = 100L, state = MoveCopyItemState.PENDING)
+        assertEquals(
+            MoveCopyQueuePlanner.ResumeAction.SYNC_CAPTION,
+            MoveCopyQueuePlanner.classifyItem(pendingSameChat, isCopy = false, destChatId = 100L)
+        )
+        assertEquals(
+            MoveCopyQueuePlanner.ResumeAction.COPY_OR_MOVE,
+            MoveCopyQueuePlanner.classifyItem(pendingSameChat, isCopy = true, destChatId = 100L)
+        )
+        assertEquals(
+            MoveCopyQueuePlanner.ResumeAction.COPY_OR_MOVE,
+            MoveCopyQueuePlanner.classifyItem(pendingSameChat, isCopy = false, destChatId = 999L)
+        )
+
+        val splitItem = sampleItem(sourceChatId = 100L, isSplit = true)
+        assertEquals(
+            MoveCopyQueuePlanner.ResumeAction.SKIP_UNSUPPORTED_SPLIT,
+            MoveCopyQueuePlanner.classifyItem(splitItem, isCopy = true, destChatId = 100L)
+        )
+        assertEquals(
+            MoveCopyQueuePlanner.ResumeAction.SYNC_CAPTION,
+            MoveCopyQueuePlanner.classifyItem(splitItem, isCopy = false, destChatId = 100L)
+        )
+
+        val awaitingDelete = sampleItem(state = MoveCopyItemState.COPIED_AWAITING_DELETE)
+        assertEquals(
+            MoveCopyQueuePlanner.ResumeAction.DELETE_CONFIRMED_SOURCE,
+            MoveCopyQueuePlanner.classifyItem(awaitingDelete, isCopy = false, destChatId = 999L)
+        )
+
+        assertEquals(MoveCopyItemState.DONE, MoveCopyQueuePlanner.nextStateAfterCopyConfirmed(isCopy = true))
+        assertEquals(MoveCopyItemState.COPIED_AWAITING_DELETE, MoveCopyQueuePlanner.nextStateAfterCopyConfirmed(isCopy = false))
+    }
+
+    @Test
+    fun errorClassificationAndBackoffProtectAgainstFloodWaitAndOfflineDrops() {
+        assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(429, "Too Many Requests: retry after 18"))
+        assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(500, "INTERNAL"))
+        assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(0, "Network timeout"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "MESSAGE_ID_INVALID"))
+        assertTrue(MoveCopyQueuePlanner.isMessageNotModified(400, "MESSAGE_NOT_MODIFIED"))
+
+        assertEquals(19_000L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 0, floodWaitSec = 18))
+        assertEquals(1_500L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 0, floodWaitSec = null))
+        assertEquals(3_000L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 1, floodWaitSec = null))
+        assertTrue(MoveCopyQueuePlanner.computeBackoffMs(attempt = 10, floodWaitSec = null) <= 25_000L)
+    }
+
+    @Test
+    fun crashDedupMatchesInterruptedDestinationMessageWithoutFalsePositives() {
+        val sentAtMs = 1_700_000_500_000L // sec = 1_700_000_500
+        val item = sampleItem(sentAtMs = sentAtMs, remoteUniqueId = "AgAD12345")
+        val caption = "photo_10.jpg\n[VF:vf_1]"
+
+        // Matching recent message with same caption and remoteUniqueId
+        assertTrue(
+            MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                item = item,
+                expectedCaption = caption,
+                candidateCaption = caption,
+                candidateDateSec = 1_700_000_502L,
+                candidateRemoteUniqueId = "AgAD12345"
+            )
+        )
+
+        // Different caption must NOT match
+        assertFalse(
+            MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                item = item,
+                expectedCaption = caption,
+                candidateCaption = "photo_10.jpg\n[VF:other]",
+                candidateDateSec = 1_700_000_502L,
+                candidateRemoteUniqueId = "AgAD12345"
+            )
+        )
+
+        // Old message from before sentAtMs window must NOT match
+        assertFalse(
+            MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                item = item,
+                expectedCaption = caption,
+                candidateCaption = caption,
+                candidateDateSec = 1_700_000_000L,
+                candidateRemoteUniqueId = "AgAD12345"
+            )
+        )
+
+        // Different remoteUniqueId must NOT match
+        assertFalse(
+            MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                item = item,
+                expectedCaption = caption,
+                candidateCaption = caption,
+                candidateDateSec = 1_700_000_502L,
+                candidateRemoteUniqueId = "AgAD99999"
+            )
+        )
+
+        // Item that was never sent yet must NOT match
+        assertFalse(
+            MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                item = item.copy(sentAtMs = 0L),
+                expectedCaption = caption,
+                candidateCaption = caption,
+                candidateDateSec = 1_700_000_502L,
+                candidateRemoteUniqueId = "AgAD12345"
+            )
+        )
+    }
+}

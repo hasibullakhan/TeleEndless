@@ -680,4 +680,22 @@
     <string name="offline_empty_subtitle">Tap the 3-dot menu on any file or folder and select \"Make available offline\"</string>
     <string name="offline_folder_empty_title">No offline files in this folder yet</string>
     <string name="offline_folder_empty_subtitle">Files inside this folder will appear here once downloaded for offline use</string>
+
+    <!-- Resumable background Move & Copy (3.17.0) -->
+    <string name="bg_op_moving_notif">Moving %1$d/%2$d (%3$d%%)</string>
+    <string name="bg_op_copying_notif">Copying %1$d/%2$d (%3$d%%)</string>
+    <string name="bg_op_vault_moving_notif">Vault: Moving %1$d/%2$d (%3$d%%)</string>
+    <string name="bg_op_waiting_network">Waiting for network…</string>
+    <string name="bg_op_waiting_flood">Waiting %1$ds for Telegram…</string>
+    <string name="bg_op_move_completed_single">Moved 1 item</string>
+    <string name="bg_op_move_completed_count">Moved %1$d items</string>
+    <string name="bg_op_copy_completed_single">Copied 1 item</string>
+    <string name="bg_op_copy_completed_count">Copied %1$d items</string>
+    <string name="bg_op_vault_move_completed_single">Vault: Moved 1 item</string>
+    <string name="bg_op_vault_move_completed_count">Vault: Moved %1$d items</string>
+    <string name="bg_op_moving_banner_title">Moving %1$d of %2$d · %3$d%%</string>
+    <string name="bg_op_copying_banner_title">Copying %1$d of %2$d · %3$d%%</string>
+    <string name="bg_op_to_folder_subtitle">To %1$s · Runs in background</string>
+    <string name="bg_op_background_subtitle">Runs safely in background</string>
+    <string name="bg_op_cancel_cd">Cancel operation</string>
 </resources>

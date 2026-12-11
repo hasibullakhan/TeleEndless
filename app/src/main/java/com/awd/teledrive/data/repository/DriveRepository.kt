@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withPermit
@@ -86,6 +87,14 @@ class DriveRepository @Inject constructor(
     private val splitJobStore by lazy { SplitUploadStore(java.io.File(context.noBackupFilesDir, "split_jobs")) }
     /** Journals of small uploads, so an upload cut off by Android closing the app continues (3.15.0). */
     private val uploadJobStore by lazy { UploadJobStore(java.io.File(context.noBackupFilesDir, "upload_jobs")) }
+    /** Durable journals for Home Drive Move & Copy batches (survive app kill / network drop). */
+    private val moveCopyJobStore by lazy { MoveCopyJobStore(java.io.File(context.noBackupFilesDir, "move_copy_jobs")) }
+    private val activeMoveCopyJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val cancelledMoveCopyJobIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val moveCopyCallbacks = java.util.concurrent.ConcurrentHashMap<String, (Int) -> Unit>()
+    private val moveCopyJobMutexes = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+    private val moveCopyFloodUntilMs = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val moveCopyConnectionFlow = MutableStateFlow(true)
     /** Upload journals that are queued or running in this process (never started twice). */
     private val runningUploadJobs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val processStartedAt = System.currentTimeMillis()
@@ -276,13 +285,22 @@ class DriveRepository @Inject constructor(
             runCatching { uploadJobStore.loadAll() }.getOrDefault(emptyList()).forEach {
                 seedIncomingPlaceholderForUploadJob(it)
             }
-            // Once the account is ready (Saved Messages known), unfinished big uploads continue.
+            runCatching { moveCopyJobStore.orphanDirs().forEach { it.deleteRecursively() } }
+            // Once the account is ready (Saved Messages known), unfinished big uploads and Move/Copy jobs continue.
             _savedMessagesChatIdFlow.collect { id -> if (id != 0L) resumeSplitUploads() }
         }
         scope.launch {
             transferRepository.cancelAllEvents.collect {
                 activeStagingCancels.values.forEach { it.complete(Unit) }
                 homeIncomingUploadStore.markAllActiveCancelled()
+                activeMoveCopyJobs.keys.toList().forEach { cancelMoveCopyJob(it) }
+            }
+        }
+        scope.launch {
+            transferRepository.cancelBackgroundOpEvents.collect { opId ->
+                if (activeMoveCopyJobs.containsKey(opId) || moveCopyJobStore.load(opId) != null) {
+                    cancelMoveCopyJob(opId)
+                }
             }
         }
         scope.launch {
@@ -343,7 +361,14 @@ class DriveRepository @Inject constructor(
                     is TdApi.UpdateMessageSendSucceeded,
                     is TdApi.UpdateMessageSendFailed,
                     is TdApi.UpdateAuthorizationState -> sendResults.trySend(update)
-                    is TdApi.UpdateConnectionState -> { tdConnectionReady = update.state is TdApi.ConnectionStateReady }
+                    is TdApi.UpdateConnectionState -> {
+                        val wasReady = tdConnectionReady
+                        tdConnectionReady = update.state is TdApi.ConnectionStateReady
+                        moveCopyConnectionFlow.value = tdConnectionReady
+                        if (!wasReady && tdConnectionReady) {
+                            resumeMoveCopyJobs()
+                        }
+                    }
                 }
             }
         }
@@ -5510,6 +5535,7 @@ class DriveRepository @Inject constructor(
 
     fun resumeSplitUploads() {
         resumeUploadJobs()
+        resumeMoveCopyJobs()
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         scope.launch {
             val ready = withTimeoutOrNull(15_000L) { sendTdSuspend(TdApi.GetAuthorizationState()) } is TdApi.AuthorizationStateReady
@@ -6614,6 +6640,47 @@ class DriveRepository @Inject constructor(
         originalTimestamp = originalTimestamp
     )
 
+    fun cancelMoveCopyJob(jobId: String) {
+        cancelledMoveCopyJobIds.add(jobId)
+        transferRepository.removeBackgroundOp(jobId)
+        val running = activeMoveCopyJobs.remove(jobId)
+        running?.cancel()
+        scope.launch {
+            runCatching { running?.join() }
+            val latest = runCatching { moveCopyJobStore.load(jobId) }.getOrNull()
+            runCatching { moveCopyJobStore.delete(jobId) }
+            moveCopyJobMutexes.remove(jobId)
+            val callback = moveCopyCallbacks.remove(jobId)
+            if (callback != null) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    callback(latest?.doneCount ?: 0)
+                }
+            }
+        }
+    }
+
+    fun resumeMoveCopyJobs() {
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        scope.launch {
+            val ready = withTimeoutOrNull(15_000L) {
+                sendTdSuspend(TdApi.GetAuthorizationState())
+            } is TdApi.AuthorizationStateReady
+            if (!ready) return@launch
+            val pendingJobs = runCatching { moveCopyJobStore.loadForSlot(slot) }.getOrDefault(emptyList())
+            for (job in pendingJobs) {
+                if (job.jobId in cancelledMoveCopyJobIds) {
+                    runCatching { moveCopyJobStore.delete(job.jobId) }
+                    continue
+                }
+                if (job.isComplete) {
+                    runCatching { moveCopyJobStore.delete(job.jobId) }
+                    continue
+                }
+                launchMoveCopyJob(job)
+            }
+        }
+    }
+
     fun moveOrCopyItems(
         itemsToProcess: List<DriveItem>,
         destination: MoveCopyDestination,
@@ -6623,8 +6690,6 @@ class DriveRepository @Inject constructor(
         scope.launch {
             val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
             val slotSavedChatId = savedMessagesChatId
-            val slotDao = accountDatabaseManager.getDatabase(slot).driveDao()
-            fun isSameAccount(): Boolean = accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
 
             val destChatId = when {
                 destination.isRoot -> slotSavedChatId
@@ -6647,361 +6712,824 @@ class DriveRepository @Inject constructor(
             }
 
             val files = itemsToProcess.filterIsInstance<DriveItem.File>()
-            var processedCount = 0
-            // Items that were not moved/copied safely (nothing was deleted for them).
-            var notDoneCount = 0
-
+            val jobItems = ArrayList<MoveCopyJobItem>(files.size)
             for (file in files) {
-                if (!isSameAccount()) break
                 val fromChatId = if (file.parentChatId == 0L) slotSavedChatId else file.parentChatId
                 val fromVirtualId = file.virtualParentId ?: "0"
-
                 if (!isCopy && fromChatId == destChatId && fromVirtualId == destVirtualId) {
                     continue
                 }
+                jobItems.add(
+                    MoveCopyJobItem(
+                        sourceChatId = fromChatId,
+                        sourceMessageId = file.id,
+                        sourceVirtualId = fromVirtualId,
+                        fileName = file.name,
+                        size = file.size,
+                        mimeType = file.mimeType,
+                        isEncrypted = file.isEncrypted,
+                        originalTimestamp = file.createdAt,
+                        thumbnailPath = file.thumbnailPath,
+                        localPath = file.localPath,
+                        remoteUniqueId = file.remoteUniqueId,
+                        state = MoveCopyItemState.PENDING,
+                        isSplit = file.splitGroupId != null || file.totalParts > 1
+                    )
+                )
+            }
 
-                // Case 1: Move within the same chat (e.g., Saved Messages Root <-> Virtual Folder or Virtual Folder A <-> Virtual Folder B)
-                if (!isCopy && fromChatId == destChatId) {
-                    slotDao.updateVirtualParentInChat(file.id, fromChatId, destVirtualId)
-                    saveLocalFileRename(file.id, fromChatId, file.name)
-                    saveLocalFileVirtualParent(file.id, fromChatId, destVirtualId)
-                    if (file.createdAt > 0L) saveLocalFileOriginalTime(file.id, fromChatId, file.createdAt)
+            if (jobItems.isEmpty()) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) { onComplete(0) }
+                return@launch
+            }
 
-                    var oldMetaMsgIdToDelete: Long? = null
+            val jobId = "mc_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}"
+            val job = MoveCopyJob(
+                jobId = jobId,
+                slot = slot,
+                isCopy = isCopy,
+                destChatId = destChatId,
+                destVirtualId = destVirtualId,
+                destLabel = destination.label,
+                createdAt = System.currentTimeMillis(),
+                sameChatBatchedLocally = false,
+                items = jobItems
+            )
+            moveCopyJobStore.save(job)
+            moveCopyCallbacks[jobId] = onComplete
+            launchMoveCopyJob(job)
+        }
+    }
+
+    private fun launchMoveCopyJob(initialJob: MoveCopyJob) {
+        val jobId = initialJob.jobId
+        val existing = activeMoveCopyJobs[jobId]
+        if (existing != null && existing.isActive) return
+        cancelledMoveCopyJobIds.remove(jobId)
+        val launched = scope.launch {
+            try {
+                runMoveCopyJob(jobId)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e("DriveRepo", "Move/Copy job $jobId stopped unexpectedly: ${e.message}", e)
+            } finally {
+                activeMoveCopyJobs.remove(jobId)
+                transferRepository.removeBackgroundOp(jobId)
+            }
+        }
+        val prev = activeMoveCopyJobs.putIfAbsent(jobId, launched)
+        if (prev != null && prev.isActive) {
+            launched.cancel()
+        }
+    }
+
+    private fun extractTdCaption(msg: TdApi.Message?): String = when (val c = msg?.content) {
+        is TdApi.MessageDocument -> c.caption.text
+        is TdApi.MessagePhoto -> c.caption.text
+        is TdApi.MessageVideo -> c.caption.text
+        is TdApi.MessageAudio -> c.caption.text
+        is TdApi.MessageAnimation -> c.caption.text
+        else -> ""
+    }
+
+    private fun extractTdRemoteUniqueId(msg: TdApi.Message?): String? = when (val c = msg?.content) {
+        is TdApi.MessageDocument -> c.document.document.remote.uniqueId
+        is TdApi.MessageVideo -> c.video.video.remote.uniqueId
+        is TdApi.MessagePhoto -> c.photo.sizes.lastOrNull()?.photo?.remote?.uniqueId
+        is TdApi.MessageAudio -> c.audio.audio.remote.uniqueId
+        is TdApi.MessageAnimation -> c.animation.animation.remote.uniqueId
+        else -> null
+    }
+
+    private fun recordMoveCopyFloodWait(slot: String, retryAfterSec: Int) {
+        val waitSec = (retryAfterSec + 1).coerceIn(2, MoveCopyQueuePlanner.MAX_FLOOD_WAIT_SEC)
+        val until = System.currentTimeMillis() + waitSec * 1000L
+        val gate = moveCopyFloodUntilMs.getOrPut(slot) { java.util.concurrent.atomic.AtomicLong(0L) }
+        while (true) {
+            val prev = gate.get()
+            if (prev >= until) break
+            if (gate.compareAndSet(prev, until)) break
+        }
+    }
+
+    private suspend fun runMoveCopyJob(jobId: String) {
+        var currentJob = moveCopyJobStore.load(jobId) ?: return
+        val slot = currentJob.slot.ifBlank { "default" }
+        val slotDao = accountDatabaseManager.getDatabase(slot).driveDao()
+        val jobMutex = moveCopyJobMutexes.getOrPut(jobId) { kotlinx.coroutines.sync.Mutex() }
+        val kind = if (currentJob.isCopy) TransferRepository.BackgroundOpKind.COPY else TransferRepository.BackgroundOpKind.MOVE
+
+        fun isSameAccount(): Boolean = accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
+        fun isCancelled(): Boolean = jobId in cancelledMoveCopyJobIds
+
+        fun publishProgress(job: MoveCopyJob, waitingNet: Boolean = false, floodSec: Int = 0) {
+            if (isCancelled()) return
+            transferRepository.updateBackgroundOp(
+                TransferRepository.BackgroundOpProgress(
+                    opId = job.jobId,
+                    slot = slot,
+                    kind = kind,
+                    destLabel = job.destLabel,
+                    completed = job.completedCount,
+                    total = job.totalCount,
+                    waitingForNetwork = waitingNet,
+                    waitingFloodSec = floodSec,
+                    startedAtMs = job.createdAt
+                )
+            )
+        }
+
+        suspend fun mutateJob(transform: (MoveCopyJob) -> MoveCopyJob): MoveCopyJob {
+            return jobMutex.withLock {
+                val updated = transform(currentJob)
+                currentJob = updated
+                moveCopyJobStore.save(updated)
+                publishProgress(updated)
+                updated
+            }
+        }
+
+        suspend fun updateItemAt(index: Int, transform: (MoveCopyJobItem) -> MoveCopyJobItem): MoveCopyJob {
+            return mutateJob { job ->
+                val nextItems = job.items.toMutableList()
+                nextItems[index] = transform(nextItems[index])
+                job.copy(items = nextItems)
+            }
+        }
+
+        suspend fun awaitNetworkAndFloodGate() {
+            while (true) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (isCancelled()) throw kotlinx.coroutines.CancellationException("Move/Copy cancelled")
+                if (!tdConnectionReady) {
+                    publishProgress(currentJob, waitingNet = true, floodSec = 0)
+                    moveCopyConnectionFlow.first { it }
+                    publishProgress(currentJob, waitingNet = false, floodSec = 0)
+                    continue
+                }
+                val gateUntil = moveCopyFloodUntilMs[slot]?.get() ?: 0L
+                val remainingMs = gateUntil - System.currentTimeMillis()
+                if (remainingMs > 0L) {
+                    val remSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                    publishProgress(currentJob, waitingNet = false, floodSec = remSec)
+                    kotlinx.coroutines.delay(minOf(remainingMs, 1000L))
+                    continue
+                }
+                return
+            }
+        }
+
+        publishProgress(currentJob)
+        startTransferService()
+
+        // 1. Instant local batch commit for Same-Chat Move items (500+ files appear in target folder in <200ms)
+        if (!currentJob.isCopy && !currentJob.sameChatBatchedLocally) {
+            val sameChatIndices = currentJob.items.indices.filter { idx ->
+                val item = currentJob.items[idx]
+                item.state == MoveCopyItemState.PENDING && item.sourceChatId == currentJob.destChatId
+            }
+            if (sameChatIndices.isNotEmpty()) {
+                val groupedByChat = sameChatIndices.groupBy { currentJob.items[it].sourceChatId }
+                for ((chatId, indices) in groupedByChat) {
+                    val ids = indices.map { currentJob.items[it].sourceMessageId }
+                    slotDao.batchUpdateVirtualParentInChat(chatId, ids, currentJob.destVirtualId)
+                }
+                val slotPrefsName = if (slot == "default") "teledrive_manifest_store" else "teledrive_manifest_store_$slot"
+                val editor = context.getSharedPreferences(slotPrefsName, Context.MODE_PRIVATE).edit()
+                val cleanVf = currentJob.destVirtualId.ifBlank { "0" }
+                for (idx in sameChatIndices) {
+                    val item = currentJob.items[idx]
+                    if (item.fileName.isNotBlank()) {
+                        editor.putString("file_rename_${item.sourceChatId}_${item.sourceMessageId}", item.fileName)
+                        editor.putString("file_rename_0_${item.sourceMessageId}", item.fileName)
+                    }
+                    editor.putString("file_vf_${item.sourceChatId}_${item.sourceMessageId}", cleanVf)
+                    editor.putString("file_vf_0_${item.sourceMessageId}", cleanVf)
+                    if (item.originalTimestamp > 0L) {
+                        editor.putLong("file_otime_${item.sourceChatId}_${item.sourceMessageId}", item.originalTimestamp)
+                        editor.putLong("file_otime_0_${item.sourceMessageId}", item.originalTimestamp)
+                    }
+                }
+                editor.apply()
+
+                val oldMetaIdsToDelete = ArrayList<Long>()
+                if (isSameAccount()) {
                     synchronized(manifestLock) {
-                        if (!isSameAccount()) return@launch
-                        val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                        updatedMappings[file.id.toString()] = destVirtualId
-                        val updatedFileMetaIds = currentManifest.fileMetadataIds.toMutableMap()
-                        oldMetaMsgIdToDelete = updatedFileMetaIds.remove(file.id.toString())
-                        currentManifest = currentManifest.copy(
-                            fileMappings = updatedMappings,
-                            fileMetadataIds = updatedFileMetaIds,
-                            updatedAt = System.currentTimeMillis() / 1000
-                        )
-                        saveLocalManifest()
+                        if (isSameAccount()) {
+                            val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                            val updatedFileMetaIds = currentManifest.fileMetadataIds.toMutableMap()
+                            for (idx in sameChatIndices) {
+                                val msgIdStr = currentJob.items[idx].sourceMessageId.toString()
+                                updatedMappings[msgIdStr] = cleanVf
+                                updatedFileMetaIds.remove(msgIdStr)?.takeIf { it != 0L }?.let { oldMetaIdsToDelete.add(it) }
+                            }
+                            currentManifest = currentManifest.copy(
+                                fileMappings = updatedMappings,
+                                fileMetadataIds = updatedFileMetaIds,
+                                updatedAt = System.currentTimeMillis() / 1000
+                            )
+                            scheduleSaveLocalManifest()
+                        }
                     }
                     val movedAt = System.currentTimeMillis()
                     updateItemMarks { m ->
-                        val key = fileMarkKey(fromChatId, file.id)
-                        m[key] = ItemMarksLogic.placed(m[key], destVirtualId, movedAt)
+                        for (idx in sameChatIndices) {
+                            val item = currentJob.items[idx]
+                            val key = fileMarkKey(item.sourceChatId, item.sourceMessageId)
+                            m[key] = ItemMarksLogic.placed(m[key], cleanVf, movedAt)
+                        }
                     }
-                    if (oldMetaMsgIdToDelete != null && oldMetaMsgIdToDelete != 0L && slotSavedChatId != 0L) {
-                        telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotSavedChatId, longArrayOf(oldMetaMsgIdToDelete!!), true)) {}
-                    }
-                    if (fromChatId == slotSavedChatId && slotSavedChatId != 0L && file.splitGroupId == null) {
-                        sendFileMetadata(file.id, file.name, destVirtualId, file.isEncrypted, file.createdAt)
+                    val slotSavedChatId = savedMessagesChatId
+                    if (oldMetaIdsToDelete.isNotEmpty() && slotSavedChatId != 0L) {
+                        oldMetaIdsToDelete.chunked(100).forEach { chunk ->
+                            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotSavedChatId, chunk.toLongArray(), true)) {}
+                        }
                     }
                     if (isSameAccount()) saveCloudManifest()
-
-                    // Update caption on Telegram server so [VF:...] and [OTIME:...] tags are permanently preserved
-                    val msgObj = sendForAccount(slot, TdApi.GetMessage(fromChatId, file.id))
-                    if (msgObj is TdApi.Message) {
-                        val existingCaption = when (val c = msgObj.content) {
-                            is TdApi.MessageDocument -> c.caption.text
-                            is TdApi.MessagePhoto -> c.caption.text
-                            is TdApi.MessageVideo -> c.caption.text
-                            is TdApi.MessageAudio -> c.caption.text
-                            is TdApi.MessageAnimation -> c.caption.text
-                            else -> ""
-                        }
-                        val updatedCaption = buildTargetCaption(existingCaption, file.name, destVirtualId, file.isEncrypted, file.createdAt)
-                        sendForAccount(
-                            slot,
-                            TdApi.EditMessageCaption(
-                                fromChatId,
-                                file.id,
-                                null,
-                                TdApi.FormattedText(updatedCaption, emptyArray()),
-                                false
-                            )
-                        )
-                    }
-                    processedCount++
-                    continue
                 }
 
-                // Case 2: Copy (same chat or cross-chat) OR Move across different chats (Saved Messages <-> Channel Folder or Channel A <-> Channel B)
-                // A split file is several messages; sending only its first part would leave a broken
-                // file (and a move would orphan the other parts). It stays where it is.
-                if (file.splitGroupId != null || file.totalParts > 1) {
-                    notDoneCount++
-                    continue
+                mutateJob { job ->
+                    val nextItems = job.items.toMutableList()
+                    for (idx in sameChatIndices) {
+                        nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.PENDING_CAPTION_SYNC)
+                    }
+                    job.copy(sameChatBatchedLocally = true, items = nextItems)
                 }
-                val effectiveDestVfId = destVirtualId
-                val srcMsgObj = sendForAccount(slot, TdApi.GetMessage(fromChatId, file.id)) as? TdApi.Message
-                if (!isSameAccount()) break
-                val existingCaption = when (val c = srcMsgObj?.content) {
-                    is TdApi.MessageDocument -> c.caption.text
-                    is TdApi.MessagePhoto -> c.caption.text
-                    is TdApi.MessageVideo -> c.caption.text
-                    is TdApi.MessageAudio -> c.caption.text
-                    is TdApi.MessageAnimation -> c.caption.text
-                    else -> ""
+            } else {
+                mutateJob { it.copy(sameChatBatchedLocally = true) }
+            }
+        }
+
+        // 2. Mark unsupported split files as SKIPPED (original stays completely safe)
+        val splitSkipIndices = currentJob.items.indices.filter { idx ->
+            MoveCopyQueuePlanner.classifyItem(currentJob.items[idx], currentJob.isCopy, currentJob.destChatId) ==
+                MoveCopyQueuePlanner.ResumeAction.SKIP_UNSUPPORTED_SPLIT
+        }
+        if (splitSkipIndices.isNotEmpty()) {
+            mutateJob { job ->
+                val nextItems = job.items.toMutableList()
+                for (idx in splitSkipIndices) {
+                    nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.SKIPPED)
                 }
-                val targetCaption = buildTargetCaption(existingCaption, file.name, effectiveDestVfId, file.isEncrypted, file.createdAt)
-                val formattedCaption = TdApi.FormattedText(targetCaption, emptyArray())
+                job.copy(items = nextItems)
+            }
+        }
 
-                // Note: TDLib strictly forbids InputFileRemote/InputFileId inside InputThumbnail and forbids
-                // disableContentTypeDetection=true for non-local files. Using null thumbnail and false for remote files
-                // allows TdApi.SendMessage to succeed directly with formattedCaption (containing [VF:effectiveDestVfId])
-                // while preserving 100% original server file and thumbnail.
-                val inputContent: TdApi.InputMessageContent? = when (val c = srcMsgObj?.content) {
-                    is TdApi.MessageDocument -> {
-                        val docFile = c.document.document
-                        val inputFile = if (docFile.remote.id.isNotEmpty()) TdApi.InputFileRemote(docFile.remote.id) else TdApi.InputFileId(docFile.id)
-                        TdApi.InputMessageDocument(inputFile, null, false, formattedCaption)
-                    }
-                    is TdApi.MessageVideo -> {
-                        val v = c.video
-                        val inputFile = if (v.video.remote.id.isNotEmpty()) TdApi.InputFileRemote(v.video.remote.id) else TdApi.InputFileId(v.video.id)
-                        TdApi.InputMessageVideo().apply {
-                            video = inputFile
-                            thumbnail = null
-                            duration = v.duration
-                            width = v.width
-                            height = v.height
-                            supportsStreaming = v.supportsStreaming
-                            caption = formattedCaption
-                            addedStickerFileIds = intArrayOf()
-                        }
-                    }
-                    is TdApi.MessagePhoto -> {
-                        val p = c.photo.sizes.lastOrNull()
-                        if (p != null) {
-                            val inputFile = if (p.photo.remote.id.isNotEmpty()) TdApi.InputFileRemote(p.photo.remote.id) else TdApi.InputFileId(p.photo.id)
-                            TdApi.InputMessagePhoto().apply {
-                                photo = inputFile
-                                thumbnail = null
-                                width = p.width
-                                height = p.height
-                                caption = formattedCaption
-                                addedStickerFileIds = intArrayOf()
-                            }
-                        } else null
-                    }
-                    is TdApi.MessageAudio -> {
-                        val a = c.audio
-                        val inputFile = if (a.audio.remote.id.isNotEmpty()) TdApi.InputFileRemote(a.audio.remote.id) else TdApi.InputFileId(a.audio.id)
-                        TdApi.InputMessageAudio(inputFile, null, a.duration, a.title, a.performer, formattedCaption)
-                    }
-                    else -> null
-                }
+        // 3. Parallel Caption Sync for Same-Chat Move items (5 concurrent workers + shared FLOOD_WAIT gate)
+        val captionSyncIndices = currentJob.items.indices.filter { idx ->
+            MoveCopyQueuePlanner.classifyItem(currentJob.items[idx], currentJob.isCopy, currentJob.destChatId) ==
+                MoveCopyQueuePlanner.ResumeAction.SYNC_CAPTION
+        }
+        if (captionSyncIndices.isNotEmpty()) {
+            val captionGate = kotlinx.coroutines.sync.Semaphore(5)
+            coroutineScope {
+                captionSyncIndices.map { idx ->
+                    async {
+                        captionGate.withPermit {
+                            var attempt = currentJob.items[idx].attempts
+                            while (true) {
+                                awaitNetworkAndFloodGate()
+                                val item = currentJob.items[idx]
+                                if (item.state == MoveCopyItemState.DONE || item.state == MoveCopyItemState.SKIPPED) break
 
-                var usedForwardFallback = false
-                var initialSentMsg: TdApi.Message? = null
-
-                if (inputContent != null) {
-                    val sendRes = sendForAccount(slot, TdApi.SendMessage(destChatId, null, null, null, null, inputContent))
-                    if (sendRes is TdApi.Message) {
-                        initialSentMsg = sendRes
-                    }
-                }
-
-                if (initialSentMsg == null) {
-                    usedForwardFallback = true
-                    val options = TdApi.MessageSendOptions(null, false, false, false, false, 0L, false, null, 0L, 0, false)
-                    // Pass removeCaption = true so the old source folder's [VF:...] tag is stripped immediately
-                    val fwdRes = sendForAccount(slot, TdApi.ForwardMessages(destChatId, null, fromChatId, longArrayOf(file.id), options, true, true))
-                    if (fwdRes is TdApi.Messages && fwdRes.messages.isNotEmpty()) {
-                        initialSentMsg = fwdRes.messages.firstOrNull()
-                    }
-                }
-
-                if (!isSameAccount()) break
-
-                if (initialSentMsg != null) {
-                    val tempMsg = initialSentMsg
-                    val sendMeta = PendingSendMeta(
-                        fileName = file.name,
-                        virtualFolderId = effectiveDestVfId,
-                        isEncrypted = file.isEncrypted,
-                        thumbnailPath = file.thumbnailPath,
-                        localPath = file.localPath,
-                        handledByCaller = true,
-                        originalTimestamp = file.createdAt
-                    )
-                    pendingSendMetaMap[tempMsg.id] = sendMeta
-                    recentlyCreatedMessageIds[tempMsg.id] = System.currentTimeMillis()
-                    saveLocalFileRename(tempMsg.id, destChatId, file.name)
-                    saveLocalFileVirtualParent(tempMsg.id, destChatId, effectiveDestVfId)
-                    if (file.createdAt > 0L) saveLocalFileOriginalTime(tempMsg.id, destChatId, file.createdAt)
-
-                    val sendDeferred = if (tempMsg.sendingState != null) {
-                        pendingMessageSends.getOrPut(tempMsg.id) { kotlinx.coroutines.CompletableDeferred() }
-                    } else null
-
-                    synchronized(manifestLock) {
-                        if (isSameAccount()) {
-                            val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                            updatedMappings[tempMsg.id.toString()] = effectiveDestVfId
-                            currentManifest = currentManifest.copy(
-                                fileMappings = updatedMappings,
-                                updatedAt = System.currentTimeMillis() / 1000
-                            )
-                            saveLocalManifest()
-                        }
-                    }
-
-                    // Insert provisional entity immediately so destination folder shows the file right away
-                    val provisional = mapMessageToEntity(destChatId, tempMsg)?.copy(
-                        name = file.name,
-                        virtualParentId = effectiveDestVfId,
-                        isEncrypted = file.isEncrypted,
-                        createdAt = if (file.createdAt > 0L) file.createdAt else tempMsg.date.toLong() * 1000L,
-                        thumbnailPath = file.thumbnailPath,
-                        localPath = file.localPath
-                    )
-                    if (provisional != null) {
-                        slotDao.insertItemsPreservingStarred(listOf(provisional))
-                    }
-
-                    // Wait for Telegram's own answer: the source is only ever deleted once the new
-                    // message is really on the server (before, a send that failed or took longer than
-                    // 20 s counted as done and the original was deleted, losing the file).
-                    var sendTimedOut = false
-                    val confirmedMsg: TdApi.Message? = if (sendDeferred != null) {
-                        completedMessageSends.remove(tempMsg.id)
-                            ?: if (failedMessageSends.remove(tempMsg.id) == true) {
-                                null
-                            } else {
-                                val answer = withTimeoutOrNull(MOVE_CONFIRM_TIMEOUT_MS) {
-                                    Result.success(awaitMessageSend(destChatId, tempMsg.id, sendDeferred))
+                                val msgRes = withTimeoutOrNull(30_000L) {
+                                    sendForAccount(slot, TdApi.GetMessage(item.sourceChatId, item.sourceMessageId))
                                 }
-                                if (answer == null) sendTimedOut = true
-                                answer?.getOrNull() ?: completedMessageSends.remove(tempMsg.id)
-                            }
-                    } else {
-                        tempMsg
-                    }
+                                if (msgRes is TdApi.Error) {
+                                    val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(msgRes.code, msgRes.message)
+                                    if (retrySec != null) {
+                                        recordMoveCopyFloodWait(slot, retrySec)
+                                        continue
+                                    }
+                                    if (MoveCopyQueuePlanner.isTerminalTelegramError(msgRes.code, msgRes.message)) {
+                                        updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                        break
+                                    }
+                                    attempt++
+                                    kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                    continue
+                                }
+                                val msgObj = msgRes as? TdApi.Message
+                                if (msgObj == null) {
+                                    attempt++
+                                    kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                    continue
+                                }
 
-                    if (!isSameAccount()) break
+                                val existingCaption = extractTdCaption(msgObj)
+                                val updatedCaption = buildTargetCaption(
+                                    existingCaption,
+                                    item.fileName,
+                                    currentJob.destVirtualId,
+                                    item.isEncrypted,
+                                    item.originalTimestamp
+                                )
+                                if (updatedCaption == existingCaption) {
+                                    updateItemAt(idx) { it.copy(state = MoveCopyItemState.DONE) }
+                                    break
+                                }
 
-                    if (confirmedMsg == null) {
-                        notDoneCount++
-                        if (!sendTimedOut) {
-                            // The send failed: take back the provisional entry; the original stays.
-                            pendingMessageSends.remove(tempMsg.id)
-                            pendingSendMetaMap.remove(tempMsg.id)
-                            slotDao.deleteItemCompletely(tempMsg.id, destChatId)
-                            synchronized(manifestLock) {
-                                if (isSameAccount()) {
-                                    val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                                    if (updatedMappings.remove(tempMsg.id.toString()) != null) {
-                                        currentManifest = currentManifest.copy(fileMappings = updatedMappings)
-                                        saveLocalManifest()
+                                val editRes = withTimeoutOrNull(30_000L) {
+                                    sendForAccount(
+                                        slot,
+                                        TdApi.EditMessageCaption(
+                                            item.sourceChatId,
+                                            item.sourceMessageId,
+                                            null,
+                                            TdApi.FormattedText(updatedCaption, emptyArray()),
+                                            false
+                                        )
+                                    )
+                                }
+                                when (editRes) {
+                                    is TdApi.Message -> {
+                                        updateItemAt(idx) { it.copy(state = MoveCopyItemState.DONE) }
+                                        break
+                                    }
+                                    is TdApi.Error -> {
+                                        if (MoveCopyQueuePlanner.isMessageNotModified(editRes.code, editRes.message)) {
+                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.DONE) }
+                                            break
+                                        }
+                                        val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(editRes.code, editRes.message)
+                                        if (retrySec != null) {
+                                            recordMoveCopyFloodWait(slot, retrySec)
+                                            continue
+                                        }
+                                        if (MoveCopyQueuePlanner.isTerminalTelegramError(editRes.code, editRes.message)) {
+                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                            break
+                                        }
+                                        attempt++
+                                        kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                    }
+                                    else -> {
+                                        attempt++
+                                        kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     }
                                 }
                             }
-                            // A failed send stays as a local "not sent" message; remove it.
-                            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(destChatId, longArrayOf(tempMsg.id), true)) {}
-                        }
-                        // Still sending after the wait: it may arrive later (then the file is in both
-                        // places, never in none). The original is not deleted.
-                        continue
-                    }
-
-                    pendingSendMetaMap[confirmedMsg.id] = sendMeta
-                    recentlyCreatedMessageIds[confirmedMsg.id] = System.currentTimeMillis()
-                    saveLocalFileRename(confirmedMsg.id, destChatId, file.name)
-                    saveLocalFileVirtualParent(confirmedMsg.id, destChatId, effectiveDestVfId)
-                    if (file.createdAt > 0L) saveLocalFileOriginalTime(confirmedMsg.id, destChatId, file.createdAt)
-
-                    synchronized(manifestLock) {
-                        if (isSameAccount()) {
-                            val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                            if (tempMsg.id != confirmedMsg.id) {
-                                updatedMappings.remove(tempMsg.id.toString())
-                            }
-                            updatedMappings[confirmedMsg.id.toString()] = effectiveDestVfId
-                            currentManifest = currentManifest.copy(
-                                fileMappings = updatedMappings,
-                                updatedAt = System.currentTimeMillis() / 1000
-                            )
-                            saveLocalManifest()
                         }
                     }
+                }.awaitAll()
+            }
+        }
 
-                    if (usedForwardFallback && confirmedMsg.sendingState == null) {
-                        sendForAccount(
-                            slot,
-                            TdApi.EditMessageCaption(
-                                destChatId,
-                                confirmedMsg.id,
-                                null,
-                                formattedCaption,
-                                false
-                            )
-                        )
-                    }
+        // 4. Chunked confirmed source deletion helper for Cross-Chat Moves (two-phase commit: NEVER deletes unconfirmed sources)
+        val deleteFlushMutex = kotlinx.coroutines.sync.Mutex()
+        suspend fun flushConfirmedSourceDeletes(minBatchSize: Int): Int {
+            return deleteFlushMutex.withLock {
+                val awaiting = currentJob.items.indices.filter {
+                    currentJob.items[it].state == MoveCopyItemState.COPIED_AWAITING_DELETE
+                }
+                if (awaiting.size < minBatchSize || awaiting.isEmpty()) return@withLock 0
+                var totalConfirmedDeleted = 0
+                val grouped = awaiting.groupBy { currentJob.items[it].sourceChatId }
+                val slotSavedChatId = savedMessagesChatId
+                for ((srcChatId, indices) in grouped) {
+                    for (chunk in indices.chunked(100)) {
+                        awaitNetworkAndFloodGate()
+                        val ids = chunk.map { currentJob.items[it].sourceMessageId }
+                        val confirmedGone = deleteMessagesConfirmed(slot, srcChatId, ids)
+                        if (confirmedGone.isEmpty()) continue
+                        totalConfirmedDeleted += confirmedGone.size
 
-                    if (tempMsg.id != confirmedMsg.id) {
-                        slotDao.deleteItemCompletely(tempMsg.id, destChatId)
-                    }
-
-                    val finalEntity = mapMessageToEntity(destChatId, confirmedMsg)?.copy(
-                        name = file.name,
-                        virtualParentId = effectiveDestVfId,
-                        isEncrypted = file.isEncrypted,
-                        createdAt = if (file.createdAt > 0L) file.createdAt else confirmedMsg.date.toLong() * 1000L,
-                        thumbnailPath = file.thumbnailPath,
-                        localPath = file.localPath
-                    )
-                    if (finalEntity != null) {
-                        slotDao.insertItemsPreservingStarred(listOf(finalEntity))
-                    }
-
-                    if ((destChatId == slotSavedChatId || effectiveDestVfId != "0") && slotSavedChatId != 0L && isSameAccount()) {
-                        if (destChatId == slotSavedChatId && confirmedMsg.sendingState == null) {
-                            sendFileMetadata(confirmedMsg.id, file.name, effectiveDestVfId, file.isEncrypted, file.createdAt)
+                        confirmedGone.toList().chunked(500).forEach { delIds ->
+                            slotDao.deleteItemsByIdsInChat(srcChatId, delIds)
                         }
-                        saveCloudManifest()
-                    }
-
-                    // If this was a MOVE across chats, delete the original message from source chat & clean up.
-                    // Local records go only when Telegram confirmed the delete; otherwise the file is
-                    // simply in both places.
-                    if (!isCopy && file.id !in deleteMessagesConfirmed(slot, fromChatId, listOf(file.id))) {
-                        notDoneCount++
-                        continue
-                    }
-                    if (!isCopy) {
-                        slotDao.deleteItemCompletely(file.id, fromChatId)
-                        if (fromChatId == slotSavedChatId && slotSavedChatId != 0L && isSameAccount()) {
-                            var oldMetaId: Long? = null
+                        if (srcChatId == slotSavedChatId && slotSavedChatId != 0L && isSameAccount()) {
+                            val oldMetaIds = ArrayList<Long>()
                             synchronized(manifestLock) {
                                 if (isSameAccount()) {
                                     val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                                    updatedMappings.remove(file.id.toString())
                                     val updatedMetaIds = currentManifest.fileMetadataIds.toMutableMap()
-                                    oldMetaId = updatedMetaIds.remove(file.id.toString())
+                                    for (id in confirmedGone) {
+                                        updatedMappings.remove(id.toString())
+                                        updatedMetaIds.remove(id.toString())?.takeIf { it != 0L }?.let { oldMetaIds.add(it) }
+                                    }
                                     currentManifest = currentManifest.copy(
                                         fileMappings = updatedMappings,
                                         fileMetadataIds = updatedMetaIds,
                                         updatedAt = System.currentTimeMillis() / 1000
                                     )
-                                    saveLocalManifest()
+                                    scheduleSaveLocalManifest()
                                 }
                             }
-                            if (oldMetaId != null && oldMetaId != 0L) {
-                                telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotSavedChatId, longArrayOf(oldMetaId!!), true)) {}
+                            if (oldMetaIds.isNotEmpty()) {
+                                oldMetaIds.chunked(100).forEach { metaChunk ->
+                                    telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotSavedChatId, metaChunk.toLongArray(), true)) {}
+                                }
                             }
-                            saveCloudManifest()
+                        }
+
+                        val confirmedIndexSet = chunk.filter { currentJob.items[it].sourceMessageId in confirmedGone }.toSet()
+                        mutateJob { job ->
+                            val nextItems = job.items.toMutableList()
+                            for (idx in confirmedIndexSet) {
+                                nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.DONE)
+                            }
+                            job.copy(items = nextItems)
                         }
                     }
+                }
+                totalConfirmedDeleted
+            }
+        }
 
-                    processedCount++
-                } else {
-                    // Neither send nor forward was accepted: nothing changed.
-                    notDoneCount++
+        // Flush any already-copied items awaiting delete from an interrupted previous run
+        if (!currentJob.isCopy) {
+            flushConfirmedSourceDeletes(minBatchSize = 1)
+        }
+
+        // 5. Parallel Copy / Cross-Chat Move pipeline (4 concurrent workers + crash dedup + shared FLOOD_WAIT gate)
+        val copyOrMoveIndices = currentJob.items.indices.filter { idx ->
+            MoveCopyQueuePlanner.classifyItem(currentJob.items[idx], currentJob.isCopy, currentJob.destChatId) ==
+                MoveCopyQueuePlanner.ResumeAction.COPY_OR_MOVE
+        }
+        if (copyOrMoveIndices.isNotEmpty()) {
+            val copyGate = kotlinx.coroutines.sync.Semaphore(4)
+            coroutineScope {
+                copyOrMoveIndices.map { idx ->
+                    async {
+                        copyGate.withPermit {
+                            var attempt = currentJob.items[idx].attempts
+                            while (true) {
+                                awaitNetworkAndFloodGate()
+                                val item = currentJob.items[idx]
+                                if (item.state != MoveCopyItemState.PENDING) break
+
+                                val srcRes = withTimeoutOrNull(30_000L) {
+                                    sendForAccount(slot, TdApi.GetMessage(item.sourceChatId, item.sourceMessageId))
+                                }
+                                if (srcRes is TdApi.Error) {
+                                    val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(srcRes.code, srcRes.message)
+                                    if (retrySec != null) {
+                                        recordMoveCopyFloodWait(slot, retrySec)
+                                        continue
+                                    }
+                                    if (MoveCopyQueuePlanner.isTerminalTelegramError(srcRes.code, srcRes.message)) {
+                                        updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                        break
+                                    }
+                                    attempt++
+                                    kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                    continue
+                                }
+                                val srcMsgObj = srcRes as? TdApi.Message
+                                if (srcMsgObj == null) {
+                                    attempt++
+                                    kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                    continue
+                                }
+
+                                val existingCaption = extractTdCaption(srcMsgObj)
+                                val effectiveDestVfId = currentJob.destVirtualId
+                                val targetCaption = buildTargetCaption(
+                                    existingCaption,
+                                    item.fileName,
+                                    effectiveDestVfId,
+                                    item.isEncrypted,
+                                    item.originalTimestamp
+                                )
+                                val formattedCaption = TdApi.FormattedText(targetCaption, emptyArray())
+
+                                // Crash-dedup: if killed mid-send previously, check recent destination messages before re-sending
+                                var confirmedMsg: TdApi.Message? = null
+                                var usedForwardFallback = false
+                                var tempMsgIdToReplace: Long? = null
+
+                                if (item.sentAtMs > 0L) {
+                                    val histRes = withTimeoutOrNull(25_000L) {
+                                        sendForAccount(slot, TdApi.GetChatHistory(currentJob.destChatId, 0L, 0, 100, false))
+                                    } as? TdApi.Messages
+                                    val matched = histRes?.messages?.firstOrNull { candidate ->
+                                        MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                                            item = item,
+                                            expectedCaption = targetCaption,
+                                            candidateCaption = extractTdCaption(candidate),
+                                            candidateDateSec = candidate.date.toLong(),
+                                            candidateRemoteUniqueId = extractTdRemoteUniqueId(candidate)
+                                        )
+                                    }
+                                    if (matched != null) {
+                                        confirmedMsg = matched
+                                    }
+                                }
+
+                                if (confirmedMsg == null) {
+                                    val inputContent: TdApi.InputMessageContent? = when (val c = srcMsgObj.content) {
+                                        is TdApi.MessageDocument -> {
+                                            val docFile = c.document.document
+                                            val inputFile = if (docFile.remote.id.isNotEmpty()) TdApi.InputFileRemote(docFile.remote.id) else TdApi.InputFileId(docFile.id)
+                                            TdApi.InputMessageDocument(inputFile, null, false, formattedCaption)
+                                        }
+                                        is TdApi.MessageVideo -> {
+                                            val v = c.video
+                                            val inputFile = if (v.video.remote.id.isNotEmpty()) TdApi.InputFileRemote(v.video.remote.id) else TdApi.InputFileId(v.video.id)
+                                            TdApi.InputMessageVideo().apply {
+                                                video = inputFile
+                                                thumbnail = null
+                                                duration = v.duration
+                                                width = v.width
+                                                height = v.height
+                                                supportsStreaming = v.supportsStreaming
+                                                caption = formattedCaption
+                                                addedStickerFileIds = intArrayOf()
+                                            }
+                                        }
+                                        is TdApi.MessagePhoto -> {
+                                            val p = c.photo.sizes.lastOrNull()
+                                            if (p != null) {
+                                                val inputFile = if (p.photo.remote.id.isNotEmpty()) TdApi.InputFileRemote(p.photo.remote.id) else TdApi.InputFileId(p.photo.id)
+                                                TdApi.InputMessagePhoto().apply {
+                                                    photo = inputFile
+                                                    thumbnail = null
+                                                    width = p.width
+                                                    height = p.height
+                                                    caption = formattedCaption
+                                                    addedStickerFileIds = intArrayOf()
+                                                }
+                                            } else null
+                                        }
+                                        is TdApi.MessageAudio -> {
+                                            val a = c.audio
+                                            val inputFile = if (a.audio.remote.id.isNotEmpty()) TdApi.InputFileRemote(a.audio.remote.id) else TdApi.InputFileId(a.audio.id)
+                                            TdApi.InputMessageAudio(inputFile, null, a.duration, a.title, a.performer, formattedCaption)
+                                        }
+                                        else -> null
+                                    }
+
+                                    // Mark sentAtMs BEFORE sending so a crash mid-send triggers crash-dedup on resume
+                                    updateItemAt(idx) { it.copy(sentAtMs = System.currentTimeMillis(), attempts = attempt + 1) }
+
+                                    var initialSentMsg: TdApi.Message? = null
+                                    var sendFloodSec: Int? = null
+
+                                    if (inputContent != null) {
+                                        val sendRes = withTimeoutOrNull(35_000L) {
+                                            sendForAccount(slot, TdApi.SendMessage(currentJob.destChatId, null, null, null, null, inputContent))
+                                        }
+                                        when (sendRes) {
+                                            is TdApi.Message -> initialSentMsg = sendRes
+                                            is TdApi.Error -> {
+                                                sendFloodSec = com.awd.teledrive.core.TdErrors.retryAfterSec(sendRes.code, sendRes.message)
+                                            }
+                                        }
+                                    }
+
+                                    if (sendFloodSec != null) {
+                                        updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                        recordMoveCopyFloodWait(slot, sendFloodSec)
+                                        continue
+                                    }
+
+                                    if (initialSentMsg == null) {
+                                        usedForwardFallback = true
+                                        val options = TdApi.MessageSendOptions(null, false, false, false, false, 0L, false, null, 0L, 0, false)
+                                        val fwdRes = withTimeoutOrNull(35_000L) {
+                                            sendForAccount(
+                                                slot,
+                                                TdApi.ForwardMessages(currentJob.destChatId, null, item.sourceChatId, longArrayOf(item.sourceMessageId), options, true, true)
+                                            )
+                                        }
+                                        when (fwdRes) {
+                                            is TdApi.Messages -> initialSentMsg = fwdRes.messages.firstOrNull()
+                                            is TdApi.Error -> {
+                                                val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(fwdRes.code, fwdRes.message)
+                                                if (retrySec != null) {
+                                                    updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                                    recordMoveCopyFloodWait(slot, retrySec)
+                                                    continue
+                                                }
+                                                if (MoveCopyQueuePlanner.isTerminalTelegramError(fwdRes.code, fwdRes.message)) {
+                                                    updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED, sentAtMs = 0L) }
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (initialSentMsg == null) {
+                                        attempt++
+                                        updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                        if (attempt >= 6) {
+                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                            break
+                                        }
+                                        kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                        continue
+                                    }
+
+                                    val tempMsg = initialSentMsg
+                                    tempMsgIdToReplace = tempMsg.id
+                                    val sendMeta = PendingSendMeta(
+                                        fileName = item.fileName,
+                                        virtualFolderId = effectiveDestVfId,
+                                        isEncrypted = item.isEncrypted,
+                                        thumbnailPath = item.thumbnailPath,
+                                        localPath = item.localPath,
+                                        handledByCaller = true,
+                                        originalTimestamp = item.originalTimestamp
+                                    )
+                                    pendingSendMetaMap[tempMsg.id] = sendMeta
+                                    recentlyCreatedMessageIds[tempMsg.id] = System.currentTimeMillis()
+
+                                    val sendDeferred = if (tempMsg.sendingState != null) {
+                                        pendingMessageSends.getOrPut(tempMsg.id) { kotlinx.coroutines.CompletableDeferred() }
+                                    } else null
+
+                                    var sendTimedOut = false
+                                    var outcomeError: TdApi.Error? = null
+                                    confirmedMsg = if (sendDeferred != null) {
+                                        val alreadyDone = completedMessageSends.remove(tempMsg.id)
+                                        if (alreadyDone != null) {
+                                            alreadyDone
+                                        } else if (failedMessageSends.remove(tempMsg.id) == true) {
+                                            outcomeError = failedSendErrors.remove(tempMsg.id)
+                                            null
+                                        } else {
+                                            val outcome = withTimeoutOrNull(MOVE_CONFIRM_TIMEOUT_MS) {
+                                                awaitSendOutcome(currentJob.destChatId, tempMsg.id, sendDeferred, slot = slot)
+                                            }
+                                            when (outcome) {
+                                                is SendOutcome.Sent -> outcome.message
+                                                is SendOutcome.Failed -> {
+                                                    outcomeError = outcome.error
+                                                    null
+                                                }
+                                                null -> {
+                                                    sendTimedOut = true
+                                                    completedMessageSends.remove(tempMsg.id)
+                                                }
+                                                else -> null
+                                            }
+                                        }
+                                    } else {
+                                        tempMsg
+                                    }
+
+                                    if (confirmedMsg == null) {
+                                        if (!sendTimedOut) {
+                                            pendingMessageSends.remove(tempMsg.id)
+                                            pendingSendMetaMap.remove(tempMsg.id)
+                                            slotDao.deleteItemCompletely(tempMsg.id, currentJob.destChatId)
+                                            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(tempMsg.id), true)) {}
+                                        }
+                                        val retrySec = outcomeError?.let { com.awd.teledrive.core.TdErrors.retryAfterSec(it.code, it.message) }
+                                        if (retrySec != null) {
+                                            updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                            recordMoveCopyFloodWait(slot, retrySec)
+                                            continue
+                                        }
+                                        if (outcomeError != null && MoveCopyQueuePlanner.isTerminalTelegramError(outcomeError.code, outcomeError.message)) {
+                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED, sentAtMs = 0L) }
+                                            break
+                                        }
+                                        attempt++
+                                        if (!sendTimedOut) {
+                                            updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                        }
+                                        if (attempt >= 5) {
+                                            // Leave original untouched; skip safely rather than hanging forever.
+                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                            break
+                                        }
+                                        kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                        continue
+                                    }
+                                }
+
+                                // Destination message confirmed by Telegram!
+                                val finalMsg = confirmedMsg
+                                val finalSendMeta = PendingSendMeta(
+                                    fileName = item.fileName,
+                                    virtualFolderId = effectiveDestVfId,
+                                    isEncrypted = item.isEncrypted,
+                                    thumbnailPath = item.thumbnailPath,
+                                    localPath = item.localPath,
+                                    handledByCaller = true,
+                                    originalTimestamp = item.originalTimestamp
+                                )
+                                pendingSendMetaMap[finalMsg.id] = finalSendMeta
+                                recentlyCreatedMessageIds[finalMsg.id] = System.currentTimeMillis()
+                                saveLocalFileMetadataBatch(finalMsg.id, currentJob.destChatId, item.fileName, effectiveDestVfId, item.originalTimestamp)
+
+                                if (usedForwardFallback && finalMsg.sendingState == null) {
+                                    val capRes = withTimeoutOrNull(20_000L) {
+                                        sendForAccount(slot, TdApi.EditMessageCaption(currentJob.destChatId, finalMsg.id, null, formattedCaption, false))
+                                    }
+                                    if (capRes is TdApi.Error) {
+                                        com.awd.teledrive.core.TdErrors.retryAfterSec(capRes.code, capRes.message)?.let {
+                                            recordMoveCopyFloodWait(slot, it)
+                                        }
+                                    }
+                                }
+
+                                if (isSameAccount()) {
+                                    synchronized(manifestLock) {
+                                        if (isSameAccount()) {
+                                            val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                                            if (tempMsgIdToReplace != null && tempMsgIdToReplace != finalMsg.id) {
+                                                updatedMappings.remove(tempMsgIdToReplace.toString())
+                                            }
+                                            updatedMappings[finalMsg.id.toString()] = effectiveDestVfId
+                                            currentManifest = currentManifest.copy(
+                                                fileMappings = updatedMappings,
+                                                updatedAt = System.currentTimeMillis() / 1000
+                                            )
+                                            scheduleSaveLocalManifest()
+                                        }
+                                    }
+                                }
+
+                                if (tempMsgIdToReplace != null && tempMsgIdToReplace != finalMsg.id) {
+                                    slotDao.deleteItemCompletely(tempMsgIdToReplace, currentJob.destChatId)
+                                }
+
+                                val finalEntity = mapMessageToEntity(currentJob.destChatId, finalMsg)?.copy(
+                                    name = item.fileName,
+                                    virtualParentId = effectiveDestVfId,
+                                    isEncrypted = item.isEncrypted,
+                                    createdAt = if (item.originalTimestamp > 0L) item.originalTimestamp else finalMsg.date.toLong() * 1000L,
+                                    thumbnailPath = item.thumbnailPath,
+                                    localPath = item.localPath
+                                )
+                                if (finalEntity != null) {
+                                    slotDao.insertItemsPreservingStarred(listOf(finalEntity))
+                                }
+
+                                val nextState = MoveCopyQueuePlanner.nextStateAfterCopyConfirmed(currentJob.isCopy)
+                                updateItemAt(idx) {
+                                    it.copy(
+                                        state = nextState,
+                                        destMessageId = finalMsg.id
+                                    )
+                                }
+
+                                if (!currentJob.isCopy) {
+                                    flushConfirmedSourceDeletes(minBatchSize = 25)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        // 6. Final flush of any remaining cross-chat source deletes (up to 3 passes with backoff)
+        if (!currentJob.isCopy) {
+            for (pass in 0 until 3) {
+                val remainingDeletes = currentJob.items.count { it.state == MoveCopyItemState.COPIED_AWAITING_DELETE }
+                if (remainingDeletes == 0) break
+                flushConfirmedSourceDeletes(minBatchSize = 1)
+                if (currentJob.items.none { it.state == MoveCopyItemState.COPIED_AWAITING_DELETE }) break
+                kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(pass, null))
+            }
+            // If any source delete still couldn't be confirmed by Telegram, mark SKIPPED (file is safely in both places)
+            val unconfirmedDeletes = currentJob.items.indices.filter {
+                currentJob.items[it].state == MoveCopyItemState.COPIED_AWAITING_DELETE
+            }
+            if (unconfirmedDeletes.isNotEmpty()) {
+                mutateJob { job ->
+                    val nextItems = job.items.toMutableList()
+                    for (idx in unconfirmedDeletes) {
+                        nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.SKIPPED)
+                    }
+                    job.copy(items = nextItems)
                 }
             }
+        }
 
+        // Flush manifest cleanly once at the end of the batch
+        if (isSameAccount()) {
+            saveLocalManifest()
+            if (savedMessagesChatId != 0L) {
+                saveCloudManifest()
+            }
+        }
+
+        // 7. Complete job and notify user
+        val finalJob = currentJob
+        if (finalJob.isComplete && !isCancelled()) {
+            runCatching { moveCopyJobStore.delete(jobId) }
+            moveCopyJobMutexes.remove(jobId)
+            transferRepository.removeBackgroundOp(jobId)
+            transferRepository.emitBackgroundOpCompleted(
+                TransferRepository.BackgroundOpCompletion(
+                    opId = jobId,
+                    kind = kind,
+                    completed = finalJob.doneCount,
+                    skipped = finalJob.skippedCount
+                )
+            )
+            val callback = moveCopyCallbacks.remove(jobId)
             kotlinx.coroutines.withContext(Dispatchers.Main) {
-                if (notDoneCount > 0) {
-                    Toast.makeText(context, context.getString(R.string.move_not_confirmed, notDoneCount), Toast.LENGTH_LONG).show()
+                if (finalJob.skippedCount > 0) {
+                    Toast.makeText(context, context.getString(R.string.move_not_confirmed, finalJob.skippedCount), Toast.LENGTH_LONG).show()
                 }
-                onComplete(processedCount)
+                callback?.invoke(finalJob.doneCount)
             }
         }
     }

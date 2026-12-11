@@ -304,6 +304,12 @@ private class SwitchableDriveDao(
     override suspend fun updateVirtualParentInChat(messageId: Long, chatId: Long, virtualFolderId: String) =
         currentDao().updateVirtualParentInChat(messageId, chatId, virtualFolderId)
 
+    override suspend fun updateVirtualParentByIdsInChat(chatId: Long, ids: List<Long>, virtualFolderId: String) =
+        currentDao().updateVirtualParentByIdsInChat(chatId, ids, virtualFolderId)
+
+    override suspend fun batchUpdateVirtualParentInChat(chatId: Long, ids: List<Long>, virtualFolderId: String) =
+        currentDao().batchUpdateVirtualParentInChat(chatId, ids, virtualFolderId)
+
     override suspend fun renameItem(id: Long, parentChatId: Long, newName: String) =
         currentDao().renameItem(id, parentChatId, newName)
 

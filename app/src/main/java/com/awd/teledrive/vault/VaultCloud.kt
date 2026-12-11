@@ -158,14 +158,41 @@ class VaultCloud @Inject constructor(
         shouldAbort: () -> String?
     ): TdApi.Message = telegram.uploadDocument(slot, chatId, encryptedFile.absolutePath, null, caption, onProgress, shouldAbort)
 
-    /** Changes the sealed caption of a file or folder message (rename, move, trash, restore). */
-    suspend fun editCaption(slot: String, chatId: Long, messageId: Long, caption: String): Boolean {
+    sealed interface EditCaptionResult {
+        data object Ok : EditCaptionResult
+        data class FloodWait(val retryAfterSec: Int) : EditCaptionResult
+        data object TerminalError : EditCaptionResult
+        data object TransientError : EditCaptionResult
+    }
+
+    /** Changes the sealed caption of a file or folder message with detailed flood-wait/error classification. */
+    suspend fun editCaptionDetailed(slot: String, chatId: Long, messageId: Long, caption: String): EditCaptionResult {
         val res = telegram.send(
             slot,
             TdApi.EditMessageCaption(chatId, messageId, null, TdApi.FormattedText(caption, emptyArray()), false)
         )
-        return res is TdApi.Message
+        return when (res) {
+            is TdApi.Message -> EditCaptionResult.Ok
+            is TdApi.Error -> {
+                if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.isMessageNotModified(res.code, res.message)) {
+                    EditCaptionResult.Ok
+                } else {
+                    val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(res.code, res.message)
+                    when {
+                        retrySec != null -> EditCaptionResult.FloodWait(retrySec)
+                        com.awd.teledrive.data.repository.MoveCopyQueuePlanner.isTerminalTelegramError(res.code, res.message) ->
+                            EditCaptionResult.TerminalError
+                        else -> EditCaptionResult.TransientError
+                    }
+                }
+            }
+            else -> EditCaptionResult.TransientError
+        }
     }
+
+    /** Changes the sealed caption of a file or folder message (rename, move, trash, restore). */
+    suspend fun editCaption(slot: String, chatId: Long, messageId: Long, caption: String): Boolean =
+        editCaptionDetailed(slot, chatId, messageId, caption) is EditCaptionResult.Ok
 
     /** Returns the message ids Telegram confirmed as deleted. */
     suspend fun delete(slot: String, chatId: Long, messageIds: List<Long>): Set<Long> =

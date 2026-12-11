@@ -114,7 +114,9 @@ class VaultManager @Inject constructor(
     private val store: VaultLocalStore,
     private val cloud: VaultCloud,
     val intruders: IntruderStore,
-    private val accountDatabaseManager: AccountDatabaseManager
+    private val accountDatabaseManager: AccountDatabaseManager,
+    private val transferRepository: com.awd.teledrive.data.repository.TransferRepository,
+    private val connectivityObserver: com.awd.teledrive.core.ConnectivityObserver
 ) {
     companion object {
         private const val TAG = "VaultManager"
@@ -168,6 +170,19 @@ class VaultManager @Inject constructor(
     private val pendingFolderCreates = ConcurrentHashMap<String, CompletableDeferred<Long>>()
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
     private var lastCloudKeyCheck = 0L
+
+    private val activeVaultMoveJobs = ConcurrentHashMap<String, Job>()
+    private val cancelledVaultMoveJobIds = ConcurrentHashMap.newKeySet<String>()
+    private val vaultMoveJobMutexes = ConcurrentHashMap<String, Mutex>()
+    private val vaultMoveFloodUntilMs = ConcurrentHashMap<String, AtomicLong>()
+    private val networkAvailableFlow = MutableStateFlow(true)
+
+    private fun moveJobStore(slot: String): VaultMoveJobStore =
+        VaultMoveJobStore(File(store.dir(slot), "move_jobs"))
+
+    val activeVaultMoveOps: StateFlow<List<com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress>>
+        get() = _activeVaultMoveOps.asStateFlow()
+    private val _activeVaultMoveOps = MutableStateFlow<List<com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress>>(emptyList())
 
     private class UploadJob(
         val transferId: String,
@@ -240,8 +255,50 @@ class VaultManager @Inject constructor(
                     if (hadActiveUploads) emit(VaultNotice.UPLOADS_CANCELLED_ACCOUNT_SWITCH)
                     _state.value = VaultState.Loading
                     refreshStatus()
+                    resumeVaultMoveJobs(slot())
                 }
             }
+        }
+        scope.launch {
+            kotlinx.coroutines.flow.combine(
+                transferRepository.backgroundOps,
+                accountDatabaseManager.activeSlotId
+            ) { ops, rawSlot ->
+                val activeSlot = rawSlot.ifBlank { "default" }
+                ops.values
+                    .filter {
+                        it.slot.ifBlank { "default" } == activeSlot &&
+                            it.kind == com.awd.teledrive.data.repository.TransferRepository.BackgroundOpKind.VAULT_MOVE
+                    }
+                    .sortedBy { it.startedAtMs }
+            }.collect { list ->
+                _activeVaultMoveOps.value = list
+            }
+        }
+        scope.launch {
+            transferRepository.cancelBackgroundOpEvents.collect { opId ->
+                if (activeVaultMoveJobs.containsKey(opId) || moveJobStore(slot()).load(opId) != null) {
+                    cancelVaultMove(opId)
+                }
+            }
+        }
+        scope.launch {
+            transferRepository.cancelAllEvents.collect {
+                activeVaultMoveJobs.keys.toList().forEach { cancelVaultMove(it) }
+            }
+        }
+        scope.launch {
+            connectivityObserver.status.collect { status ->
+                val online = status == com.awd.teledrive.core.ConnectivityObserver.Status.Available
+                networkAvailableFlow.value = online
+                if (online) {
+                    resumeVaultMoveJobs(slot())
+                }
+            }
+        }
+        scope.launch {
+            delay(1_500L)
+            resumeVaultMoveJobs(slot())
         }
     }
 
@@ -449,11 +506,15 @@ class VaultManager @Inject constructor(
         session.unlock(vaultKey)
         val keys = session.currentKeys()
         if (keys != null) {
-            store.readIndex(slot, keys)?.let { _entries.value = it }
+            store.readIndex(slot, keys)?.let { cached ->
+                val pendingTargets = VaultMoveOverlay.pendingTargetsByEntryId(moveJobStore(slot).loadAll())
+                _entries.value = VaultMoveOverlay.applyPendingMoves(cached, pendingTargets)
+            }
         }
         _state.value = VaultState.Unlocked
         scope.launch {
             retryPendingKeyUpload(slot)
+            resumeVaultMoveJobs(slot)
             refresh()
         }
         return true
@@ -641,7 +702,8 @@ class VaultManager @Inject constructor(
             val now = System.currentTimeMillis()
             val have = scanned.map { it.id }.toHashSet()
             val extras = recentAdds.values.filter { now - it.first < 120_000L && it.second.id !in have }.map { it.second }
-            val merged = scanned + extras
+            val pendingTargets = VaultMoveOverlay.pendingTargetsByEntryId(moveJobStore(slot).loadAll())
+            val merged = VaultMoveOverlay.applyPendingMoves(scanned + extras, pendingTargets)
             recentAdds.entries.removeIf { now - it.value.first >= 120_000L }
             _entries.value = merged
             store.writeIndex(slot, keys, merged)
@@ -775,19 +837,275 @@ class VaultManager @Inject constructor(
         ok
     }
 
-    suspend fun move(items: List<VaultEntry>, targetFolderId: String): Boolean = withContext(Dispatchers.IO) {
-        var allOk = true
-        for (entry in items) {
-            if (entry is VaultEntry.Folder && VaultTree.wouldLoop(_entries.value, entry, targetFolderId)) continue
-            val changed = when (entry) {
-                is VaultEntry.File -> entry.copy(folder = targetFolderId)
-                is VaultEntry.Folder -> entry.copy(parentId = targetFolderId)
-            }
-            if (!rewrite(entry, changed)) allOk = false
+    private fun startTransferServiceCompat() {
+        runCatching {
+            val intent = android.content.Intent(context, com.awd.teledrive.data.service.TransferService::class.java)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }
+    }
+
+    private fun recordVaultMoveFloodWait(slot: String, retryAfterSec: Int) {
+        val waitSec = (retryAfterSec + 1).coerceIn(2, com.awd.teledrive.data.repository.MoveCopyQueuePlanner.MAX_FLOOD_WAIT_SEC)
+        val until = System.currentTimeMillis() + waitSec * 1000L
+        val gate = vaultMoveFloodUntilMs.getOrPut(slot) { AtomicLong(0L) }
+        while (true) {
+            val prev = gate.get()
+            if (prev >= until) break
+            if (gate.compareAndSet(prev, until)) break
+        }
+    }
+
+    fun cancelVaultMove(opId: String) {
+        cancelledVaultMoveJobIds.add(opId)
+        transferRepository.removeBackgroundOp(opId)
+        val running = activeVaultMoveJobs.remove(opId)
+        running?.cancel()
+        val currentSlot = slot()
+        scope.launch {
+            runCatching { running?.join() }
+            runCatching { moveJobStore(currentSlot).delete(opId) }
+            vaultMoveJobMutexes.remove(opId)
+        }
+    }
+
+    fun resumeVaultMoveJobs(targetSlot: String = slot()) {
+        val cleanSlot = targetSlot.ifBlank { "default" }
+        scope.launch {
+            val jobStore = moveJobStore(cleanSlot)
+            runCatching { jobStore.orphanDirs().forEach { it.deleteRecursively() } }
+            val pending = runCatching { jobStore.loadAll() }.getOrDefault(emptyList())
+            if (pending.isEmpty()) return@launch
+            if (!cloud.isReady(cleanSlot)) return@launch
+            for (job in pending) {
+                if (job.jobId in cancelledVaultMoveJobIds || job.isComplete) {
+                    runCatching { jobStore.delete(job.jobId) }
+                    continue
+                }
+                launchVaultMoveJob(cleanSlot, job)
+            }
+        }
+    }
+
+    private fun launchVaultMoveJob(slot: String, job: VaultMoveJob) {
+        val jobId = job.jobId
+        val existing = activeVaultMoveJobs[jobId]
+        if (existing != null && existing.isActive) return
+        cancelledVaultMoveJobIds.remove(jobId)
+        val launched = scope.launch {
+            try {
+                runVaultMoveJob(slot, jobId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w(TAG, "Vault move job $jobId stopped unexpectedly: ${e.message}")
+            } finally {
+                activeVaultMoveJobs.remove(jobId)
+                transferRepository.removeBackgroundOp(jobId)
+            }
+        }
+        val prev = activeVaultMoveJobs.putIfAbsent(jobId, launched)
+        if (prev != null && prev.isActive) {
+            launched.cancel()
+        }
+    }
+
+    private suspend fun runVaultMoveJob(slot: String, jobId: String) {
+        val jobStore = moveJobStore(slot)
+        var currentJob = jobStore.load(jobId) ?: return
+        val jobMutex = vaultMoveJobMutexes.getOrPut(jobId) { Mutex() }
+
+        fun isCancelled(): Boolean = jobId in cancelledVaultMoveJobIds
+
+        fun publishProgress(job: VaultMoveJob, waitingNet: Boolean = false, floodSec: Int = 0) {
+            if (isCancelled()) return
+            // Privacy rule: Vault notifications and banners NEVER carry file or folder names.
+            transferRepository.updateBackgroundOp(
+                com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress(
+                    opId = job.jobId,
+                    slot = slot,
+                    kind = com.awd.teledrive.data.repository.TransferRepository.BackgroundOpKind.VAULT_MOVE,
+                    destLabel = "",
+                    completed = job.completedCount,
+                    total = job.totalCount,
+                    waitingForNetwork = waitingNet,
+                    waitingFloodSec = floodSec,
+                    startedAtMs = job.createdAt
+                )
+            )
+        }
+
+        suspend fun updateItemAt(index: Int, transform: (VaultMoveJobItem) -> VaultMoveJobItem): VaultMoveJob {
+            return jobMutex.withLock {
+                val nextItems = currentJob.items.toMutableList()
+                nextItems[index] = transform(nextItems[index])
+                val updated = currentJob.copy(items = nextItems)
+                currentJob = updated
+                jobStore.save(updated)
+                publishProgress(updated)
+                updated
+            }
+        }
+
+        suspend fun awaitNetworkAndFloodGate() {
+            while (true) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (isCancelled()) throw CancellationException("Vault move cancelled")
+                if (!networkAvailableFlow.value || !cloud.isReady(slot)) {
+                    publishProgress(currentJob, waitingNet = true, floodSec = 0)
+                    delay(2_000L)
+                    continue
+                }
+                val gateUntil = vaultMoveFloodUntilMs[slot]?.get() ?: 0L
+                val remainingMs = gateUntil - System.currentTimeMillis()
+                if (remainingMs > 0L) {
+                    val remSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                    publishProgress(currentJob, waitingNet = false, floodSec = remSec)
+                    delay(minOf(remainingMs, 1_000L))
+                    continue
+                }
+                return
+            }
+        }
+
+        publishProgress(currentJob)
+        startTransferServiceCompat()
+
+        val pendingIndices = currentJob.items.indices.filter {
+            currentJob.items[it].state == VaultMoveItemState.PENDING
+        }
+        if (pendingIndices.isNotEmpty()) {
+            val editGate = Semaphore(5)
+            coroutineScope {
+                pendingIndices.map { idx ->
+                    async {
+                        editGate.withPermit {
+                            var attempt = currentJob.items[idx].attempts
+                            while (true) {
+                                awaitNetworkAndFloodGate()
+                                val item = currentJob.items[idx]
+                                if (item.state != VaultMoveItemState.PENDING) break
+
+                                when (val res = cloud.editCaptionDetailed(slot, currentJob.chatId, item.messageId, item.sealedCaption)) {
+                                    is VaultCloud.EditCaptionResult.Ok -> {
+                                        updateItemAt(idx) { it.copy(state = VaultMoveItemState.DONE) }
+                                        break
+                                    }
+                                    is VaultCloud.EditCaptionResult.FloodWait -> {
+                                        recordVaultMoveFloodWait(slot, res.retryAfterSec)
+                                        continue
+                                    }
+                                    is VaultCloud.EditCaptionResult.TerminalError -> {
+                                        updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED) }
+                                        break
+                                    }
+                                    is VaultCloud.EditCaptionResult.TransientError -> {
+                                        attempt++
+                                        delay(com.awd.teledrive.data.repository.MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        val finalJob = currentJob
+        if (finalJob.isComplete && !isCancelled()) {
+            runCatching { jobStore.delete(jobId) }
+            vaultMoveJobMutexes.remove(jobId)
+            transferRepository.removeBackgroundOp(jobId)
+            transferRepository.emitBackgroundOpCompleted(
+                com.awd.teledrive.data.repository.TransferRepository.BackgroundOpCompletion(
+                    opId = jobId,
+                    kind = com.awd.teledrive.data.repository.TransferRepository.BackgroundOpKind.VAULT_MOVE,
+                    completed = finalJob.doneCount,
+                    skipped = finalJob.totalCount - finalJob.doneCount
+                )
+            )
+            if (finalJob.doneCount < finalJob.totalCount) {
+                emit(VaultNotice.ACTION_FAILED)
+            }
+        }
+    }
+
+    suspend fun move(items: List<VaultEntry>, targetFolderId: String): Boolean = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext true
+        val keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return@withContext false
+        val slot = slot()
+        val chat = chatId(slot) ?: run {
+            keys.wipe()
+            emit(VaultNotice.ACTION_FAILED)
+            return@withContext false
+        }
+
+        val updatedById = LinkedHashMap<String, VaultEntry>(items.size)
+        val jobItems = ArrayList<VaultMoveJobItem>(items.size)
+        var anyFailedToPrepare = false
+
+        try {
+            val snapshot = _entries.value
+            for (entry in items) {
+                if (entry is VaultEntry.Folder && VaultTree.wouldLoop(snapshot, entry, targetFolderId)) continue
+                val alreadyInTarget = when (entry) {
+                    is VaultEntry.File -> entry.folder == targetFolderId
+                    is VaultEntry.Folder -> entry.parentId == targetFolderId
+                }
+                if (alreadyInTarget) continue
+
+                val msgId = resolveMessageId(entry)
+                if (msgId == 0L) {
+                    anyFailedToPrepare = true
+                    continue
+                }
+                val changed: VaultEntry = when (entry) {
+                    is VaultEntry.File -> entry.copy(folder = targetFolderId, messageId = msgId)
+                    is VaultEntry.Folder -> entry.copy(parentId = targetFolderId, messageId = msgId)
+                }
+                val sealedCaption = captionFor(keys, changed)
+                if (sealedCaption.length > VaultTag.MAX_CAPTION) {
+                    anyFailedToPrepare = true
+                    continue
+                }
+                updatedById[entry.id] = changed
+                jobItems.add(
+                    VaultMoveJobItem(
+                        entryId = entry.id,
+                        messageId = msgId,
+                        targetFolderId = targetFolderId,
+                        sealedCaption = sealedCaption,
+                        isFolder = entry is VaultEntry.Folder,
+                        state = VaultMoveItemState.PENDING
+                    )
+                )
+            }
+        } finally {
+            // Wipe private key copy immediately after pre-sealing encrypted captions!
+            keys.wipe()
+        }
+
+        if (jobItems.isEmpty()) {
+            if (anyFailedToPrepare) emit(VaultNotice.ACTION_FAILED)
+            return@withContext !anyFailedToPrepare
+        }
+
+        // Apply immediately in memory and encrypted local index so UI updates instantaneously
+        _entries.update { list -> list.map { updatedById[it.id] ?: it } }
         persistIndex()
-        if (!allOk) emit(VaultNotice.ACTION_FAILED)
-        allOk
+
+        val jobId = "vm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}"
+        val job = VaultMoveJob(
+            jobId = jobId,
+            slot = slot,
+            chatId = chat,
+            targetFolderId = targetFolderId,
+            createdAt = System.currentTimeMillis(),
+            items = jobItems
+        )
+        moveJobStore(slot).save(job)
+        launchVaultMoveJob(slot, job)
+        if (anyFailedToPrepare) emit(VaultNotice.ACTION_FAILED)
+        !anyFailedToPrepare
     }
 
     suspend fun moveToTrash(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {

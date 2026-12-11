@@ -63,7 +63,9 @@ class TransferService : Service() {
     companion object {
         const val ACTION_CANCEL_TRANSFER = "com.awd.teledrive.ACTION_CANCEL_TRANSFER"
         const val ACTION_CANCEL_ALL = "com.awd.teledrive.ACTION_CANCEL_ALL"
+        const val ACTION_CANCEL_BACKGROUND_OP = "com.awd.teledrive.ACTION_CANCEL_BACKGROUND_OP"
         const val EXTRA_UNIQUE_ID = "extra_unique_id"
+        const val EXTRA_OP_ID = "extra_op_id"
         private const val START_GRACE_MS = 15_000L
         private const val NOTIF_MIN_INTERVAL_MS = 500L
     }
@@ -80,6 +82,12 @@ class TransferService : Service() {
                     } else {
                         transferRepository.cancelTransfer(uniqueId)
                     }
+                }
+            }
+            ACTION_CANCEL_BACKGROUND_OP -> {
+                val opId = intent.getStringExtra(EXTRA_OP_ID)
+                if (!opId.isNullOrBlank()) {
+                    transferRepository.cancelBackgroundOp(opId)
                 }
             }
             ACTION_CANCEL_ALL -> {
@@ -148,9 +156,32 @@ class TransferService : Service() {
         startForegroundCompat(notification)
 
         serviceScope.launch {
+            transferRepository.backgroundOpCompletedEvents.collect { done ->
+                if (done.completed <= 0) return@collect
+                val summaryText = when (done.kind) {
+                    TransferRepository.BackgroundOpKind.MOVE ->
+                        if (done.completed == 1) getString(R.string.bg_op_move_completed_single)
+                        else getString(R.string.bg_op_move_completed_count, done.completed)
+                    TransferRepository.BackgroundOpKind.COPY ->
+                        if (done.completed == 1) getString(R.string.bg_op_copy_completed_single)
+                        else getString(R.string.bg_op_copy_completed_count, done.completed)
+                    TransferRepository.BackgroundOpKind.VAULT_MOVE ->
+                        if (done.completed == 1) getString(R.string.bg_op_vault_move_completed_single)
+                        else getString(R.string.bg_op_vault_move_completed_count, done.completed)
+                }
+                notificationManager.notify(COMPLETED_NOTIFICATION_ID, createCompletedSummaryNotification(summaryText))
+                summaryShown = true
+            }
+        }
+
+        serviceScope.launch {
             delay(400)
-            kotlinx.coroutines.flow.combine(transferRepository.transfers, transferRepository.keepAlive) { t, k -> t to k }
-                .collectLatest { (transfers, holds) ->
+            kotlinx.coroutines.flow.combine(
+                transferRepository.transfers,
+                transferRepository.keepAlive,
+                transferRepository.backgroundOps
+            ) { t, k, bg -> Triple(t, k, bg) }
+                .collectLatest { (transfers, holds, bgOps) ->
                 if (isStopping) return@collectLatest
                 val allValues = transfers.values.toList()
                 val transferring = allValues.filter {
@@ -161,6 +192,65 @@ class TransferService : Service() {
                         !it.status.startsWith("Failed")
                 }
                 val completed = allValues.filter { it.status == TransferRepository.Status.COMPLETED }
+
+                if (transferring.isEmpty() && bgOps.isNotEmpty()) {
+                    sawActiveEver = true
+                    sawActiveSinceStart = true
+                    if (summaryShown) {
+                        summaryShown = false
+                        notificationManager.cancel(COMPLETED_NOTIFICATION_ID)
+                    }
+                    val opsList = bgOps.values.sortedBy { it.startedAtMs }
+                    val primary = opsList.first()
+                    val totalItems = opsList.sumOf { it.total.coerceAtLeast(1) }
+                    val doneItems = opsList.sumOf { it.completed.coerceIn(0, it.total.coerceAtLeast(0)) }
+                    val progress = if (totalItems > 0) (doneItems.toFloat() / totalItems.toFloat()).coerceIn(0f, 1f) else 0f
+                    val pct = (progress * 100f).roundToInt().coerceIn(0, 100)
+                    val waitingNet = opsList.any { it.waitingForNetwork }
+                    val floodSec = opsList.maxOfOrNull { it.waitingFloodSec } ?: 0
+
+                    // Privacy rule: Vault notifications NEVER expose file or folder names.
+                    val baseText = when (primary.kind) {
+                        TransferRepository.BackgroundOpKind.MOVE ->
+                            getString(R.string.bg_op_moving_notif, doneItems, totalItems, pct)
+                        TransferRepository.BackgroundOpKind.COPY ->
+                            getString(R.string.bg_op_copying_notif, doneItems, totalItems, pct)
+                        TransferRepository.BackgroundOpKind.VAULT_MOVE ->
+                            getString(R.string.bg_op_vault_moving_notif, doneItems, totalItems, pct)
+                    }
+                    val notifContent = when {
+                        waitingNet -> "$baseText · ${getString(R.string.bg_op_waiting_network)}"
+                        floodSec > 0 -> "$baseText · ${getString(R.string.bg_op_waiting_flood, floodSec)}"
+                        else -> baseText
+                    }
+                    val cancelOpId = if (opsList.size == 1) primary.opId else null
+                    val notifKey = "bg|$notifContent|$pct|${cancelOpId.orEmpty()}|${opsList.size}"
+                    if (notifKey == lastNotifKey) {
+                        return@collectLatest
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    val elapsed = nowMs - lastNotifPostedAtMs
+                    if (lastNotifKey != null && elapsed < NOTIF_MIN_INTERVAL_MS) {
+                        delay(NOTIF_MIN_INTERVAL_MS - elapsed)
+                        if (isStopping) return@collectLatest
+                    }
+                    val bgNotif = createNotification(
+                        content = notifContent,
+                        progress = progress,
+                        ongoing = true,
+                        uniqueId = null,
+                        isMulti = cancelOpId == null,
+                        indeterminate = totalItems <= 0,
+                        backgroundOpId = cancelOpId
+                    )
+                    if (!isStopping) {
+                        lastForegroundNotification = bgNotif
+                        lastNotifKey = notifKey
+                        lastNotifPostedAtMs = System.currentTimeMillis()
+                        notificationManager.notify(NOTIFICATION_ID, bgNotif)
+                    }
+                    return@collectLatest
+                }
 
                 if (transferring.isEmpty() && holds.isNotEmpty()) {
                     // A big upload is between two parts (or waiting to continue): never stop here,
@@ -361,7 +451,8 @@ class TransferService : Service() {
         ongoing: Boolean,
         uniqueId: String? = null,
         isMulti: Boolean = false,
-        indeterminate: Boolean = false
+        indeterminate: Boolean = false,
+        backgroundOpId: String? = null
     ): android.app.Notification {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
@@ -382,7 +473,19 @@ class TransferService : Service() {
             )
 
         if (ongoing) {
-            if (uniqueId != null) {
+            if (backgroundOpId != null) {
+                val cancelOpIntent = Intent(this, TransferService::class.java).apply {
+                    action = ACTION_CANCEL_BACKGROUND_OP
+                    putExtra(EXTRA_OP_ID, backgroundOpId)
+                }
+                val pendingCancelOp = PendingIntent.getService(
+                    this,
+                    backgroundOpId.hashCode(),
+                    cancelOpIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.cancel), pendingCancelOp)
+            } else if (uniqueId != null) {
                 val cancelIntent = Intent(this, TransferService::class.java).apply {
                     action = ACTION_CANCEL_TRANSFER
                     putExtra(EXTRA_UNIQUE_ID, uniqueId)

@@ -281,6 +281,7 @@ fun HomeScreen(
         incomingUploadsFlow = viewModel.folderIncomingUploads,
         allFolders = allFolders,
         activeTransfers = viewModel.activeTransfers,
+        activeBackgroundOps = viewModel.activeBackgroundOps,
         totalStorageUsed = totalStorageUsed,
         userProfile = userProfile,
         searchQuery = searchQuery,
@@ -342,6 +343,7 @@ fun HomeScreen(
         onRenameItem = viewModel::renameItem,
         onSetFolderColor = viewModel::setFolderColor,
         onCancelTransfer = viewModel::cancelTransfer,
+        onCancelBackgroundOp = viewModel::cancelBackgroundOp,
         onCreateCloudBackup = viewModel::createManualCloudBackup,
         onGetInviteLink = viewModel::getFolderInviteLink,
         onGetMembers = viewModel::getFolderMembers,
@@ -358,6 +360,7 @@ fun HomeContent(
     incomingUploadsFlow: StateFlow<List<HomeIncomingUpload>>? = null,
     allFolders: List<DriveItem.Folder> = emptyList(),
     activeTransfers: StateFlow<List<TransferInfo>>? = null,
+    activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>>? = null,
     totalStorageUsed: Long,
     userProfile: TelegramUserProfile? = null,
     searchQuery: String,
@@ -426,6 +429,7 @@ fun HomeContent(
     onRenameItem: (DriveItem, String) -> Unit,
     onSetFolderColor: (DriveItem.Folder, String?) -> Unit = { _, _ -> },
     onCancelTransfer: (String) -> Unit = {},
+    onCancelBackgroundOp: (String) -> Unit = {},
     onCreateCloudBackup: () -> Unit = {},
     onGetInviteLink: (Long, (String?) -> Unit) -> Unit,
     onGetMembers: (Long, (List<TdApi.User>) -> Unit) -> Unit,
@@ -2573,6 +2577,7 @@ fun HomeContent(
                     }
 
                     HomeTransferBanner(activeTransfers, onNavigateToTransfers, onCancelTransfer)
+                    HomeBackgroundOpsBanner(activeBackgroundOps, onCancelBackgroundOp)
 
                     // Contextual Section Banner for Trash, Recent, or Offline
                     if (currentSection == HomeSection.TRASH) {
@@ -3103,6 +3108,105 @@ private fun HomeTransferBanner(
                         color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeBackgroundOpsBanner(
+    opsFlow: StateFlow<List<TransferRepository.BackgroundOpProgress>>?,
+    onCancelOp: (String) -> Unit
+) {
+    val activeOps = opsFlow?.collectAsState()?.value.orEmpty()
+    AnimatedVisibility(
+        visible = activeOps.isNotEmpty(),
+        enter = fadeIn() + slideInVertically(),
+        exit = fadeOut() + slideOutVertically()
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            activeOps.forEach { op ->
+                val pct = (op.progressFraction * 100f).toInt().coerceIn(0, 100)
+                val title = when (op.kind) {
+                    TransferRepository.BackgroundOpKind.COPY ->
+                        stringResource(R.string.bg_op_copying_banner_title, op.completed, op.total, pct)
+                    else ->
+                        stringResource(R.string.bg_op_moving_banner_title, op.completed, op.total, pct)
+                }
+                val subtitle = when {
+                    op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
+                    op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
+                    op.destLabel.isNotBlank() -> stringResource(R.string.bg_op_to_folder_subtitle, op.destLabel)
+                    else -> stringResource(R.string.bg_op_background_subtitle)
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.88f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("home_bg_op_banner")
+                ) {
+                    Column(modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 10.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = if (op.kind == TransferRepository.BackgroundOpKind.COPY) {
+                                    Icons.Default.ContentCopy
+                                } else {
+                                    Icons.AutoMirrored.Filled.DriveFileMove
+                                },
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onCancelOp(op.opId) },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("home_bg_op_cancel_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = stringResource(R.string.bg_op_cancel_cd),
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { op.progressFraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = 8.dp)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    }
                 }
             }
         }

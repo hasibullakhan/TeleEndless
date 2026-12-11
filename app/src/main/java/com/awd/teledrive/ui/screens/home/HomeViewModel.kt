@@ -136,6 +136,23 @@ class HomeViewModel @Inject constructor(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>> = combine(
+        transferRepository.backgroundOps,
+        authRepository.activeSlotId
+    ) { ops, rawSlot ->
+        val activeSlot = rawSlot.ifBlank { "default" }
+        ops.values
+            .filter {
+                it.slot.ifBlank { "default" } == activeSlot &&
+                    (it.kind == TransferRepository.BackgroundOpKind.MOVE ||
+                        it.kind == TransferRepository.BackgroundOpKind.COPY)
+            }
+            .sortedBy { it.startedAtMs }
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val suggestedFiles: StateFlow<List<DriveItem.File>> = driveRepository.getRecentFilesFlow()
         .map { files ->
             files.sortedWith(
@@ -689,6 +706,10 @@ class HomeViewModel @Inject constructor(
         onComplete: (Int) -> Unit = {}
     ) {
         driveRepository.moveOrCopyItems(itemsToProcess, destination, isCopy, onComplete)
+    }
+
+    fun cancelBackgroundOp(opId: String) {
+        transferRepository.cancelBackgroundOp(opId)
     }
 
     fun createFolderForPicker(

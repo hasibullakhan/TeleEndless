@@ -104,6 +104,57 @@ class TransferRepository @Inject constructor(
         _keepAlive.value = _keepAlive.value - key
     }
 
+    enum class BackgroundOpKind { MOVE, COPY, VAULT_MOVE }
+
+    data class BackgroundOpProgress(
+        val opId: String,
+        val slot: String,
+        val kind: BackgroundOpKind,
+        val destLabel: String = "",
+        val completed: Int,
+        val total: Int,
+        val waitingForNetwork: Boolean = false,
+        val waitingFloodSec: Int = 0,
+        val startedAtMs: Long = System.currentTimeMillis()
+    ) {
+        val progressFraction: Float
+            get() = if (total > 0) (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    }
+
+    data class BackgroundOpCompletion(
+        val opId: String,
+        val kind: BackgroundOpKind,
+        val completed: Int,
+        val skipped: Int = 0
+    )
+
+    private val _backgroundOps = MutableStateFlow<Map<String, BackgroundOpProgress>>(emptyMap())
+    val backgroundOps: StateFlow<Map<String, BackgroundOpProgress>> = _backgroundOps.asStateFlow()
+
+    private val _cancelBackgroundOpEvents = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val cancelBackgroundOpEvents: kotlinx.coroutines.flow.SharedFlow<String> = _cancelBackgroundOpEvents.asSharedFlow()
+
+    private val _backgroundOpCompletedEvents = kotlinx.coroutines.flow.MutableSharedFlow<BackgroundOpCompletion>(extraBufferCapacity = 16)
+    val backgroundOpCompletedEvents: kotlinx.coroutines.flow.SharedFlow<BackgroundOpCompletion> = _backgroundOpCompletedEvents.asSharedFlow()
+
+    fun updateBackgroundOp(op: BackgroundOpProgress) {
+        _backgroundOps.value = _backgroundOps.value + (op.opId to op)
+    }
+
+    fun removeBackgroundOp(opId: String) {
+        if (_backgroundOps.value.containsKey(opId)) {
+            _backgroundOps.value = _backgroundOps.value - opId
+        }
+    }
+
+    fun cancelBackgroundOp(opId: String) {
+        _cancelBackgroundOpEvents.tryEmit(opId)
+    }
+
+    fun emitBackgroundOpCompleted(completion: BackgroundOpCompletion) {
+        _backgroundOpCompletedEvents.tryEmit(completion)
+    }
+
     /** True when "cancel all" was pressed after [sinceMs]. */
     fun cancelAllPressedSince(sinceMs: Long): Boolean = cancelAllAt >= sinceMs
 

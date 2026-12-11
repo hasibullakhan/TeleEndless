@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.0 (2026-12-11)
+
+**Fast, background-capable & crash-resumable Move and Copy (Home & Vault)**
+- **Move & Copy now survive app kills, background switching, and network drops:** Starting a large Move or Copy batch (100–500+ files) now saves a durable per-item journal on disk and runs in the background foreground service (`TransferService`). If TeleEndless is closed, swiped away, or loses internet mid-way, remaining items automatically resume from where they left off when you reopen the app or reconnect—with zero lost files and crash-deduplication to prevent duplicate copies.
+- **Much faster Move & Copy with Telegram rate-limit protection:** Moving files between Home folders in the same chat updates your folders locally in a single batched transaction so files appear in the destination immediately, then syncs Telegram captions in parallel (5 workers). Copying files and moving across channels now run with a 4-worker parallel pipeline, chunked confirmed deletions (sources are never deleted until Telegram confirms the destination copy), and shared adaptive `FLOOD_WAIT` backoff so rate limits pause and resume cleanly instead of dropping files.
+- **Fast, zero-knowledge resumable Vault Move:** Vault moves pre-seal encrypted captions while unlocked, update your Vault folders immediately, and sync Telegram captions in parallel (5 workers) with automatic post-kill and post-lock resumption—without ever storing plaintext filenames or Vault keys on disk or showing Vault names in notifications.
+- **Live progress & Cancel in both notifications and banners:** Both the background notification and Home/Vault progress banners now show live `X/Y · %` progress, network/Telegram wait status, a Cancel button, and a completion notification when finished.
+
 ## 3.16.4 (2026-12-11)
 
 **Zero-byte file uploads, real Offline Mode folders, smoother large uploads & all 3.16 improvements**

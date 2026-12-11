@@ -677,4 +677,22 @@
     <string name="offline_empty_subtitle">যেকোনো ফাইল বা ফোল্ডারের ৩-ডট মেনুতে ট্যাপ করে \"Make available offline\" দিন</string>
     <string name="offline_folder_empty_title">এই ফোল্ডারে এখনও কোনো অফলাইন ফাইল নেই</string>
     <string name="offline_folder_empty_subtitle">ফাইলগুলো অফলাইনে ডাউনলোড শেষ হলেই এখানে দেখাবে</string>
+
+    <!-- Resumable background Move & Copy (3.17.0) -->
+    <string name="bg_op_moving_notif">মুভ হচ্ছে %1$d/%2$d (%3$d%%)</string>
+    <string name="bg_op_copying_notif">কপি হচ্ছে %1$d/%2$d (%3$d%%)</string>
+    <string name="bg_op_vault_moving_notif">ভল্ট: মুভ হচ্ছে %1$d/%2$d (%3$d%%)</string>
+    <string name="bg_op_waiting_network">ইন্টারনেটের অপেক্ষায়…</string>
+    <string name="bg_op_waiting_flood">Telegram-এর জন্য %1$d সেকেন্ড অপেক্ষা…</string>
+    <string name="bg_op_move_completed_single">১টি আইটেম মুভ হয়েছে</string>
+    <string name="bg_op_move_completed_count">%1$dটি আইটেম মুভ হয়েছে</string>
+    <string name="bg_op_copy_completed_single">১টি আইটেম কপি হয়েছে</string>
+    <string name="bg_op_copy_completed_count">%1$dটি আইটেম কপি হয়েছে</string>
+    <string name="bg_op_vault_move_completed_single">ভল্ট: ১টি আইটেম মুভ হয়েছে</string>
+    <string name="bg_op_vault_move_completed_count">ভল্ট: %1$dটি আইটেম মুভ হয়েছে</string>
+    <string name="bg_op_moving_banner_title">মুভ হচ্ছে %1$d/%2$d · %3$d%%</string>
+    <string name="bg_op_copying_banner_title">কপি হচ্ছে %1$d/%2$d · %3$d%%</string>
+    <string name="bg_op_to_folder_subtitle">%1$s-এ যাচ্ছে · ব্যাকগ্রাউন্ডে চলবে</string>
+    <string name="bg_op_background_subtitle">ব্যাকগ্রাউন্ডে নিরাপদে চলছে</string>
+    <string name="bg_op_cancel_cd">কাজটি বাতিল করুন</string>
 </resources>

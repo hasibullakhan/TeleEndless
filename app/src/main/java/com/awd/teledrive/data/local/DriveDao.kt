@@ -235,6 +235,16 @@ interface DriveDao {
     @Query("UPDATE drive_items SET virtualParentId = :virtualFolderId WHERE id = :messageId AND parentChatId = :chatId")
     suspend fun updateVirtualParentInChat(messageId: Long, chatId: Long, virtualFolderId: String)
 
+    @Query("UPDATE drive_items SET virtualParentId = :virtualFolderId WHERE parentChatId = :chatId AND id IN (:ids)")
+    suspend fun updateVirtualParentByIdsInChat(chatId: Long, ids: List<Long>, virtualFolderId: String)
+
+    @Transaction
+    suspend fun batchUpdateVirtualParentInChat(chatId: Long, ids: List<Long>, virtualFolderId: String) {
+        ids.distinct().chunked(500).forEach { chunk ->
+            updateVirtualParentByIdsInChat(chatId, chunk, virtualFolderId)
+        }
+    }
+
     @Query("UPDATE drive_items SET name = :newName WHERE id = :id AND parentChatId = :parentChatId")
     suspend fun renameItem(id: Long, parentChatId: Long, newName: String)
 

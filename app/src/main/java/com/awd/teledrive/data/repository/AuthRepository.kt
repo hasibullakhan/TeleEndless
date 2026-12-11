@@ -625,6 +625,9 @@ class AuthRepository @Inject constructor(
             val splitStore = SplitUploadStore(File(context.noBackupFilesDir, "split_jobs"))
             splitStore.loadAll().filter { it.slot.ifBlank { "default" } == clean }.forEach { splitStore.delete(it.groupId) }
         } catch (_: Exception) {}
+        try {
+            MoveCopyJobStore(File(context.noBackupFilesDir, "move_copy_jobs")).deleteForSlot(clean)
+        } catch (_: Exception) {}
         try { File(context.noBackupFilesDir, "drive_key_tmp").deleteRecursively() } catch (_: Exception) {}
         try { File(context.filesDir, "offline_files/$clean").deleteRecursively() } catch (_: Exception) {}
         if (_savedAccounts.value.none { it.slotId != clean }) {
