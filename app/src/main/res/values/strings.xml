@@ -670,4 +670,5 @@
     <string name="uploading_parallel_banner">Uploading %1$d files</string>
     <string name="uploading_parallel_queued_banner">Uploading %1$d files · %2$d waiting</string>
     <string name="uploading_parallel_notif">Uploading %1$d of %2$d (%3$d running)</string>
+    <string name="folder_creating_wait">Setting up folder, please wait…</string>
 </resources>

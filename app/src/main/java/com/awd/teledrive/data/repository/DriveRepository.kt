@@ -31,6 +31,7 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -165,6 +167,16 @@ class DriveRepository @Inject constructor(
     private val activeSyncDownloadFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     // Files the user opened, downloaded, synced or kept offline. Sharp grid previews never delete these.
     private val userRequestedFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    private val _optimisticFolders = MutableStateFlow<List<OptimisticHomeFolder>>(emptyList())
+    val optimisticFolders: StateFlow<List<OptimisticHomeFolder>> = _optimisticFolders.asStateFlow()
+
+    fun onRealFoldersObserved(slot: String, realFolders: List<DriveItem.Folder>) {
+        if (_optimisticFolders.value.isEmpty() || realFolders.isEmpty()) return
+        _optimisticFolders.update { current ->
+            OptimisticHomeFolderMerger.pruneConfirmed(current, slot, realFolders)
+        }
+    }
 
     fun isUserRequestedFile(fileId: Int): Boolean = fileId in userRequestedFileIds
 
@@ -1422,38 +1434,78 @@ class DriveRepository @Inject constructor(
     }
 
     fun createVirtualFolder(name: String, parentId: String = "0", isSecure: Boolean = false) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
         val id = "vf_${System.nanoTime()}"
-        val nowSec = System.currentTimeMillis() / 1000
-        val folder = VirtualFolder(id, name, parentId, nowSec, "virtual_folder", isSecure, updatedAt = nowSec)
-        val entity = synchronized(manifestLock) {
-            val updatedFolders = currentManifest.virtualFolders.toMutableMap()
-            updatedFolders[id] = folder
-            currentManifest = currentManifest.copy(virtualFolders = updatedFolders, updatedAt = nowSec)
-            saveLocalManifest()
-            buildVirtualFolderEntity(folder)
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000
+        val folder = VirtualFolder(id, trimmed, parentId, nowSec, "virtual_folder", isSecure, updatedAt = nowSec)
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val targetChat = resolveTargetChatForVirtualParent(parentId)
+        val finalVirtualParentId = if (
+            parentId.startsWith("vf_") &&
+            !currentManifest.deletedFolderIds.containsKey(parentId)
+        ) {
+            parentId
+        } else {
+            "0"
         }
-        // Insert just the new folder row immediately so it appears on the next frame without scanning all DB items.
-        scope.launch {
-            driveDao.insertItems(listOf(entity))
+        val deterministicId = id.replace("vf_", "").filter { it.isDigit() }.toLongOrNull()
+            ?: (id.hashCode().toLong() and 0x7FFFFFFFFFFFFFFFL)
+
+        // Show immediately on the very next frame — zero wait for manifestLock, Room, or Telegram.
+        if (!isSecure) {
+            val optimistic = OptimisticHomeFolder(
+                tempKey = id,
+                slot = slot,
+                targetChatId = targetChat,
+                targetVirtualParentId = finalVirtualParentId,
+                folder = DriveItem.Folder(
+                    id = deterministicId,
+                    parentChatId = targetChat,
+                    name = trimmed,
+                    telegramChatId = 0L,
+                    isStarred = false,
+                    isVirtual = true,
+                    virtualId = id,
+                    virtualParentId = finalVirtualParentId,
+                    isSecure = false,
+                    createdAt = nowMs,
+                    isCreating = false
+                )
+            )
+            _optimisticFolders.update { it + optimistic }
         }
 
-        // Send distributed metadata message and track its ID
-        if (savedMessagesChatId != 0L) {
-            val metaJson = json.encodeToString(folder)
-            val text = "$VFOLDER_META_PREFIX\n\n$metaJson"
-            telegramClient.send(TdApi.SendMessage(savedMessagesChatId, null, null, null, null, TdApi.InputMessageText(TdApi.FormattedText(text, emptyArray()), null, true))) { result ->
-                if (result is TdApi.Message) {
-                    synchronized(manifestLock) {
-                        val updatedMetaIds = currentManifest.folderMetadataIds.toMutableMap()
-                        updatedMetaIds[id] = result.id
-                        currentManifest = currentManifest.copy(folderMetadataIds = updatedMetaIds)
-                        saveLocalManifest()
-                        saveCloudManifest() // Save manifest after we have the message ID
+        // Persist manifest, Room row, and Telegram sync off the main thread.
+        scope.launch {
+            val entity = synchronized(manifestLock) {
+                val updatedFolders = currentManifest.virtualFolders.toMutableMap()
+                updatedFolders[id] = folder
+                currentManifest = currentManifest.copy(virtualFolders = updatedFolders, updatedAt = nowSec)
+                saveLocalManifest()
+                buildVirtualFolderEntity(folder)
+            }
+            driveDao.insertItems(listOf(entity))
+
+            // Send distributed metadata message and track its ID
+            if (savedMessagesChatId != 0L) {
+                val metaJson = json.encodeToString(folder)
+                val text = "$VFOLDER_META_PREFIX\n\n$metaJson"
+                telegramClient.send(TdApi.SendMessage(savedMessagesChatId, null, null, null, null, TdApi.InputMessageText(TdApi.FormattedText(text, emptyArray()), null, true))) { result ->
+                    if (result is TdApi.Message) {
+                        synchronized(manifestLock) {
+                            val updatedMetaIds = currentManifest.folderMetadataIds.toMutableMap()
+                            updatedMetaIds[id] = result.id
+                            currentManifest = currentManifest.copy(folderMetadataIds = updatedMetaIds)
+                            saveLocalManifest()
+                            saveCloudManifest() // Save manifest after we have the message ID
+                        }
                     }
                 }
+            } else {
+                saveCloudManifest()
             }
-        } else {
-            saveCloudManifest()
         }
     }
 
@@ -2865,26 +2917,71 @@ class DriveRepository @Inject constructor(
     fun createFolder(name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val nowMs = System.currentTimeMillis()
+        val tempId = -(System.nanoTime() and 0x3FFF_FFFF_FFFFL).coerceAtLeast(1L)
+        val tempKey = "pending_ch_$tempId"
+
+        // Show immediately on Home root while Telegram creates the channel in the background.
+        val optimistic = OptimisticHomeFolder(
+            tempKey = tempKey,
+            slot = slot,
+            targetChatId = savedMessagesChatId,
+            targetVirtualParentId = "0",
+            folder = DriveItem.Folder(
+                id = tempId,
+                parentChatId = savedMessagesChatId,
+                name = trimmed,
+                telegramChatId = tempId,
+                isStarred = false,
+                isVirtual = false,
+                virtualId = null,
+                virtualParentId = "0",
+                isSecure = false,
+                createdAt = nowMs,
+                isCreating = true
+            )
+        )
+        _optimisticFolders.update { it + optimistic }
+
         telegramClient.send(TdApi.CreateNewSupergroupChat(trimmed, false, true, DRIVE_FOLDER_DESCRIPTION, null, 0, false)) { result ->
             if (result is TdApi.Chat) {
+                val finalName = result.title.ifBlank { trimmed }
+                _optimisticFolders.update { list ->
+                    list.map { item ->
+                        if (item.tempKey == tempKey) {
+                            item.copy(
+                                confirmedChatId = result.id,
+                                folder = item.folder.copy(
+                                    id = result.id,
+                                    telegramChatId = result.id,
+                                    name = finalName,
+                                    isCreating = false
+                                )
+                            )
+                        } else item
+                    }
+                }
                 scope.launch {
                     driveDao.insertItems(
                         listOf(
                             DriveItemEntity(
                                 id = result.id,
-                                name = result.title.ifBlank { trimmed },
+                                name = finalName,
                                 size = 0,
                                 mimeType = "folder",
                                 telegramFileId = 0,
                                 parentChatId = savedMessagesChatId,
                                 isFolder = true,
                                 isStarred = false,
-                                createdAt = System.currentTimeMillis(),
+                                createdAt = nowMs,
                                 isSecure = false
                             )
                         )
                     )
                 }
+            } else {
+                _optimisticFolders.update { list -> list.filterNot { it.tempKey == tempKey } }
             }
         }
     }
@@ -7020,9 +7117,13 @@ class DriveRepository @Inject constructor(
 
     fun isChatSecure(chatId: Long): Boolean = currentManifest.secureFolderChatIds.contains(chatId)
     fun isVirtualFolderSecure(virtualId: String): Boolean = currentManifest.virtualFolders[virtualId]?.isSecure == true
-    fun getVirtualFolderName(virtualId: String): String? = currentManifest.virtualFolders[virtualId]?.name
+    fun getVirtualFolderName(virtualId: String): String? =
+        currentManifest.virtualFolders[virtualId]?.name
+            ?: _optimisticFolders.value.firstOrNull { it.folder.virtualId == virtualId }?.folder?.name
     fun getParentVirtualId(virtualId: String): String {
-        val pid = currentManifest.virtualFolders[virtualId]?.parentId ?: "0"
+        val pid = currentManifest.virtualFolders[virtualId]?.parentId
+            ?: _optimisticFolders.value.firstOrNull { it.folder.virtualId == virtualId }?.targetVirtualParentId
+            ?: "0"
         return if (pid.startsWith("vf_") && !currentManifest.deletedFolderIds.containsKey(pid)) pid else "0"
     }
     fun getSavedMessagesChatId(): Long = savedMessagesChatId

@@ -207,11 +207,18 @@ import com.awd.teledrive.ui.screens.auth.TeleNestWelcomeSplashScreen
 import com.awd.teledrive.ui.theme.TeledriveTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.io.FileOutputStream
@@ -503,66 +510,59 @@ fun HomeContent(
     val transferState = activeTransfers?.collectAsState()
     val activeTransferCount by remember(transferState) { derivedStateOf { transferState?.value?.size ?: 0 } }
 
-    // Reads lightweight URI metadata only (no byte copy yet) so the confirmation dialog opens
-    // immediately; actual staging runs in the background while in-folder placeholders show progress.
+    // Reads lightweight URI metadata in a single ContentResolver query (bounded parallelism,
+    // no byte copy / EXIF / video header decode) while immediately showing a Preparing progress
+    // indicator so large multi-file selections never leave the screen blank.
     fun preparePickedFiles(uris: List<android.net.Uri>, encrypt: Boolean, shared: Boolean = false) {
         if (uris.isEmpty() || preparationJob?.isActive == true) return
+        val total = uris.size
+        preparationProgress = 0 to total
         preparationJob = scope.launch {
             val resolved = mutableListOf<PendingUploadSource>()
             try {
                 withContext(Dispatchers.IO) {
-                    val rawPicked = mutableListOf<Triple<android.net.Uri, Triple<String, Long, String>, Long?>>()
-                    uris.forEach { uri ->
-                        ensureActive()
-                        try {
-                            val name = File(FileUtils.resolveUriFileName(context, uri)).name
-                                .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "File"
-                            var size = -1L
-                            runCatching {
-                                context.contentResolver.query(
-                                    uri,
-                                    arrayOf(OpenableColumns.SIZE),
-                                    null,
-                                    null,
-                                    null
-                                )?.use { cursor ->
-                                    if (cursor.moveToFirst()) {
-                                        val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                                        if (idx >= 0 && !cursor.isNull(idx)) size = cursor.getLong(idx)
+                    val gate = Semaphore(6)
+                    val completed = AtomicInteger(0)
+                    val lastUiUpdateMs = AtomicLong(0L)
+                    val rawPicked = coroutineScope {
+                        uris.map { uri ->
+                            async {
+                                gate.withPermit {
+                                    ensureActive()
+                                    val result = try {
+                                        val meta = com.awd.teledrive.core.utils.FileTimestampResolver.inspectUriFast(context, uri)
+                                        uri to meta
+                                    } catch (error: kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    } catch (_: Exception) {
+                                        null
                                     }
+                                    val done = completed.incrementAndGet()
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    val prev = lastUiUpdateMs.get()
+                                    if (done == total || (now - prev >= 40L && lastUiUpdateMs.compareAndSet(prev, now))) {
+                                        launch(Dispatchers.Main) {
+                                            if (preparationProgress != null) {
+                                                preparationProgress = done to total
+                                            }
+                                        }
+                                    }
+                                    result
                                 }
                             }
-                            if (size < 0L) {
-                                size = runCatching {
-                                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
-                                }.getOrNull() ?: -1L
-                            }
-                            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
-                                ?.takeIf { it.isNotBlank() && it != "*/*" }
-                                ?: FileUtils.getMimeType(name)
-                            val candidateTs = com.awd.teledrive.core.utils.FileTimestampResolver.extractFromUri(
-                                context = context,
-                                uri = uri,
-                                displayName = name,
-                                mimeType = mime
-                            )
-                            rawPicked.add(Triple(uri, Triple(name, size.coerceAtLeast(0L), mime), candidateTs))
-                        } catch (error: kotlinx.coroutines.CancellationException) {
-                            throw error
-                        } catch (_: Exception) {
-                        }
+                        }.awaitAll().filterNotNull()
                     }
                     val resolvedTimestamps = com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(
-                        candidates = rawPicked.map { it.third },
+                        candidates = rawPicked.map { it.second.timestampMillis },
                         batchBaseMs = System.currentTimeMillis()
                     )
-                    rawPicked.forEachIndexed { idx, (uri, meta, _) ->
+                    rawPicked.forEachIndexed { idx, (uri, meta) ->
                         resolved.add(
                             PendingUploadSource.FromUri(
                                 uri = uri,
-                                displayName = meta.first,
-                                sizeBytes = meta.second,
-                                mimeType = meta.third,
+                                displayName = meta.displayName,
+                                sizeBytes = meta.sizeBytes,
+                                mimeType = meta.mimeType,
                                 originalTimestampMillis = resolvedTimestamps[idx]
                             )
                         )
@@ -585,6 +585,7 @@ fun HomeContent(
                 }
             } finally {
                 preparationProgress = null
+                preparationJob = null
             }
         }
     }
@@ -1248,18 +1249,32 @@ fun HomeContent(
     preparationProgress?.let { (prepared, total) ->
         AlertDialog(
             onDismissRequest = { preparationJob?.cancel() },
+            properties = androidx.compose.ui.window.DialogProperties(
+                dismissOnBackPress = true,
+                dismissOnClickOutside = false
+            ),
+            modifier = Modifier.testTag("upload_preparing_dialog"),
             title = { Text(stringResource(R.string.preparing_file)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.upload_preparing_count, prepared, total))
-                    LinearProgressIndicator(
-                        progress = { prepared.toFloat() / total },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (prepared <= 0 || total <= 0) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { (prepared.toFloat() / total.coerceAtLeast(1)).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { preparationJob?.cancel() }) { Text(stringResource(R.string.cancel)) }
+                TextButton(
+                    onClick = { preparationJob?.cancel() },
+                    modifier = Modifier.testTag("upload_preparing_cancel_button")
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
             }
         )
     }
@@ -2678,7 +2693,21 @@ fun HomeContent(
                                 activeMenuDriveItem = item
                             } else {
                                 if (item is DriveItem.File) onNavigateToPreview(item)
-                                else if (item is DriveItem.Folder) navigateToFolderWithState(if (item.isVirtual) currentFolderId else item.telegramChatId, item.virtualId, item.name)
+                                else if (item is DriveItem.Folder) {
+                                    if (item.isCreating && !item.isVirtual) {
+                                        Toast.makeText(
+                                            context,
+                                            context.getString(R.string.folder_creating_wait),
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        navigateToFolderWithState(
+                                            if (item.isVirtual) currentFolderId else item.telegramChatId,
+                                            item.virtualId,
+                                            item.name
+                                        )
+                                    }
+                                }
                             }
                         }
 

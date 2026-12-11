@@ -170,8 +170,30 @@ class HomeViewModel @Inject constructor(
         val ascending = arr[5] as Boolean
         val filter = arr[6] as FilterType
 
+        val activeSlot = authRepository.activeSlotId.value.ifBlank { "default" }
+        val savedChatId = arr[7] as Long
+
         val baseFlow = when (section) {
-            HomeSection.HOME -> driveRepository.getItems(folderId, virtualId, query)
+            HomeSection.HOME -> combine(
+                driveRepository.getItems(folderId, virtualId, query),
+                driveRepository.optimisticFolders,
+                authRepository.activeSlotId
+            ) { realItems, optimistic, slot ->
+                val resolvedSlot = slot.ifBlank { activeSlot }
+                val realFolders = realItems.filterIsInstance<DriveItem.Folder>()
+                if (realFolders.isNotEmpty() && optimistic.isNotEmpty()) {
+                    driveRepository.onRealFoldersObserved(resolvedSlot, realFolders)
+                }
+                com.awd.teledrive.data.repository.OptimisticHomeFolderMerger.merge(
+                    realItems = realItems,
+                    optimistic = optimistic,
+                    activeSlot = resolvedSlot,
+                    currentFolderId = folderId,
+                    currentVirtualFolderId = virtualId,
+                    savedMessagesChatId = savedChatId,
+                    searchQuery = query
+                )
+            }
             HomeSection.RECENT -> driveRepository.getRecentFilesFlow().map { list ->
                 if (query.isBlank()) list else list.filter { it.name.contains(query, ignoreCase = true) }
             }

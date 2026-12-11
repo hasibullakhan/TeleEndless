@@ -146,6 +146,107 @@ object FileTimestampResolver {
         }
     }
 
+    data class FastUriMeta(
+        val displayName: String,
+        val sizeBytes: Long,
+        val mimeType: String,
+        val timestampMillis: Long?
+    )
+
+    /** Pure timestamp priority helper for [inspectUriFast] (unit-testable without Android Context). */
+    fun selectFastTimestamp(
+        dateTakenMillis: Long?,
+        fileName: String,
+        docLastModifiedMillis: Long?,
+        dateModifiedMillis: Long?,
+        zone: TimeZone = TimeZone.getDefault(),
+        nowMs: Long = System.currentTimeMillis()
+    ): Long? {
+        dateTakenMillis?.takeIf { isPlausible(it, nowMs) }?.let { return it }
+        parseFilenameTimestampMillis(fileName, zone, nowMs)?.let { return it }
+        docLastModifiedMillis?.takeIf { isPlausible(it, nowMs) }?.let { return it }
+        dateModifiedMillis?.takeIf { isPlausible(it, nowMs) }?.let { return it }
+        return null
+    }
+
+    /**
+     * Reads display name, file size, MIME type, and best fast phone timestamp in a single
+     * ContentResolver query (plus instant filename-date regex). Never opens streams, EXIF,
+     * or MediaMetadataRetriever so picking 100+ mixed photos/videos finishes quickly before
+     * the upload confirmation sheet opens.
+     */
+    fun inspectUriFast(context: Context, uri: Uri): FastUriMeta {
+        val nowMs = System.currentTimeMillis()
+        val zone = TimeZone.getDefault()
+        var displayName: String? = null
+        var size = -1L
+        var dateTaken: Long? = null
+        var docLastModified: Long? = null
+        var dateModified: Long? = null
+
+        runCatching {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use
+                fun readString(columnName: String): String? {
+                    val idx = cursor.getColumnIndex(columnName)
+                    if (idx < 0 || cursor.isNull(idx)) return null
+                    return runCatching { cursor.getString(idx) }.getOrNull()?.takeIf { it.isNotBlank() }
+                }
+                fun readLong(columnName: String): Long? {
+                    val idx = cursor.getColumnIndex(columnName)
+                    if (idx < 0 || cursor.isNull(idx)) return null
+                    return runCatching { cursor.getLong(idx) }.getOrNull()
+                }
+
+                displayName = readString(android.provider.OpenableColumns.DISPLAY_NAME)
+                size = readLong(android.provider.OpenableColumns.SIZE) ?: -1L
+                dateTaken = normalizeEpochToMillis(
+                    readLong(MediaStore.MediaColumns.DATE_TAKEN) ?: readLong("datetaken"),
+                    nowMs
+                )
+                docLastModified = normalizeEpochToMillis(
+                    readLong(DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+                    nowMs
+                )
+                dateModified = normalizeEpochToMillis(
+                    readLong(MediaStore.MediaColumns.DATE_MODIFIED),
+                    nowMs
+                )
+            }
+        }
+
+        val resolvedName = (displayName ?: FileUtils.resolveUriFileName(context, uri))
+            .let { File(it).name }
+            .takeUnless { it.isBlank() || it == "." || it == ".." }
+            ?: "File"
+
+        if (size < 0L) {
+            size = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+            }.getOrNull() ?: -1L
+        }
+
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            ?.takeIf { it.isNotBlank() && it != "*/*" }
+            ?: FileUtils.getMimeType(resolvedName)
+
+        val bestTs = selectFastTimestamp(
+            dateTakenMillis = dateTaken,
+            fileName = resolvedName,
+            docLastModifiedMillis = docLastModified,
+            dateModifiedMillis = dateModified,
+            zone = zone,
+            nowMs = nowMs
+        )
+
+        return FastUriMeta(
+            displayName = resolvedName,
+            sizeBytes = size.coerceAtLeast(0L),
+            mimeType = mime,
+            timestampMillis = bestTs
+        )
+    }
+
     /**
      * Extracts the best available phone timestamp from a content [uri] BEFORE any temp copy is made.
      * Returns null when no trustworthy date exists so [resolveBatchMillis] can fall back to selection order.

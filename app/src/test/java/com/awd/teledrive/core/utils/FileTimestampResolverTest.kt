@@ -53,4 +53,63 @@ class FileTimestampResolverTest {
         assertTrue((result[1] / 1000L) > (result[3] / 1000L))
         assertTrue((result[3] / 1000L) > (result[4] / 1000L))
     }
+
+    @Test
+    fun selectFastTimestamp_prioritizesDateTakenThenFilenameThenModified() {
+        val taken = 1_710_000_000_000L
+        val docMod = 1_720_000_000_000L
+        val mediaMod = 1_730_000_000_000L
+
+        // 1. DATE_TAKEN wins over filename and modified dates
+        assertEquals(
+            taken,
+            FileTimestampResolver.selectFastTimestamp(
+                dateTakenMillis = taken,
+                fileName = "IMG_20261209_143022.jpg",
+                docLastModifiedMillis = docMod,
+                dateModifiedMillis = mediaMod,
+                zone = utc,
+                nowMs = now2026
+            )
+        )
+
+        // 2. Filename capture timestamp wins over modified date when DATE_TAKEN is absent
+        val fromName = FileTimestampResolver.parseFilenameTimestampMillis("IMG_20261209_143022.jpg", utc, now2026)
+        assertEquals(
+            fromName,
+            FileTimestampResolver.selectFastTimestamp(
+                dateTakenMillis = null,
+                fileName = "IMG_20261209_143022.jpg",
+                docLastModifiedMillis = docMod,
+                dateModifiedMillis = mediaMod,
+                zone = utc,
+                nowMs = now2026
+            )
+        )
+
+        // 3. Document last_modified wins for undated documents (PDF/DOCX)
+        assertEquals(
+            docMod,
+            FileTimestampResolver.selectFastTimestamp(
+                dateTakenMillis = null,
+                fileName = "report.pdf",
+                docLastModifiedMillis = docMod,
+                dateModifiedMillis = mediaMod,
+                zone = utc,
+                nowMs = now2026
+            )
+        )
+
+        // 4. Returns null when nothing is plausible (so batch selection order fallback takes over)
+        assertNull(
+            FileTimestampResolver.selectFastTimestamp(
+                dateTakenMillis = 0L,
+                fileName = "random.bin",
+                docLastModifiedMillis = null,
+                dateModifiedMillis = now2026 + 7L * 24 * 3600 * 1000,
+                zone = utc,
+                nowMs = now2026
+            )
+        )
+    }
 }

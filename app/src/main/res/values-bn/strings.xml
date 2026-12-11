@@ -667,4 +667,5 @@
     <string name="uploading_parallel_banner">একসাথে %1$dটি ফাইল আপলোড হচ্ছে</string>
     <string name="uploading_parallel_queued_banner">%1$dটি আপলোড হচ্ছে · %2$dটি অপেক্ষায়</string>
     <string name="uploading_parallel_notif">%2$dটির মধ্যে %1$dটি আপলোড হচ্ছে (%3$dটি একসাথে)</string>
+    <string name="folder_creating_wait">ফোল্ডার তৈরি হচ্ছে, একটু অপেক্ষা করুন…</string>
 </resources>

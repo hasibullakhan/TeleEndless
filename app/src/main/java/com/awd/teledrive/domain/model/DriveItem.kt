@@ -39,7 +39,8 @@ sealed class DriveItem {
         val colorHex: String? = null,
         override val isTrashed: Boolean = false,
         override val trashedAt: Long? = null,
-        override val isOffline: Boolean = false
+        override val isOffline: Boolean = false,
+        val isCreating: Boolean = false
     ) : DriveItem()
 
     @Immutable

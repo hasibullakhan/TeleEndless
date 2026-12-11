@@ -210,6 +210,7 @@ private fun BrowserMain(
     val filter by viewModel.filter.collectAsState()
     val transfers by viewModel.transfers.collectAsState()
     val syncing by viewModel.syncing.collectAsState()
+    val preparingUploads by manager.preparingUploads.collectAsState()
 
     var menuOpen by remember { mutableStateOf(false) }
     var showNewSheet by remember { mutableStateOf(false) }
@@ -581,6 +582,32 @@ private fun BrowserMain(
             onCancel = manager::cancelTransfer,
             onRetry = manager::retryTransfer,
             onClear = manager::clearFinishedTransfers
+        )
+    }
+
+    preparingUploads?.let { (prepared, total) ->
+        AlertDialog(
+            onDismissRequest = { manager.cancelPreparingUploads() },
+            properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false),
+            title = { Text(stringResource(R.string.preparing_file)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.upload_preparing_count, prepared, total))
+                    if (prepared <= 0 || total <= 0) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { (prepared.toFloat() / total.coerceAtLeast(1)).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { manager.cancelPreparingUploads() }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
         )
     }
 

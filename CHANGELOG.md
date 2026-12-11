@@ -3,6 +3,12 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.16.3-beta (2026-12-11)
+
+**Fast multi-file upload preparation with visible Preparing progress & instant Home folder creation (test version)**
+- **Visible Preparing progress & much faster large-batch upload handoff (Home & Vault):** Selecting dozens or hundreds of mixed photos, videos, and documents no longer leaves the screen blank for 30–40 seconds before the upload confirmation dialog appears. A clear Preparing progress dialog (`X of Y files prepared` + Cancel) now appears immediately, and file metadata & phone dates are read in a single parallel ContentResolver query instead of slow per-video/EXIF stream decoding, cutting 170+ file preparation down to ~1–2 seconds while preserving real phone dates and selection order.
+- **Instant Home folder creation (matching Vault speed):** Creating a Virtual Folder or Channel Folder on Home now appears on screen on the very next frame (0ms wait) via an optimistic folder layer merged ahead of Room/index debouncing, while manifest persistence, database writes, and Telegram channel creation complete cleanly in the background with zero duplicates or flicker.
+
 ## 3.16.2-beta (2026-12-11)
 
 **Clean upload cancel, Select All for folders, instant bulk delete & instant new folders (test version)**

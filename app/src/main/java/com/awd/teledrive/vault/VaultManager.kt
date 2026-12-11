@@ -12,10 +12,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -37,6 +39,8 @@ import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -136,6 +140,17 @@ class VaultManager @Inject constructor(
 
     private val _transfers = MutableStateFlow<List<VaultTransfer>>(emptyList())
     val transfers: StateFlow<List<VaultTransfer>> = _transfers.asStateFlow()
+
+    private val _preparingUploads = MutableStateFlow<Pair<Int, Int>?>(null)
+    val preparingUploads: StateFlow<Pair<Int, Int>?> = _preparingUploads.asStateFlow()
+
+    @Volatile private var prepareUploadJob: Job? = null
+
+    fun cancelPreparingUploads() {
+        prepareUploadJob?.cancel()
+        prepareUploadJob = null
+        _preparingUploads.value = null
+    }
 
     private val _syncing = MutableStateFlow(false)
     val syncing: StateFlow<Boolean> = _syncing.asStateFlow()
@@ -948,47 +963,65 @@ class VaultManager @Inject constructor(
 
     /** Adds files to the upload queue. Each is encrypted on the phone, then sent to Saved Messages. */
     fun enqueueUploads(uris: List<Uri>, folderId: String) {
-        if (uris.isEmpty()) return
+        if (uris.isEmpty() || prepareUploadJob?.isActive == true) return
         val baseKeys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return
         val slot = slot()
         val batchBaseMs = System.currentTimeMillis()
-        scope.launch {
+        val total = uris.size
+        _preparingUploads.value = 0 to total
+        prepareUploadJob = scope.launch {
             try {
-                val described = uris.map { uri ->
-                    val info = describe(uri)
-                    val rawTs = com.awd.teledrive.core.utils.FileTimestampResolver.extractFromUri(
-                        context = context,
-                        uri = uri,
-                        displayName = info.name,
-                        mimeType = info.mime
-                    )
-                    Triple(uri, info, rawTs)
+                val gate = Semaphore(6)
+                val completed = AtomicInteger(0)
+                val lastUiUpdateMs = AtomicLong(0L)
+                val described = coroutineScope {
+                    uris.map { uri ->
+                        async {
+                            gate.withPermit {
+                                ensureActive()
+                                val meta = com.awd.teledrive.core.utils.FileTimestampResolver.inspectUriFast(context, uri)
+                                val done = completed.incrementAndGet()
+                                val now = android.os.SystemClock.uptimeMillis()
+                                val prev = lastUiUpdateMs.get()
+                                if (done == total || (now - prev >= 40L && lastUiUpdateMs.compareAndSet(prev, now))) {
+                                    _preparingUploads.value = done to total
+                                }
+                                uri to meta
+                            }
+                        }
+                    }.awaitAll()
                 }
                 val resolvedMs = com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(
-                    candidates = described.map { it.third },
+                    candidates = described.map { it.second.timestampMillis },
                     batchBaseMs = batchBaseMs
                 )
-                described.forEachIndexed { idx, (uri, info, _) ->
+                val newTransfers = ArrayList<VaultTransfer>(described.size)
+                val newJobs = ArrayList<UploadJob>(described.size)
+                described.forEachIndexed { idx, (uri, meta) ->
                     val id = VaultMeta.newId()
                     val createdSec = (resolvedMs[idx] / 1000L).coerceAtLeast(1L)
-                    _transfers.update {
-                        it + VaultTransfer(
+                    newTransfers.add(
+                        VaultTransfer(
                             id = id,
-                            name = info.name,
-                            totalBytes = info.size.coerceAtLeast(0),
+                            name = meta.displayName,
+                            totalBytes = meta.sizeBytes.coerceAtLeast(0),
                             doneBytes = 0,
                             phase = TransferPhase.QUEUED,
                             folderId = folderId,
-                            mime = info.mime
+                            mime = meta.mimeType
                         )
-                    }
+                    )
                     val job = UploadJob(id, uri, folderId, slot, createdSec = createdSec)
                     job.keys = VaultKeys(baseKeys.vaultKey.copyOf())
                     jobs[id] = job
-                    uploadQueue.trySend(job)
+                    newJobs.add(job)
                 }
+                _transfers.update { it + newTransfers }
+                newJobs.forEach { uploadQueue.trySend(it) }
             } finally {
                 baseKeys.wipe()
+                _preparingUploads.value = null
+                prepareUploadJob = null
             }
         }
     }
