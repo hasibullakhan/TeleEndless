@@ -1,0 +1,19 @@
+# EU content signals (no AI training without a licence) — see
+# https://www.consilium.europa.eu/en/press/press-releases/2024/05/14/artificial-intelligence-act-council-gives-final-green-light-to-the-first-worldwide-rules-on-ai/
+# Content signals are also declared as HTTP response headers by the host.
+
+User-agent: search
+Disallow: /
+
+User-agent: ai-input
+Disallow: /
+
+User-agent: ai-train
+Disallow: /
+
+# Everything else is allowed. The sitemap is the source of truth
+# for what should be indexed.
+
+User-agent: *
+Allow: /
+Sitemap: https://teleendless.com/sitemap.xml
