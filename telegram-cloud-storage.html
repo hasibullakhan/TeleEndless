@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Use Telegram as Cloud Storage (Free, Android) — TeleEndless</title>
+<meta name="description" content="Turn your Telegram account into free cloud storage on Android with TeleEndless: a drive, photo backup and encrypted vault. Free, open source, no ads.">
+<link rel="canonical" href="https://teleendless.com/telegram-cloud-storage.html">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {"@type": "Question", "name": "Is it really free?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. TeleEndless is free, open source, and has no ads, no subscriptions and no in-app purchases. Telegram does not charge for the storage your account uses."}},
+    {"@type": "Question", "name": "Do I need a Telegram account?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. TeleEndless uses your own Telegram account as the storage, so you need one to sign in. The app signs in as your account, the way any Telegram client does."}},
+    {"@type": "Question", "name": "Can I use it on iPhone?", "acceptedAnswer": {"@type": "Answer", "text": "No. TeleEndless is Android only, and needs Android 7.0 or newer."}},
+    {"@type": "Question", "name": "What is the biggest file I can store?", "acceptedAnswer": {"@type": "Answer", "text": "Telegram accepts files up to 2 GB each. TeleEndless splits larger files into parts on upload and joins them again when you download them, so bigger files still work."}},
+    {"@type": "Question", "name": "Is my data private?", "acceptedAnswer": {"@type": "Answer", "text": "Your Drive and Gallery files are stored in your own Telegram account, so only that account can see them. Files in the Vault are encrypted on your phone before they are uploaded, so they are unreadable even if someone got hold of the Telegram copy."}}
+  ]
+}
+</script>
+<style>body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;margin:0 auto;max-width:720px;padding:24px;line-height:1.6;color:#111}h1{font-size:2rem;line-height:1.2}h2{font-size:1.2rem}a{color:#0b5fff}.meta{color:#666;font-size:.9rem}</style>
+</head>
+<body>
+<h1>Use Telegram as cloud storage on Android</h1>
+<p class="meta">TeleEndless — free, open source, no ads</p>
+<p>Most cloud storage works the same way: you pay a company to keep your files on its servers, and you hope the price stays low, the company stays in business, and its privacy policy means what it says. Telegram already stores the messages, photos and files of every account in its own cloud — and TeleEndless turns that storage into a proper cloud drive on your Android phone.</p>
+<p><a href="https://teleendless.com/">TeleEndless</a> is a free, open-source Android app that signs in to Telegram as you and treats your own account as the drive. There is no TeleEndless server in between: your files travel straight from your phone to Telegram, and back again when you need them. You keep the account, you keep the files, and you can see exactly what the app does, because the code is public.</p>
+<h2>How Telegram becomes a cloud drive</h2>
+<p>Telegram keeps a copy of everything you send in its cloud, so you can read it from any device. Your Saved Messages chat is a private space that only you can see, and that is the starting point. When you upload a file in TeleEndless Drive, the app sends it to your own account — to Saved Messages or to a private channel it creates for you — and keeps a small record of the folder, the file name and where the file lives, so your files show up as a normal file manager: folders, search, favourites and a trash folder for things you delete.</p>
+<p>Downloading works in reverse: the app asks Telegram for the file and saves it on your phone. Because the files live in Telegram's cloud rather than on the phone, they survive a lost phone, a factory reset, or a move to a new device. Sign in again with the same Telegram account and your Drive is there, exactly as you left it.</p>
+<p>Gallery backup works the same way for photos and videos. You choose the folders to watch — usually the camera folder — and the app uploads new pictures in their original quality, in the background. For each photo it records a checksum, so it can tell what is already backed up and never uploads the same picture twice. It does not delete anything from your phone: the backup is a copy, and the originals stay where they are.</p>
+<h2>What TeleEndless adds</h2>
+<p><strong>Drive</strong> is the file manager. Upload, download, rename, move and delete files and folders, star the ones that matter, and share a file by sending it from Telegram. A trash folder keeps deleted files for a while, so a wrong tap is not a disaster.</p>
+<p><strong>Gallery</strong> is the photo and video backup. Pick your camera and media folders, and new photos upload automatically when you are on Wi-Fi. You can browse your backed-up photos by date and download the originals any time.</p>
+<p><strong>Vault</strong> is for the things you would not want anyone to see even if they got into your account. A file put in the Vault is encrypted on your phone with AES-256-GCM before it is uploaded, and locked with a password you choose. When you set the Vault up, the app gives you a 25-character recovery code: keep it somewhere safe, because it is the only way back in if you forget the password. The Vault does not use a server of ours either — the encrypted file sits in your Telegram account, unreadable without the password.</p>
+<h2>The honest limits</h2>
+<p>TeleEndless is honest about what it cannot do, and the limits mostly come from Telegram, not from the app.</p>
+<p>First, the space belongs to Telegram. Telegram does not publish a total storage cap for a personal account and does not charge for the storage your account uses, but those are Telegram's rules, and Telegram can change them. TeleEndless cannot promise what Telegram will do next year. So keep important files backed up in more than one place: TeleEndless is a convenient copy, not your only copy.</p>
+<p>Second, Telegram accepts files of up to 2 GB each. If a file is bigger than that, TeleEndless splits it into parts on upload and joins the parts back together when you download it, so it still works — it just takes longer. Files in the Vault can be up to 8 GB.</p>
+<p>Third, Telegram can rate-limit accounts that upload very fast for a long time. TeleEndless uploads in the background at a steady pace to stay under the limit, and it pauses and resumes on its own if Telegram asks it to slow down. Restoring a whole phone at once is best done overnight, on Wi-Fi.</p>
+<p>Fourth, your Telegram account is the key to everything except the Vault. Drive and Gallery files are visible to your Telegram account only — nobody else can browse them — but anyone who gets into your Telegram account can see them. Turn on two-step verification in Telegram, and use a strong password. The Vault is different: its files are encrypted before upload, so they stay unreadable even if someone got hold of the Telegram copy. But the Vault's protection cuts both ways: if you lose both the password and the 25-character recovery code, nobody can open it — not even the developer — and the files inside are lost.</p>
+<h2>Setting it up in a few minutes</h2>
+<p>Getting started takes about five minutes:</p>
+<ol>
+<li>Download TeleEndless from the <a href="https://teleendless.com/#download">download section of the homepage</a> and install the APK. Your phone will ask you to allow installing apps from your browser; that is normal for apps installed outside the Play Store.</li>
+<li>Create a free API ID and API Hash at <a href="https://my.telegram.org/">my.telegram.org</a>. It takes two minutes, and you can revoke them at any time.</li>
+<li>Open the app, sign in with your phone number, and enter the code Telegram sends you. Your Drive is empty at first — it fills up as you upload.</li>
+<li>Upload a file or two from the Drive, and turn on Gallery backup for your camera folder.</li>
+</ol>
+<p>The full walkthrough, with screenshots for every step, is at <a href="https://tutorial.teleendless.com/">tutorial.teleendless.com</a>.</p>
+<h2>Frequently asked questions</h2>
+<p><strong>Is it really free?</strong><br>Yes. TeleEndless is free, open source, and has no ads, no subscriptions and no in-app purchases. Telegram does not charge for the storage your account uses.</p>
+<p><strong>Do I need a Telegram account?</strong><br>Yes. TeleEndless uses your own Telegram account as the storage, so you need one to sign in. The app signs in as your account, the way any Telegram client does.</p>
+<p><strong>Can I use it on iPhone?</strong><br>No. TeleEndless is Android only, and needs Android 7.0 or newer.</p>
+<p><strong>What is the biggest file I can store?</strong><br>Telegram accepts files up to 2 GB each. TeleEndless splits larger files into parts on upload and joins them again when you download them, so bigger files still work.</p>
+<p><strong>Is my data private?</strong><br>Your Drive and Gallery files are stored in your own Telegram account, so only that account can see them. Files in the Vault are encrypted on your phone before they are uploaded, so they are unreadable even if someone got hold of the Telegram copy.</p>
+<p><a href="https://teleendless.com/">TeleEndless homepage</a> · <a href="https://teleendless.com/#download">Download for Android</a> · <a href="https://teleendless.com/changelog.html">Changelog</a> · <a href="https://teleendless.com/privacy-policy.html">Privacy policy</a> · <a href="https://tutorial.teleendless.com/">Setup tutorial</a></p>
+</body>
+</html>
