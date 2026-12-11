@@ -192,7 +192,8 @@ class VaultViewModel @Inject constructor(
     }
 
     fun selectAll() {
-        _selection.value = visible.value.map { it.id }.toSet()
+        val allIds = visible.value.map { it.id }.toSet()
+        _selection.value = if (allIds.isNotEmpty() && allIds.all { it in _selection.value }) emptySet() else allIds
     }
 
     fun clearSelection() { _selection.value = emptySet() }

@@ -16,6 +16,19 @@ interface DriveDao {
         val count: Int
     )
 
+    data class TrashStateUpdate(
+        val id: Long,
+        val parentChatId: Long,
+        val isTrashed: Boolean,
+        val trashedAt: Long?
+    )
+
+    data class StarStateUpdate(
+        val id: Long,
+        val parentChatId: Long,
+        val isStarred: Boolean
+    )
+
     @Query("SELECT * FROM drive_items WHERE isFolder = 1 AND isTrashed = 0 ORDER BY name ASC")
     fun getAllFoldersFlow(): Flow<List<DriveItemEntity>>
 
@@ -157,6 +170,59 @@ interface DriveDao {
     @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE parentChatId = :chatId AND id != :chatId")
     suspend fun updateTrashStateByChat(chatId: Long, isTrashed: Boolean, trashedAt: Long?)
 
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE id IN (:ids) AND (parentChatId = :chatId OR parentChatId = 0)")
+    suspend fun updateTrashStateByIdsInChat(chatId: Long, ids: List<Long>, isTrashed: Boolean, trashedAt: Long?)
+
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE splitGroupId IN (:splitGroups) AND (parentChatId = :chatId OR parentChatId = 0)")
+    suspend fun updateTrashStateBySplitGroupsInChat(chatId: Long, splitGroups: List<String>, isTrashed: Boolean, trashedAt: Long?)
+
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE virtualId IN (:virtualIds)")
+    suspend fun updateVirtualFoldersTrashState(virtualIds: List<String>, isTrashed: Boolean, trashedAt: Long?)
+
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE virtualParentId IN (:virtualParentIds)")
+    suspend fun updateTrashStateByVirtualParents(virtualParentIds: List<String>, isTrashed: Boolean, trashedAt: Long?)
+
+    @Transaction
+    suspend fun batchUpdateTrashState(
+        idsByChat: Map<Long, List<Long>>,
+        splitGroupsByChat: Map<Long, List<String>>,
+        virtualIds: List<String>,
+        chatIds: List<Long>,
+        isTrashed: Boolean,
+        trashedAt: Long?
+    ) {
+        idsByChat.forEach { (chatId, ids) ->
+            ids.distinct().chunked(500).forEach { chunk ->
+                updateTrashStateByIdsInChat(chatId, chunk, isTrashed, trashedAt)
+            }
+        }
+        splitGroupsByChat.forEach { (chatId, groups) ->
+            groups.distinct().chunked(500).forEach { chunk ->
+                updateTrashStateBySplitGroupsInChat(chatId, chunk, isTrashed, trashedAt)
+            }
+        }
+        virtualIds.distinct().chunked(500).forEach { chunk ->
+            updateVirtualFoldersTrashState(chunk, isTrashed, trashedAt)
+            updateTrashStateByVirtualParents(chunk, isTrashed, trashedAt)
+        }
+        chatIds.distinct().forEach { chatId ->
+            updateTrashStateByChat(chatId, isTrashed, trashedAt)
+        }
+    }
+
+    @Transaction
+    suspend fun batchApplyReconciledStates(
+        trashUpdates: List<TrashStateUpdate>,
+        starUpdates: List<StarStateUpdate>
+    ) {
+        trashUpdates.forEach { u ->
+            updateTrashState(u.id, u.parentChatId, u.isTrashed, u.trashedAt)
+        }
+        starUpdates.forEach { u ->
+            updateStarred(u.id, u.parentChatId, u.isStarred)
+        }
+    }
+
     @Query("UPDATE drive_items SET isOffline = :isOffline, offlinePath = :offlinePath WHERE id = :id AND parentChatId = :parentChatId")
     suspend fun updateOfflineState(id: Long, parentChatId: Long, isOffline: Boolean, offlinePath: String?)
 
@@ -174,6 +240,18 @@ interface DriveDao {
 
     @Query("DELETE FROM drive_items WHERE id = :id AND parentChatId = :parentChatId")
     suspend fun deleteItemCompletely(id: Long, parentChatId: Long)
+
+    @Query("DELETE FROM drive_items WHERE parentChatId = :chatId AND id IN (:ids)")
+    suspend fun deleteItemsByIdsInChat(chatId: Long, ids: List<Long>)
+
+    @Transaction
+    suspend fun batchDeleteItems(itemsByChat: Map<Long, List<Long>>) {
+        itemsByChat.forEach { (chatId, ids) ->
+            ids.distinct().chunked(500).forEach { chunk ->
+                deleteItemsByIdsInChat(chatId, chunk)
+            }
+        }
+    }
 
     @Query("DELETE FROM drive_items WHERE parentChatId = :chatId")
     suspend fun deleteItemsByChat(chatId: Long)

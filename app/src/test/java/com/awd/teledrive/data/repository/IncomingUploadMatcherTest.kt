@@ -159,4 +159,25 @@ class IncomingUploadMatcherTest {
         assertTrue(p2Half < p3End)
         assertEquals(0.99f, p3End, 0.001f)
     }
+
+    @Test
+    fun visibleForFolder_excludesCancelledUploadsButKeepsFailedAndActive() {
+        val active = sampleUpload(id = "a", phase = HomeIncomingPhase.UPLOADING, createdAt = 100L)
+        val cancelled = sampleUpload(id = "b", phase = HomeIncomingPhase.CANCELLED, createdAt = 200L)
+        val failed = sampleUpload(id = "c", phase = HomeIncomingPhase.FAILED, createdAt = 300L)
+
+        val visible = IncomingUploadMatcher.visibleForFolder(
+            uploads = listOf(active, cancelled, failed),
+            activeSlot = "default",
+            currentFolderId = null,
+            currentVirtualFolderId = "0",
+            savedMessagesChatId = 777L,
+            searchQuery = "",
+            filterType = FilterType.ALL,
+            realFileIds = emptySet(),
+            completedSplitGroups = emptySet()
+        )
+
+        assertEquals(listOf("c", "a"), visible.map { it.id })
+    }
 }

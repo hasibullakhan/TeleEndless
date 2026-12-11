@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.16.2-beta (2026-12-11)
+
+**Clean upload cancel, Select All for folders, instant bulk delete & instant new folders (test version)**
+- **Cancelled uploads vanish immediately:** Cancelling an individual upload or cancelling all active uploads now immediately removes remaining/cancelled cards from the folder (instead of leaving leftover `Cancelled` rows to remove one by one), cleans up temporary files, and clears the top transfer banner without zombie `0%` rows.
+- **Select All works for folders and mixed lists:** Tapping Select All in Home (as well as Starred and Vault) now selects all visible folders and files together, shows the checked checkbox accurately when everything is selected, and allows toggling folders and files together in selection mode.
+- **Fast bulk delete & restore:** Moving multiple folders or hundreds of files to Trash (and restoring them) now runs as a single batched database transaction instead of hundreds of individual writes, so deleted folders and files disappear from the screen right away. Permanent deletes also batch database cleanup and run chunked Telegram deletions in parallel (up to 4 chunks at a time). Vault bulk Move to Trash and Restore also update the list immediately and sync captions in parallel.
+- **New folders appear immediately (Home & Vault):** Creating a virtual folder, channel folder, or secure folder in Home now inserts the new folder directly into the local database right away (instead of scanning all items or getting skipped by the refresh throttle). Creating a folder in Vault now shows the new folder immediately while saving it to Telegram in the background.
+
 ## 3.16.1-beta (2026-12-10)
 
 **Stable-only updates, chronological upload order, truthful incoming cards & instant encrypted viewer (test version)**

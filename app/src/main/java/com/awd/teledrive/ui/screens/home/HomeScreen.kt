@@ -1952,19 +1952,18 @@ fun HomeContent(
                                 }
                             },
                             actions = {
+                                val allVisibleSelected = items.isNotEmpty() && items.all { it.uniqueKey in selectedItems }
                                 IconButton(
                                     onClick = {
-                                        val selectable = if (currentSection == HomeSection.TRASH) items else items.filterIsInstance<DriveItem.File>()
-                                        if (selectedItems.size >= selectable.size && selectable.isNotEmpty()) {
-                                            selectedItems = emptySet()
+                                        selectedItems = if (allVisibleSelected) {
+                                            emptySet()
                                         } else {
-                                            selectedItems = selectable.map { it.uniqueKey }.toSet()
+                                            items.map { it.uniqueKey }.toSet()
                                         }
                                     }
                                 ) {
-                                    val selectable = if (currentSection == HomeSection.TRASH) items else items.filterIsInstance<DriveItem.File>()
                                     Icon(
-                                        if (selectedItems.size >= selectable.size && selectable.isNotEmpty()) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                        if (allVisibleSelected) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
                                         contentDescription = stringResource(R.string.select_all)
                                     )
                                 }
@@ -2674,16 +2673,7 @@ fun HomeContent(
                         val handleItemClick: (DriveItem) -> Unit = { item ->
                             val isSelected = selectedItems.contains(item.uniqueKey)
                             if (isSelectionMode) {
-                                if (!isTrashSection) {
-                                    val hasFiles = items.any { it.uniqueKey in selectedItems && it is DriveItem.File }
-                                    if (hasFiles && item is DriveItem.Folder) {
-                                        Toast.makeText(context, context.getString(R.string.selection_folder_error), Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
-                                    }
-                                } else {
-                                    selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
-                                }
+                                selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
                             } else if (isTrashSection) {
                                 activeMenuDriveItem = item
                             } else {

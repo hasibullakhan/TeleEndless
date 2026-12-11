@@ -9,10 +9,13 @@ import com.awd.teledrive.di.AccountDatabaseManager
 import com.awd.teledrive.gallery.GalleryTelegram
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -146,6 +149,8 @@ class VaultManager @Inject constructor(
     private val recentAdds = ConcurrentHashMap<String, Pair<Long, VaultEntry>>()
     private val noThumb = ConcurrentHashMap.newKeySet<String>()
     private val thumbGate = Semaphore(2)
+    private val bulkEditGate = Semaphore(4)
+    private val pendingFolderCreates = ConcurrentHashMap<String, CompletableDeferred<Long>>()
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
     private var lastCloudKeyCheck = 0L
 
@@ -659,15 +664,30 @@ class VaultManager @Inject constructor(
         )
     }
 
+    /** Waits for an optimistic folder upload if needed so caption edits/deletes have its real Telegram message id. */
+    private suspend fun resolveMessageId(entry: VaultEntry): Long {
+        if (entry.messageId != 0L) return entry.messageId
+        pendingFolderCreates[entry.id]?.await()?.let { id ->
+            if (id != 0L) return id
+        }
+        return _entries.value.firstOrNull { it.id == entry.id }?.messageId ?: 0L
+    }
+
     /** Writes the changed entry to its Telegram message, then to the list. */
     private suspend fun rewrite(old: VaultEntry, changed: VaultEntry): Boolean {
         val keys = session.currentKeys() ?: return false
         val slot = slot()
         val chat = chatId(slot) ?: return false
-        val caption = captionFor(keys, changed)
+        val msgId = resolveMessageId(old)
+        if (msgId == 0L) return false
+        val withId = when (changed) {
+            is VaultEntry.File -> changed.copy(messageId = msgId)
+            is VaultEntry.Folder -> changed.copy(messageId = msgId)
+        }
+        val caption = captionFor(keys, withId)
         if (caption.length > VaultTag.MAX_CAPTION) return false
-        if (!cloud.editCaption(slot, chat, old.messageId, caption)) return false
-        putEntry(changed)
+        if (!cloud.editCaption(slot, chat, msgId, caption)) return false
+        putEntry(withId)
         return true
     }
 
@@ -676,30 +696,57 @@ class VaultManager @Inject constructor(
     // ---- folders and files ----------------------------------------------------------------------------
 
     suspend fun createFolder(name: String, parentId: String): Boolean = withContext(Dispatchers.IO) {
-        val keys = session.currentKeys() ?: return@withContext false
+        val keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return@withContext false
         val slot = slot()
-        val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
-        val id = VaultMeta.newId()
-        val folder = VaultEntry.Folder(0, id, VaultMeta.cleanName(name), parentId, nowSec(), 0)
-        val dir = File(context.cacheDir, UPLOAD_DIR).also { it.mkdirs() }
-        val tmp = File(dir, "tnv-$id.bin")
-        try {
-            FileOutputStream(tmp).use { out -> VaultCrypto.encryptStream(keys.fileKey, java.io.ByteArrayInputStream(ByteArray(0)), out) }
-            val msg = cloud.upload(slot, chat, tmp, captionFor(keys, folder), {}, { null })
-            val saved = folder.copy(messageId = msg.id)
-            putEntry(saved)
-            recentAdds[id] = System.currentTimeMillis() to saved
-            persistIndex()
-            true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "createFolder failed: ${e.message}")
+        val chat = chatId(slot) ?: run {
+            keys.wipe()
             emit(VaultNotice.ACTION_FAILED)
-            false
-        } finally {
-            tmp.delete()
+            return@withContext false
         }
+        val id = VaultMeta.newId()
+        val folder = VaultEntry.Folder(0L, id, VaultMeta.cleanName(name), parentId, nowSec(), 0L)
+        val pendingMsgId = CompletableDeferred<Long>()
+        pendingFolderCreates[id] = pendingMsgId
+
+        // Show the new folder immediately in Vault UI before the Telegram upload finishes.
+        putEntry(folder)
+        recentAdds[id] = System.currentTimeMillis() to folder
+        persistIndex()
+
+        scope.launch {
+            val dir = File(context.cacheDir, UPLOAD_DIR).also { it.mkdirs() }
+            val tmp = File(dir, "tnv-$id.bin")
+            try {
+                FileOutputStream(tmp).use { out -> VaultCrypto.encryptStream(keys.fileKey, java.io.ByteArrayInputStream(ByteArray(0)), out) }
+                val latest = (_entries.value.firstOrNull { it.id == id } as? VaultEntry.Folder) ?: folder
+                val msg = cloud.upload(slot, chat, tmp, captionFor(keys, latest), {}, { null })
+                val current = (_entries.value.firstOrNull { it.id == id } as? VaultEntry.Folder) ?: latest
+                val saved = current.copy(messageId = msg.id)
+                if (slot() == slot) {
+                    putEntry(saved)
+                    recentAdds[id] = System.currentTimeMillis() to saved
+                    persistIndex()
+                }
+                pendingMsgId.complete(msg.id)
+            } catch (e: CancellationException) {
+                pendingMsgId.complete(0L)
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "createFolder failed: ${e.message}")
+                if (slot() == slot) {
+                    _entries.update { list -> list.filter { it.id != id } }
+                    recentAdds.remove(id)
+                    persistIndex()
+                }
+                pendingMsgId.complete(0L)
+                emit(VaultNotice.ACTION_FAILED)
+            } finally {
+                pendingFolderCreates.remove(id, pendingMsgId)
+                tmp.delete()
+                keys.wipe()
+            }
+        }
+        true
     }
 
     suspend fun rename(entry: VaultEntry, newName: String): Boolean = withContext(Dispatchers.IO) {
@@ -729,42 +776,118 @@ class VaultManager @Inject constructor(
     }
 
     suspend fun moveToTrash(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext true
+        val keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return@withContext false
+        val slot = slot()
+        val chat = chatId(slot) ?: run {
+            keys.wipe()
+            emit(VaultNotice.ACTION_FAILED)
+            return@withContext false
+        }
         val now = nowSec()
-        var allOk = true
-        for (entry in items) {
-            val changed = when (entry) {
+        val updates = items.associate { entry ->
+            val changed: VaultEntry = when (entry) {
                 is VaultEntry.File -> entry.copy(trashedAt = now)
                 is VaultEntry.Folder -> entry.copy(trashedAt = now)
             }
-            if (!rewrite(entry, changed)) allOk = false
+            entry.id to (entry to changed)
         }
+        // Apply immediately in memory so large Vault bulk deletes feel instant, then sync captions in parallel.
+        _entries.update { list -> list.map { updates[it.id]?.second ?: it } }
         persistIndex()
-        if (!allOk) emit(VaultNotice.ACTION_FAILED)
-        allOk
+
+        try {
+            val failedOriginals = coroutineScope {
+                updates.values.map { (old, changed) ->
+                    async {
+                        bulkEditGate.withPermit {
+                            val msgId = resolveMessageId(old)
+                            if (msgId == 0L) return@withPermit old
+                            val withId = when (changed) {
+                                is VaultEntry.File -> changed.copy(messageId = msgId)
+                                is VaultEntry.Folder -> changed.copy(messageId = msgId)
+                            }
+                            val caption = captionFor(keys, withId)
+                            val ok = caption.length <= VaultTag.MAX_CAPTION && cloud.editCaption(slot, chat, msgId, caption)
+                            if (ok) null else old
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+
+            if (failedOriginals.isNotEmpty() && slot() == slot) {
+                val rollback = failedOriginals.associateBy { it.id }
+                _entries.update { list -> list.map { rollback[it.id] ?: it } }
+                persistIndex()
+                emit(VaultNotice.ACTION_FAILED)
+                return@withContext false
+            }
+            true
+        } finally {
+            keys.wipe()
+        }
     }
 
     suspend fun restore(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
-        var allOk = true
+        if (items.isEmpty()) return@withContext true
+        val keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return@withContext false
+        val slot = slot()
+        val chat = chatId(slot) ?: run {
+            keys.wipe()
+            emit(VaultNotice.ACTION_FAILED)
+            return@withContext false
+        }
         val all = _entries.value
-        for (entry in items) {
+        val updates = items.associate { entry ->
             val parentOk = entry.parentId == VaultTree.ROOT ||
                 all.firstOrNull { it.id == entry.parentId }?.let { !it.isTrashed } == true
             val parent = if (parentOk) entry.parentId else VaultTree.ROOT
-            val changed = when (entry) {
+            val changed: VaultEntry = when (entry) {
                 is VaultEntry.File -> entry.copy(trashedAt = 0, folder = parent)
                 is VaultEntry.Folder -> entry.copy(trashedAt = 0, parentId = parent)
             }
-            if (!rewrite(entry, changed)) allOk = false
+            entry.id to (entry to changed)
         }
+        _entries.update { list -> list.map { updates[it.id]?.second ?: it } }
         persistIndex()
-        if (!allOk) emit(VaultNotice.ACTION_FAILED)
-        allOk
+
+        try {
+            val failedOriginals = coroutineScope {
+                updates.values.map { (old, changed) ->
+                    async {
+                        bulkEditGate.withPermit {
+                            val msgId = resolveMessageId(old)
+                            if (msgId == 0L) return@withPermit old
+                            val withId = when (changed) {
+                                is VaultEntry.File -> changed.copy(messageId = msgId)
+                                is VaultEntry.Folder -> changed.copy(messageId = msgId)
+                            }
+                            val caption = captionFor(keys, withId)
+                            val ok = caption.length <= VaultTag.MAX_CAPTION && cloud.editCaption(slot, chat, msgId, caption)
+                            if (ok) null else old
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+
+            if (failedOriginals.isNotEmpty() && slot() == slot) {
+                val rollback = failedOriginals.associateBy { it.id }
+                _entries.update { list -> list.map { rollback[it.id] ?: it } }
+                persistIndex()
+                emit(VaultNotice.ACTION_FAILED)
+                return@withContext false
+            }
+            true
+        } finally {
+            keys.wipe()
+        }
     }
 
     /** Deletes for good: the Telegram messages of the items (and everything inside folders) are removed. */
     suspend fun deleteForever(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
         val slot = slot()
         val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
+        items.forEach { pendingFolderCreates[it.id]?.await() }
         val local = _entries.value
         val refreshed = items.any { it is VaultEntry.Folder || (it is VaultEntry.File && it.partCount > 1) }
         val all = if (refreshed) {

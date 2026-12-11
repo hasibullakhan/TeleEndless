@@ -266,6 +266,32 @@ private class SwitchableDriveDao(
     override suspend fun updateTrashStateByChat(chatId: Long, isTrashed: Boolean, trashedAt: Long?) =
         currentDao().updateTrashStateByChat(chatId, isTrashed, trashedAt)
 
+    override suspend fun updateTrashStateByIdsInChat(chatId: Long, ids: List<Long>, isTrashed: Boolean, trashedAt: Long?) =
+        currentDao().updateTrashStateByIdsInChat(chatId, ids, isTrashed, trashedAt)
+
+    override suspend fun updateTrashStateBySplitGroupsInChat(chatId: Long, splitGroups: List<String>, isTrashed: Boolean, trashedAt: Long?) =
+        currentDao().updateTrashStateBySplitGroupsInChat(chatId, splitGroups, isTrashed, trashedAt)
+
+    override suspend fun updateVirtualFoldersTrashState(virtualIds: List<String>, isTrashed: Boolean, trashedAt: Long?) =
+        currentDao().updateVirtualFoldersTrashState(virtualIds, isTrashed, trashedAt)
+
+    override suspend fun updateTrashStateByVirtualParents(virtualParentIds: List<String>, isTrashed: Boolean, trashedAt: Long?) =
+        currentDao().updateTrashStateByVirtualParents(virtualParentIds, isTrashed, trashedAt)
+
+    override suspend fun batchUpdateTrashState(
+        idsByChat: Map<Long, List<Long>>,
+        splitGroupsByChat: Map<Long, List<String>>,
+        virtualIds: List<String>,
+        chatIds: List<Long>,
+        isTrashed: Boolean,
+        trashedAt: Long?
+    ) = currentDao().batchUpdateTrashState(idsByChat, splitGroupsByChat, virtualIds, chatIds, isTrashed, trashedAt)
+
+    override suspend fun batchApplyReconciledStates(
+        trashUpdates: List<DriveDao.TrashStateUpdate>,
+        starUpdates: List<DriveDao.StarStateUpdate>
+    ) = currentDao().batchApplyReconciledStates(trashUpdates, starUpdates)
+
     override suspend fun updateOfflineState(id: Long, parentChatId: Long, isOffline: Boolean, offlinePath: String?) =
         currentDao().updateOfflineState(id, parentChatId, isOffline, offlinePath)
 
@@ -283,6 +309,12 @@ private class SwitchableDriveDao(
 
     override suspend fun deleteItemCompletely(id: Long, parentChatId: Long) =
         currentDao().deleteItemCompletely(id, parentChatId)
+
+    override suspend fun deleteItemsByIdsInChat(chatId: Long, ids: List<Long>) =
+        currentDao().deleteItemsByIdsInChat(chatId, ids)
+
+    override suspend fun batchDeleteItems(itemsByChat: Map<Long, List<Long>>) =
+        currentDao().batchDeleteItems(itemsByChat)
 
     override suspend fun deleteItemsByChat(chatId: Long) =
         currentDao().deleteItemsByChat(chatId)

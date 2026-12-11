@@ -199,7 +199,8 @@ object IncomingUploadMatcher {
         completedSplitGroups: Set<String>
     ): List<HomeIncomingUpload> = uploads
         .filter { upload ->
-            matchesFolder(upload, activeSlot, currentFolderId, currentVirtualFolderId, savedMessagesChatId) &&
+            upload.phase != HomeIncomingPhase.CANCELLED &&
+                matchesFolder(upload, activeSlot, currentFolderId, currentVirtualFolderId, savedMessagesChatId) &&
                 matchesQueryAndFilter(upload, searchQuery, filterType) &&
                 !isHandedOver(upload, realFileIds, completedSplitGroups)
         }
@@ -420,29 +421,39 @@ class HomeIncomingUploadStore @Inject constructor(
         }
     }
 
+    /**
+     * Removes a cancelled upload immediately from the folder list and cleans up its temporary
+     * thumbnail/retry files. Already-completed uploads are left untouched for normal hand-over.
+     */
     fun markCancelled(id: String, retryFilePath: String? = null) {
-        update(id) { current ->
+        var removed = false
+        _uploads.update { existing ->
+            val current = existing.firstOrNull { it.id == id } ?: return@update existing
             if (current.phase == HomeIncomingPhase.COMPLETED) {
-                current
+                existing
             } else {
-                current.copy(
-                    phase = HomeIncomingPhase.CANCELLED,
-                    statusDetail = null,
-                    errorMessage = null,
-                    retryFilePath = retryFilePath ?: current.retryFilePath
-                )
+                removed = true
+                existing.filterNot { it.id == id }
             }
+        }
+        if (removed) {
+            scope.launch { cleanupFiles(id) }
         }
     }
 
+    /** Removes every active or cancelled upload placeholder immediately and cleans up its temp files. */
     fun markAllActiveCancelled() {
+        val removedIds = ArrayList<String>()
         _uploads.update { list ->
-            list.map { item ->
-                if (item.isActive) {
-                    item.copy(phase = HomeIncomingPhase.CANCELLED, statusDetail = null, errorMessage = null)
-                } else {
-                    item
-                }
+            list.filterNot { item ->
+                val shouldRemove = item.isActive || item.phase == HomeIncomingPhase.CANCELLED
+                if (shouldRemove) removedIds.add(item.id)
+                shouldRemove
+            }
+        }
+        if (removedIds.isNotEmpty()) {
+            scope.launch {
+                removedIds.forEach { cleanupFiles(it) }
             }
         }
     }

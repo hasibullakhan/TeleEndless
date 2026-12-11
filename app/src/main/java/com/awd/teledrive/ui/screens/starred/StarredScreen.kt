@@ -166,9 +166,10 @@ fun StarredContent(
                         }
                     },
                     actions = {
+                        val allVisibleSelected = items.isNotEmpty() && items.all { it.uniqueKey in selectedItems }
                         IconButton(
                             onClick = {
-                                if (selectedItems.size >= items.size && items.isNotEmpty()) {
+                                if (allVisibleSelected) {
                                     onSelectionChange(emptySet())
                                 } else {
                                     onSelectionChange(items.map { it.uniqueKey }.toSet())
@@ -176,7 +177,7 @@ fun StarredContent(
                             }
                         ) {
                             Icon(
-                                if (selectedItems.size >= items.size && items.isNotEmpty()) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                if (allVisibleSelected) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
                                 contentDescription = stringResource(R.string.select_all)
                             )
                         }
