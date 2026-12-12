@@ -96,4 +96,24 @@ class UpdateVersionLogicTest {
         assertEquals(newerStable, UpdateVersionLogic.pickEligibleStableUpdate(newerStable, "3.16.1-beta"))
         assertNull(UpdateVersionLogic.pickEligibleStableUpdate(sameStablePromotion, "3.16.1"))
     }
+
+    @Test
+    fun pickEligibleUpdate_keepsStableOnStableAndAllowsBetaOnBeta() {
+        val stable3170 = release("v3.17.0", prerelease = false)
+        val beta3171 = release("v3.17.1-beta", prerelease = true)
+        val stable3171 = release("v3.17.1", prerelease = false)
+        val beta3180 = release("v3.18.0-beta", prerelease = true)
+
+        assertFalse(UpdateVersionLogic.isBetaBuild("3.17.0"))
+        assertTrue(UpdateVersionLogic.isBetaBuild("3.17.0-beta"))
+
+        // Stable build never gets offered a beta
+        assertNull(UpdateVersionLogic.pickEligibleUpdate(listOf(stable3170, beta3171, beta3180), "3.17.0"))
+        assertEquals(stable3171, UpdateVersionLogic.pickEligibleUpdate(listOf(stable3170, beta3171, stable3171, beta3180), "3.17.0"))
+
+        // Beta build gets offered newer betas and stable releases
+        assertEquals(beta3171, UpdateVersionLogic.pickEligibleUpdate(listOf(stable3170, beta3171), "3.17.0-beta"))
+        assertEquals(stable3171, UpdateVersionLogic.pickEligibleUpdate(listOf(beta3171, stable3171), "3.17.1-beta"))
+        assertEquals(beta3180, UpdateVersionLogic.pickEligibleUpdate(listOf(stable3171, beta3180), "3.17.1-beta"))
+    }
 }

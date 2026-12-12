@@ -76,11 +76,16 @@ class DriveRepository @Inject constructor(
     private val splitUploadMutex = kotlinx.coroutines.sync.Mutex()
     private val smallStagingSemaphore = kotlinx.coroutines.sync.Semaphore(2)
     private val bigStagingSemaphore = kotlinx.coroutines.sync.Semaphore(1)
-    /** Bounds how many URI-backed uploads may be staged on disk ahead of the 3 active upload lanes. */
-    private val stagingPipelineWindow = kotlinx.coroutines.sync.Semaphore(6)
+    /** Separate per-class staging windows (B15) so large videos never starve small file uploads. */
+    private val smallStagingWindow = kotlinx.coroutines.sync.Semaphore(6)
+    private val bigStagingWindow = kotlinx.coroutines.sync.Semaphore(2)
     @Volatile
     private var pendingManifestSaveJob: kotlinx.coroutines.Job? = null
     private val activeStagingCancels = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
+    /** Incoming IDs cancelled by the user (closes the cancel gap between staging end and transfer key bind, B19). */
+    private val cancelledIncomingIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /** Persisted read URI grants taken for picked uploads, released on finish/cancel (B7). */
+    private val persistedUploadUris = java.util.concurrent.ConcurrentHashMap<String, android.net.Uri>()
     val homeIncomingUploads: kotlinx.coroutines.flow.StateFlow<List<HomeIncomingUpload>>
         get() = homeIncomingUploadStore.uploads
     /** Journal of big uploads in parts (on disk, so an interrupted upload can continue). */
@@ -89,7 +94,9 @@ class DriveRepository @Inject constructor(
     private val uploadJobStore by lazy { UploadJobStore(java.io.File(context.noBackupFilesDir, "upload_jobs")) }
     /** Durable journals for Home Drive Move & Copy batches (survive app kill / network drop). */
     private val moveCopyJobStore by lazy { MoveCopyJobStore(java.io.File(context.noBackupFilesDir, "move_copy_jobs")) }
+    private val moveCopyLaunchLock = Any()
     private val activeMoveCopyJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val activeMoveCopySlots = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val cancelledMoveCopyJobIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val moveCopyCallbacks = java.util.concurrent.ConcurrentHashMap<String, (Int) -> Unit>()
     private val moveCopyJobMutexes = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
@@ -159,8 +166,9 @@ class DriveRepository @Inject constructor(
     private val failedSendErrors = java.util.concurrent.ConcurrentHashMap<Long, TdApi.Error>()
     /** TDLib is connected to Telegram (a stalled upload only counts while it is). */
     @Volatile private var tdConnectionReady = true
-    private val pendingSendMetaMap = java.util.concurrent.ConcurrentHashMap<Long, PendingSendMeta>()
-    private val recentlyCreatedMessageIds = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    /** Keyed by (chatId, messageId) so message IDs that repeat across chats never collide (B4). */
+    private val pendingSendMetaMap = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, PendingSendMeta>()
+    private val recentlyCreatedMessageIds = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, Long>()
     private val pendingOfflineDownloads = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>() // remoteUniqueId -> (messageId, chatId)
     private val completedFilePathCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val pendingPathUpdates = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -278,13 +286,21 @@ class DriveRepository @Inject constructor(
         }
         scope.launch {
             // Unfinished big uploads show as "paused" (not as broken files) until they continue.
-            runCatching { splitJobStore.loadAll() }.getOrDefault(emptyList()).forEach {
+            val loadedSplitJobs = runCatching { splitJobStore.loadAll() }.getOrDefault(emptyList())
+            loadedSplitJobs.forEach {
                 if (it.groupId !in _splitStatus.value) setSplitStatus(it.groupId, SplitUploadStatus(it.doneIds.size, it.partCount, it.totalSize, false))
                 seedIncomingPlaceholderForSplitJob(it)
             }
-            runCatching { uploadJobStore.loadAll() }.getOrDefault(emptyList()).forEach {
+            val loadedUploadJobs = runCatching { uploadJobStore.loadAll() }.getOrDefault(emptyList())
+            loadedUploadJobs.forEach {
                 seedIncomingPlaceholderForUploadJob(it)
             }
+            // Sweep only unreferenced durable retry copies after journals & placeholders are loaded (A1).
+            val referencedPaths = buildSet {
+                loadedUploadJobs.forEach { add(it.sourcePath) }
+                loadedSplitJobs.forEach { it.sourcePath?.let { p -> add(p) } }
+            }
+            homeIncomingUploadStore.sweepUnreferencedRetryDirs(referencedPaths)
             runCatching { moveCopyJobStore.orphanDirs().forEach { it.deleteRecursively() } }
             // Once the account is ready (Saved Messages known), unfinished big uploads and Move/Copy jobs continue.
             _savedMessagesChatIdFlow.collect { id -> if (id != 0L) resumeSplitUploads() }
@@ -378,7 +394,7 @@ class DriveRepository @Inject constructor(
                     is TdApi.UpdateMessageSendSucceeded -> {
                         val msg = update.message
                         val oldId = update.oldMessageId
-                        val sendMeta = pendingSendMetaMap.remove(oldId)
+                        val sendMeta = pendingSendMetaMap.remove(msg.chatId to oldId)
                         val previousPendingEntity = driveDao.getItemById(oldId, msg.chatId)
                         driveDao.deleteItemCompletely(oldId, msg.chatId)
 
@@ -392,18 +408,19 @@ class DriveRepository @Inject constructor(
                         }
 
                         if (sendMeta != null) {
-                            recentlyCreatedMessageIds[msg.id] = nowMs
-                            pendingSendMetaMap[msg.id] = sendMeta
-                            synchronized(manifestLock) {
-                                val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                                updatedMappings.remove(oldId.toString())
-                                updatedMappings[msg.id.toString()] = sendMeta.virtualFolderId
-                                currentManifest = currentManifest.copy(
-                                    fileMappings = updatedMappings,
-                                    updatedAt = nowMs / 1000
-                                )
+                            recentlyCreatedMessageIds[msg.chatId to msg.id] = nowMs
+                            if (msg.chatId == savedMessagesChatId && savedMessagesChatId != 0L) {
+                                synchronized(manifestLock) {
+                                    val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                                    updatedMappings.remove(oldId.toString())
+                                    updatedMappings[msg.id.toString()] = sendMeta.virtualFolderId
+                                    currentManifest = currentManifest.copy(
+                                        fileMappings = updatedMappings,
+                                        updatedAt = nowMs / 1000
+                                    )
+                                }
+                                scheduleSaveLocalManifest()
                             }
-                            scheduleSaveLocalManifest()
                         }
 
                         val mappedEntity = mapMessageToEntity(msg.chatId, msg)
@@ -431,7 +448,7 @@ class DriveRepository @Inject constructor(
                                 localPath = mappedEntity.localPath ?: sendMeta?.localPath ?: previousPendingEntity?.localPath
                             )
                             driveDao.insertItemsPreservingStarred(listOf(finalEntity))
-                            recentlyCreatedMessageIds[msg.id] = System.currentTimeMillis()
+                            recentlyCreatedMessageIds[msg.chatId to msg.id] = System.currentTimeMillis()
                             if (sendMeta?.handledByCaller != true && msg.chatId == savedMessagesChatId && savedMessagesChatId != 0L && finalEntity.splitGroupId == null && !finalEntity.isFolder) {
                                 var mappingChanged = false
                                 synchronized(manifestLock) {
@@ -447,7 +464,6 @@ class DriveRepository @Inject constructor(
                                 sendFileMetadata(msg.id, finalEntity.name, resolvedVfId, finalEntity.isEncrypted, finalEntity.createdAt)
                             }
                         }
-                        pendingSendMetaMap.remove(msg.id)
 
                         completedMessageSends[oldId] = msg
                         pendingMessageSends.remove(oldId)?.complete(msg)
@@ -455,7 +471,7 @@ class DriveRepository @Inject constructor(
                     is TdApi.UpdateMessageSendFailed -> {
                         failedSendErrors[update.oldMessageId] = update.error
                         failedMessageSends[update.oldMessageId] = true
-                        pendingSendMetaMap.remove(update.oldMessageId)
+                        pendingSendMetaMap.remove(update.message.chatId to update.oldMessageId)
                         pendingMessageSends.remove(update.oldMessageId)?.complete(null)
                     }
                     is TdApi.UpdateAuthorizationState -> {
@@ -474,6 +490,14 @@ class DriveRepository @Inject constructor(
     }
 
     private fun onAccountSlotSwitched() {
+        val newActiveSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        // Stop (without deleting journals) any running Move/Copy runners belonging to another slot (B3).
+        activeMoveCopySlots.entries
+            .filter { it.value != newActiveSlot }
+            .map { it.key }
+            .forEach { jobId ->
+                activeMoveCopyJobs[jobId]?.cancel()
+            }
         cloudSaveJob?.cancel()
         cloudSaveJob = null
         virtualFolderSyncJob?.cancel()
@@ -648,7 +672,7 @@ class DriveRepository @Inject constructor(
     }
 
     private fun resolveOriginalTimestamp(messageId: Long, chatId: Long, caption: String, fallbackMsgDateSec: Int): Long {
-        pendingSendMetaMap[messageId]?.originalTimestamp?.takeIf { it > 0L }?.let { return it }
+        pendingSendMetaMap[chatId to messageId]?.originalTimestamp?.takeIf { it > 0L }?.let { return it }
         getLocalFileOriginalTime(messageId, chatId)?.let { return it }
         parseOriginalTimestampTag(caption)?.takeIf { it > 0L }?.let { ts ->
             saveLocalFileOriginalTime(messageId, chatId, ts)
@@ -1074,8 +1098,13 @@ class DriveRepository @Inject constructor(
         } else {
             other.fileMappings.toMutableMap().apply { putAll(base.fileMappings) }
         }
-        pendingSendMetaMap.forEach { (msgId, meta) ->
-            mergedMappings[msgId.toString()] = meta.virtualFolderId
+        val savedId = savedMessagesChatId
+        if (savedId != 0L) {
+            pendingSendMetaMap.forEach { (chatAndMsgId, meta) ->
+                if (chatAndMsgId.first == savedId) {
+                    mergedMappings[chatAndMsgId.second.toString()] = meta.virtualFolderId
+                }
+            }
         }
         
         val mergedSecureIds = base.secureFolderChatIds.toMutableSet()
@@ -2356,7 +2385,11 @@ class DriveRepository @Inject constructor(
                     if (allFetchedIds.isNotEmpty() || seenMessages.get() > 0) {
                         val now = System.currentTimeMillis()
                         recentlyCreatedMessageIds.entries.removeIf { now - it.value > 600_000L }
-                        val keepIds = (allFetchedIds + recentlyCreatedMessageIds.keys + pendingSendMetaMap.keys).distinct()
+                        val keepIds = (
+                            allFetchedIds +
+                                recentlyCreatedMessageIds.keys.filter { it.first == chatId }.map { it.second } +
+                                pendingSendMetaMap.keys.filter { it.first == chatId }.map { it.second }
+                            ).distinct()
                         driveDao.deleteFilesByChatNotInList(chatId, keepIds)
                     } else {
                         // #24: First page came back empty. Confirm via GetChat that the chat is genuinely
@@ -2543,7 +2576,9 @@ class DriveRepository @Inject constructor(
                         } else {
                             // It's a regular FileMetadata
                             val meta = json.decodeFromString<FileMetadata>(jsonStr)
-                            val pendingOverride = pendingSendMetaMap[meta.messageId]
+                            val pendingOverride = if (savedMessagesChatId != 0L) {
+                                pendingSendMetaMap[savedMessagesChatId to meta.messageId]
+                            } else null
                             val effectiveVfId = pendingOverride?.virtualFolderId ?: meta.virtualFolderId ?: "0"
                             var shouldApplyMeta = false
                             synchronized(manifestLock) {
@@ -2796,7 +2831,8 @@ class DriveRepository @Inject constructor(
      * Hidden files are only left out of the app; nothing is deleted from Telegram.
      */
     private fun isAppManagedFile(chatId: Long, messageId: Long, caption: String, rawFileName: String): Boolean {
-        if (pendingSendMetaMap.containsKey(messageId) || recentlyCreatedMessageIds.containsKey(messageId)) return true
+        val chat = if (chatId == 0L) savedMessagesChatId else chatId
+        if (pendingSendMetaMap.containsKey(chat to messageId) || recentlyCreatedMessageIds.containsKey(chat to messageId)) return true
         if (currentManifest.secureFolderChatIds.contains(chatId)) return true
         val text = caption.trim()
         if (text.contains("[TD_SPLIT|") || text.contains("[VF:") || text.contains("[OTIME:") || text.contains("[ENC]") || text.contains(SplitCaption.EMPTY_ZERO_TAG)) return true
@@ -2843,7 +2879,7 @@ class DriveRepository @Inject constructor(
      */
     private fun getAndEnsureVirtualFolder(chatId: Long, messageId: Long, caption: String): String {
         val chat = if (chatId == 0L) savedMessagesChatId else chatId
-        val pendingId = pendingSendMetaMap[messageId]?.virtualFolderId
+        val pendingId = pendingSendMetaMap[chat to messageId]?.virtualFolderId
         val markId = currentItems()[fileMarkKey(chat, messageId)]?.takeIf { it.vfAt > 0L }?.vf
         val localVfId = getLocalFileVirtualParent(messageId, chat)
         val tagId = parseVirtualFolderTag(caption)?.takeIf { it != "0" }
@@ -3011,17 +3047,42 @@ class DriveRepository @Inject constructor(
         )
         _optimisticFolders.update { it + optimistic }
 
-        telegramClient.send(TdApi.CreateNewSupergroupChat(trimmed, false, true, DRIVE_FOLDER_DESCRIPTION, null, 0, false)) { result ->
-            if (result is TdApi.Chat) {
-                val finalName = result.title.ifBlank { trimmed }
+        scope.launch {
+            val result = withTimeoutOrNull(30_000L) {
+                sendForAccount(slot, TdApi.CreateNewSupergroupChat(trimmed, false, true, DRIVE_FOLDER_DESCRIPTION, null, 0, false))
+            }
+            var createdChat: TdApi.Chat? = result as? TdApi.Chat
+            if (createdChat == null && result == null) {
+                // Timed out waiting for TDLib response (B18): verify chat list before removing the ghost folder.
+                val chatsRes = withTimeoutOrNull(15_000L) {
+                    sendForAccount(slot, TdApi.GetChats(TdApi.ChatListMain(), 100))
+                } as? TdApi.Chats
+                val chatIds = chatsRes?.chatIds ?: longArrayOf()
+                for (cid in chatIds) {
+                    val c = withTimeoutOrNull(5_000L) { sendForAccount(slot, TdApi.GetChat(cid)) } as? TdApi.Chat ?: continue
+                    if (c.title.equals(trimmed, ignoreCase = false)) {
+                        val sgId = (c.type as? TdApi.ChatTypeSupergroup)?.supergroupId ?: 0L
+                        val full = if (sgId != 0L) {
+                            withTimeoutOrNull(5_000L) { sendForAccount(slot, TdApi.GetSupergroupFullInfo(sgId)) } as? TdApi.SupergroupFullInfo
+                        } else null
+                        if (full?.description?.contains(DRIVE_FOLDER_DESCRIPTION, ignoreCase = true) == true) {
+                            createdChat = c
+                            break
+                        }
+                    }
+                }
+            }
+            if (createdChat != null) {
+                val chat = createdChat
+                val finalName = chat.title.ifBlank { trimmed }
                 _optimisticFolders.update { list ->
                     list.map { item ->
                         if (item.tempKey == tempKey) {
                             item.copy(
-                                confirmedChatId = result.id,
+                                confirmedChatId = chat.id,
                                 folder = item.folder.copy(
-                                    id = result.id,
-                                    telegramChatId = result.id,
+                                    id = chat.id,
+                                    telegramChatId = chat.id,
                                     name = finalName,
                                     isCreating = false
                                 )
@@ -3029,26 +3090,28 @@ class DriveRepository @Inject constructor(
                         } else item
                     }
                 }
-                scope.launch {
-                    driveDao.insertItems(
-                        listOf(
-                            DriveItemEntity(
-                                id = result.id,
-                                name = finalName,
-                                size = 0,
-                                mimeType = "folder",
-                                telegramFileId = 0,
-                                parentChatId = savedMessagesChatId,
-                                isFolder = true,
-                                isStarred = false,
-                                createdAt = nowMs,
-                                isSecure = false
-                            )
+                val slotDao = accountDatabaseManager.getDatabase(slot).driveDao()
+                slotDao.insertItems(
+                    listOf(
+                        DriveItemEntity(
+                            id = chat.id,
+                            name = finalName,
+                            size = 0,
+                            mimeType = "folder",
+                            telegramFileId = 0,
+                            parentChatId = savedMessagesChatId,
+                            isFolder = true,
+                            isStarred = false,
+                            createdAt = nowMs,
+                            isSecure = false
                         )
                     )
-                }
+                )
             } else {
                 _optimisticFolders.update { list -> list.filterNot { it.tempKey == tempKey } }
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.folder_create_failed), Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -3189,6 +3252,7 @@ class DriveRepository @Inject constructor(
     }
 
     private fun seedIncomingPlaceholderForUploadJob(job: UploadJob): String {
+        homeIncomingUploadStore.findByJobKey(job.key)?.let { return it.id }
         val incomingId = "job_${job.key}"
         if (homeIncomingUploadStore.get(incomingId) == null) {
             val mime = FileUtils.getMimeType(job.fileName)
@@ -3215,6 +3279,7 @@ class DriveRepository @Inject constructor(
     }
 
     private fun seedIncomingPlaceholderForSplitJob(job: SplitUploadJob): String {
+        homeIncomingUploadStore.findBySplitGroup(job.groupId)?.let { return it.id }
         val incomingId = "split_${job.groupId}"
         if (homeIncomingUploadStore.get(incomingId) == null) {
             val mime = FileUtils.getMimeType(job.fileName)
@@ -3329,19 +3394,59 @@ class DriveRepository @Inject constructor(
             }
         }
 
-        // 3. Stage & enqueue each file with a bounded just-in-time staging window so 300-file batches
-        // never slam disk cache or spawn hundreds of simultaneous file copies.
-        entries.forEach { (placeholder, source) ->
-            launchHomeIncomingUpload(placeholder, source)
+        // 3. Immediately try to persist URI read permissions (B7) and order small files before big files
+        // so non-persistable temporary grants are copied into private storage promptly in repository scope.
+        val orderedEntries = entries.sortedBy { (_, src) ->
+            UploadLaneScheduler.isBigFile(src.sizeBytes, isSplit = src.sizeBytes > FileUtils.MAX_FILE_SIZE)
+        }
+        orderedEntries.forEach { (placeholder, source) ->
+            var hasPersistableGrant = false
+            if (source is PendingUploadSource.FromUri) {
+                hasPersistableGrant = tryTakePersistableReadPermission(placeholder.id, source.uri)
+            }
+            launchHomeIncomingUpload(placeholder, source, hasPersistableGrant = hasPersistableGrant)
         }
     }
 
-    private fun launchHomeIncomingUpload(placeholder: HomeIncomingUpload, source: PendingUploadSource) {
+    private fun tryTakePersistableReadPermission(incomingId: String, uri: android.net.Uri): Boolean {
+        return try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+            persistedUploadUris[incomingId] = uri
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun releasePersistedReadPermission(incomingId: String) {
+        val uri = persistedUploadUris.remove(incomingId) ?: return
+        // Only release if no other active/queued incoming placeholder holds the exact same URI.
+        val stillInUse = persistedUploadUris.values.any { it == uri }
+        if (!stillInUse) {
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+    }
+
+    private fun launchHomeIncomingUpload(
+        placeholder: HomeIncomingUpload,
+        source: PendingUploadSource,
+        hasPersistableGrant: Boolean = false
+    ) {
+        cancelledIncomingIds.remove(placeholder.id)
         val cancelSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
         val submittedAt = System.currentTimeMillis()
         activeStagingCancels[placeholder.id] = cancelSignal
         val isBig = UploadLaneScheduler.isBigFile(source.sizeBytes, isSplit = source.sizeBytes > FileUtils.MAX_FILE_SIZE)
         val semaphore = if (isBig) bigStagingSemaphore else smallStagingSemaphore
+        val classWindow = if (isBig) bigStagingWindow else smallStagingWindow
         val itemTimestamp = source.originalTimestampMillis.takeIf { it > 0L } ?: placeholder.createdAt
 
         scope.launch {
@@ -3349,14 +3454,20 @@ class DriveRepository @Inject constructor(
             val windowReleased = java.util.concurrent.atomic.AtomicBoolean(false)
             fun releaseWindow() {
                 if (windowAcquired && windowReleased.compareAndSet(false, true)) {
-                    stagingPipelineWindow.release()
+                    classWindow.release()
                 }
             }
+            fun isCancelledHere(): Boolean =
+                cancelSignal.isCompleted ||
+                    placeholder.id in cancelledIncomingIds ||
+                    transferRepository.cancelAllPressedSince(submittedAt)
+
             try {
                 when (source) {
                     is PendingUploadSource.FromFile -> {
-                        if (cancelSignal.isCompleted || transferRepository.cancelAllPressedSince(submittedAt)) {
+                        if (isCancelledHere()) {
                             homeIncomingUploadStore.markCancelled(placeholder.id)
+                            releasePersistedReadPermission(placeholder.id)
                             return@launch
                         }
                         uploadFile(
@@ -3368,40 +3479,73 @@ class DriveRepository @Inject constructor(
                             sendAsDirectMedia = placeholder.sendAsDirectMedia,
                             incomingId = placeholder.id,
                             stagedFromUri = false,
-                            originalTimestampMillis = itemTimestamp
+                            originalTimestampMillis = itemTimestamp,
+                            onFinished = { releasePersistedReadPermission(placeholder.id) }
                         )
                     }
                     is PendingUploadSource.FromUri -> {
-                        if (cancelSignal.isCompleted || transferRepository.cancelAllPressedSince(submittedAt)) {
+                        if (isCancelledHere()) {
                             homeIncomingUploadStore.markCancelled(placeholder.id)
+                            releasePersistedReadPermission(placeholder.id)
                             return@launch
                         }
-                        stagingPipelineWindow.acquire()
-                        windowAcquired = true
-                        if (cancelSignal.isCompleted || transferRepository.cancelAllPressedSince(submittedAt)) {
-                            homeIncomingUploadStore.markCancelled(placeholder.id)
-                            releaseWindow()
-                            return@launch
-                        }
-                        semaphore.acquire()
-                        val stagedFile: File? = try {
-                            if (cancelSignal.isCompleted || transferRepository.cancelAllPressedSince(submittedAt)) {
-                                homeIncomingUploadStore.markCancelled(placeholder.id)
-                                null
-                            } else {
-                                stageUriForIncomingUpload(
-                                    incomingId = placeholder.id,
-                                    uri = source.uri,
-                                    displayName = source.displayName,
-                                    expectedSize = source.sizeBytes,
-                                    originalTimestampMillis = itemTimestamp,
-                                    cancelSignal = cancelSignal
-                                )
+                        // B15 + B7:
+                        // - Non-persistable small URIs copy promptly into private storage without waiting behind
+                        //   finished uploads so pressing Back never loses temporary provider grants.
+                        // - Persistable / big URIs acquire their own class window AFTER the class semaphore
+                        //   so big files can never starve small files.
+                        val useBoundedWindow = hasPersistableGrant || isBig
+                        val stagedFile: File? = if (useBoundedWindow) {
+                            semaphore.acquire()
+                            val staged = try {
+                                if (isCancelledHere()) {
+                                    homeIncomingUploadStore.markCancelled(placeholder.id)
+                                    null
+                                } else {
+                                    classWindow.acquire()
+                                    windowAcquired = true
+                                    if (isCancelledHere()) {
+                                        homeIncomingUploadStore.markCancelled(placeholder.id)
+                                        null
+                                    } else {
+                                        stageUriForIncomingUpload(
+                                            incomingId = placeholder.id,
+                                            uri = source.uri,
+                                            displayName = source.displayName,
+                                            expectedSize = source.sizeBytes,
+                                            originalTimestampMillis = itemTimestamp,
+                                            cancelSignal = cancelSignal
+                                        )
+                                    }
+                                }
+                            } finally {
+                                semaphore.release()
                             }
-                        } finally {
-                            semaphore.release()
+                            staged
+                        } else {
+                            // Temporary grant (e.g. ACTION_GET_CONTENT): stage immediately in repo scope while
+                            // placeholders already show Preparing, bounded only by smallStagingSemaphore.
+                            semaphore.acquire()
+                            try {
+                                if (isCancelledHere()) {
+                                    homeIncomingUploadStore.markCancelled(placeholder.id)
+                                    null
+                                } else {
+                                    stageUriForIncomingUpload(
+                                        incomingId = placeholder.id,
+                                        uri = source.uri,
+                                        displayName = source.displayName,
+                                        expectedSize = source.sizeBytes,
+                                        originalTimestampMillis = itemTimestamp,
+                                        cancelSignal = cancelSignal
+                                    )
+                                }
+                            } finally {
+                                semaphore.release()
+                            }
                         }
-                        if (stagedFile != null && !cancelSignal.isCompleted && !transferRepository.cancelAllPressedSince(submittedAt)) {
+
+                        if (stagedFile != null && !isCancelledHere()) {
                             // Transition back to WAITING (0%) while waiting for one of the 3 active upload lanes,
                             // and ensure a crisp local thumbnail from the staged disk file if URI decoding failed.
                             val stagedLength = stagedFile.length()
@@ -3428,7 +3572,10 @@ class DriveRepository @Inject constructor(
                                 incomingId = placeholder.id,
                                 stagedFromUri = true,
                                 originalTimestampMillis = itemTimestamp,
-                                onFinished = { releaseWindow() }
+                                onFinished = {
+                                    releaseWindow()
+                                    releasePersistedReadPermission(placeholder.id)
+                                }
                             )
                         } else {
                             if (stagedFile != null) {
@@ -3436,15 +3583,23 @@ class DriveRepository @Inject constructor(
                             }
                             homeIncomingUploadStore.markCancelled(placeholder.id)
                             releaseWindow()
+                            releasePersistedReadPermission(placeholder.id)
                         }
                     }
                 }
             } catch (_: UploadCancelled) {
                 homeIncomingUploadStore.markCancelled(placeholder.id)
                 releaseWindow()
+                releasePersistedReadPermission(placeholder.id)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 releaseWindow()
+                releasePersistedReadPermission(placeholder.id)
                 throw e
+            } catch (e: SecurityException) {
+                Log.w("DriveRepo", "Read permission lost while staging ${placeholder.fileName}: ${e.message}")
+                homeIncomingUploadStore.markFailed(placeholder.id, context.getString(R.string.upload_permission_lost))
+                releaseWindow()
+                releasePersistedReadPermission(placeholder.id)
             } catch (e: FileUtils.NotEnoughSpaceException) {
                 val msg = context.getString(
                     R.string.not_enough_space,
@@ -3453,10 +3608,12 @@ class DriveRepository @Inject constructor(
                 )
                 homeIncomingUploadStore.markFailed(placeholder.id, msg)
                 releaseWindow()
+                releasePersistedReadPermission(placeholder.id)
             } catch (e: Exception) {
                 Log.e("DriveRepo", "Staging upload ${placeholder.fileName} failed", e)
                 homeIncomingUploadStore.markFailed(placeholder.id, e.message ?: context.getString(R.string.incoming_phase_failed))
                 releaseWindow()
+                releasePersistedReadPermission(placeholder.id)
             } finally {
                 activeStagingCancels.remove(placeholder.id, cancelSignal)
             }
@@ -3471,7 +3628,7 @@ class DriveRepository @Inject constructor(
         originalTimestampMillis: Long,
         cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>
     ): File {
-        if (cancelSignal.isCompleted) throw UploadCancelled()
+        if (cancelSignal.isCompleted || incomingId in cancelledIncomingIds) throw UploadCancelled()
         val knownSize = if (expectedSize > 0L) expectedSize else {
             runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: -1L
         }
@@ -3490,21 +3647,21 @@ class DriveRepository @Inject constructor(
             input.use { ins ->
                 outFile.outputStream().use { outs ->
                     while (true) {
-                        if (cancelSignal.isCompleted) throw UploadCancelled()
+                        if (cancelSignal.isCompleted || incomingId in cancelledIncomingIds) throw UploadCancelled()
                         val n = ins.read(buffer)
                         if (n < 0) break
                         outs.write(buffer, 0, n)
                     }
                 }
             }
-            if (cancelSignal.isCompleted) throw UploadCancelled()
+            if (cancelSignal.isCompleted || incomingId in cancelledIncomingIds) throw UploadCancelled()
             if (com.awd.teledrive.core.utils.FileTimestampResolver.isPlausible(originalTimestampMillis)) {
                 runCatching { outFile.setLastModified(originalTimestampMillis) }
             }
             return outFile
         } catch (e: Exception) {
             runCatching { stageDir.deleteRecursively() }
-            if (e is UploadCancelled || e is FileUtils.NotEnoughSpaceException) throw e
+            if (e is UploadCancelled || e is FileUtils.NotEnoughSpaceException || e is SecurityException) throw e
             val msg = e.message.orEmpty()
             if (msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true)) {
                 throw FileUtils.NotEnoughSpaceException(knownSize.coerceAtLeast(0L), FileUtils.freeBytes(context.cacheDir))
@@ -3514,15 +3671,58 @@ class DriveRepository @Inject constructor(
     }
 
     fun cancelHomeIncomingUpload(incomingId: String) {
+        cancelledIncomingIds.add(incomingId)
         activeStagingCancels[incomingId]?.complete(Unit)
+        releasePersistedReadPermission(incomingId)
         val item = homeIncomingUploadStore.get(incomingId) ?: return
         homeIncomingUploadStore.remove(incomingId)
         item.transferKey?.let { transferRepository.cancelTransfer(it) }
         item.splitGroupId?.let { groupId ->
             transferRepository.cancelTransfer("split_lane_$groupId")
+            // If the split job was seeded/paused and not currently running, clean up any already-sent Telegram parts + journal.
+            if (groupId !in activeSplitGroups) {
+                cleanupStoppedSplitJob(groupId)
+            }
         }
         item.jobKey?.let { key ->
-            if (key !in runningUploadJobs) runCatching { uploadJobStore.delete(key) }
+            if (key !in runningUploadJobs) {
+                // B19: Cancelling a seeded job_ card before resume must also stop/delete any in-flight TDLib send.
+                val savedJob = runCatching { uploadJobStore.load(key) }.getOrNull()
+                runCatching { uploadJobStore.delete(key) }
+                if (savedJob != null && savedJob.sentCaption != null) {
+                    scope.launch {
+                        val copies = runCatching { findUploadCopies(savedJob) }.getOrNull().orEmpty()
+                        val toDelete = copies.filter { it !is SentCopy.Sent }.map { it.messageId }
+                        if (toDelete.isNotEmpty()) {
+                            val gone = deleteMessagesConfirmed(savedJob.slot, savedJob.chatId, toDelete)
+                            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == savedJob.slot) {
+                                gone.forEach { driveDao.deleteItemCompletely(it, savedJob.chatId) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cleanupStoppedSplitJob(groupId: String) {
+        scope.launch {
+            val saved = runCatching { splitJobStore.load(groupId) }.getOrNull()
+            if (saved != null) {
+                val ids = LinkedHashSet<Long>(saved.doneIds)
+                findPartCopies(saved.slot, saved.chatId, saved.groupId, saved.partCount)
+                    ?.values?.flatten()?.forEach { ids += it.messageId }
+                if (ids.isNotEmpty()) {
+                    val gone = deleteMessagesConfirmed(saved.slot, saved.chatId, ids.toList())
+                    if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == saved.slot) {
+                        gone.forEach { driveDao.deleteItemCompletely(it, saved.chatId) }
+                    }
+                }
+            }
+            runCatching { splitJobStore.delete(groupId) }
+            splitRetryDelayMs.remove(groupId)
+            setSplitStatus(groupId, null)
+            transferRepository.removeTransfer(splitPausedKey(groupId))
         }
     }
 
@@ -3534,13 +3734,22 @@ class DriveRepository @Inject constructor(
             }
             return
         }
+        cancelledIncomingIds.remove(incomingId)
         item.transferKey?.let { transferRepository.removeTransfer(it) }
         homeIncomingUploadStore.resetForRetry(incomingId)
 
+        // B8: Split job retry checks whether the file is already complete before re-uploading.
         val splitGroup = item.splitGroupId
         if (!splitGroup.isNullOrBlank()) {
+            if (currentManifest.splitFileMasters.containsKey(splitGroup)) {
+                runCatching { splitJobStore.delete(splitGroup) }
+                splitRetryDelayMs.remove(splitGroup)
+                setSplitStatus(splitGroup, null)
+                homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = null, splitGroupId = splitGroup)
+                return
+            }
             val savedSplit = runCatching { splitJobStore.load(splitGroup) }.getOrNull()
-            if (savedSplit != null && File(savedSplit.sourcePath).isFile) {
+            if (savedSplit != null && savedSplit.sourcePath != null && File(savedSplit.sourcePath).isFile) {
                 if (activeSplitGroups.add(splitGroup)) {
                     scope.launch {
                         try {
@@ -3553,6 +3762,33 @@ class DriveRepository @Inject constructor(
                     }
                 }
                 return
+            }
+        }
+
+        // A1 + B8: For journal-backed small uploads, reuse/replace the existing journal (never create a second journal).
+        val existingJobKey = item.jobKey
+        if (!existingJobKey.isNullOrBlank()) {
+            if (existingJobKey in runningUploadJobs) return
+            val savedJob = runCatching { uploadJobStore.load(existingJobKey) }.getOrNull()
+            if (savedJob != null && File(savedJob.sourcePath).isFile) {
+                val resetJob = uploadJobStore.update(existingJobKey) {
+                    it.copy(attempts = 0)
+                } ?: savedJob.copy(attempts = 0)
+                scope.launch {
+                    try {
+                        resumeUploadJob(resetJob)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("DriveRepo", "Retry of journal ${resetJob.key} failed", e)
+                        runningUploadJobs.remove(resetJob.key)
+                        homeIncomingUploadStore.markFailed(incomingId, e.message ?: context.getString(R.string.incoming_phase_failed))
+                    }
+                }
+                return
+            } else {
+                // Stale journal whose source is gone: drop it before creating a fresh upload from retryUri/retryFile.
+                runCatching { uploadJobStore.delete(existingJobKey) }
             }
         }
 
@@ -3574,6 +3810,7 @@ class DriveRepository @Inject constructor(
             }
             retryUri != null -> {
                 val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
+                val hasGrant = tryTakePersistableReadPermission(incomingId, retryUri)
                 launchHomeIncomingUpload(
                     refreshed,
                     PendingUploadSource.FromUri(
@@ -3582,7 +3819,8 @@ class DriveRepository @Inject constructor(
                         sizeBytes = refreshed.totalSize,
                         mimeType = refreshed.mimeType,
                         originalTimestampMillis = refreshed.createdAt
-                    )
+                    ),
+                    hasPersistableGrant = hasGrant
                 )
             }
             else -> {
@@ -3595,18 +3833,38 @@ class DriveRepository @Inject constructor(
     }
 
     fun removeHomeIncomingUpload(incomingId: String) {
+        cancelledIncomingIds.add(incomingId)
+        releasePersistedReadPermission(incomingId)
         val item = homeIncomingUploadStore.get(incomingId)
         if (item?.isActive == true) {
             cancelHomeIncomingUpload(incomingId)
+            return
         }
         item?.transferKey?.let { transferRepository.removeTransfer(it) }
         item?.jobKey?.let { key ->
-            if (key !in runningUploadJobs) runCatching { uploadJobStore.delete(key) }
+            if (key !in runningUploadJobs) {
+                val savedJob = runCatching { uploadJobStore.load(key) }.getOrNull()
+                runCatching { uploadJobStore.delete(key) }
+                if (savedJob != null && savedJob.sentCaption != null) {
+                    scope.launch {
+                        val copies = runCatching { findUploadCopies(savedJob) }.getOrNull().orEmpty()
+                        val toDelete = copies.filter { it !is SentCopy.Sent }.map { it.messageId }
+                        if (toDelete.isNotEmpty()) {
+                            val gone = deleteMessagesConfirmed(savedJob.slot, savedJob.chatId, toDelete)
+                            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == savedJob.slot) {
+                                gone.forEach { driveDao.deleteItemCompletely(it, savedJob.chatId) }
+                            }
+                        }
+                    }
+                }
+            }
         }
+        // B8: Removing a paused split card must clean up any already-sent parts + journal (never orphan parts in Telegram).
         item?.splitGroupId?.let { groupId ->
-            if (groupId !in activeSplitGroups) {
-                runCatching { splitJobStore.delete(groupId) }
-                setSplitStatus(groupId, null)
+            if (groupId in activeSplitGroups) {
+                transferRepository.cancelTransfer("split_lane_$groupId")
+            } else {
+                cleanupStoppedSplitJob(groupId)
             }
         }
         homeIncomingUploadStore.remove(incomingId)
@@ -3849,8 +4107,6 @@ class DriveRepository @Inject constructor(
 
         // Create a unique key for the queue
         val tempId = "up_${System.nanoTime()}"
-        runCatching { onQueued?.invoke(tempId) }
-        incomingId?.let { homeIncomingUploadStore.bindTransferKey(it, tempId) }
         val finishReported = java.util.concurrent.atomic.AtomicBoolean(false)
         val reportFinished: (Long?) -> Unit = { id ->
             if (finishReported.compareAndSet(false, true)) runCatching { onUploadFinished?.invoke(id) }
@@ -3859,6 +4115,24 @@ class DriveRepository @Inject constructor(
         val cancelSignal = transferRepository.cancelSignal(tempId)
         val baseDir = workDir ?: jobKey?.let { uploadJobStore.jobDir(it) } ?: context.cacheDir
         val totalFileSize = File(filePath).length()
+
+        runCatching { onQueued?.invoke(tempId) }
+        incomingId?.let { homeIncomingUploadStore.bindTransferKey(it, tempId) }
+
+        // Close cancel-before-bind race: if user already cancelled this incoming card while staging
+        // or before tempId was bound, abort cleanly without enqueueing or touching Telegram.
+        if (incomingId != null && incomingId in cancelledIncomingIds) {
+            jobKey?.let { uploadJobStore.delete(it); runningUploadJobs.remove(it) }
+            if (!deleteSourceAfter) {
+                runCatching { CacheFiles.deleteStagedUploadCopy(context, File(filePath)) }
+            }
+            transferRepository.releaseUpload(tempId)
+            if (onPartProgress == null) {
+                homeIncomingUploadStore.markCancelled(incomingId)
+            }
+            reportFinished(null)
+            return
+        }
 
         if (onPartProgress != null) {
             transferRepository.registerUploadProgressListener(tempId, onPartProgress)
@@ -3904,7 +4178,9 @@ class DriveRepository @Inject constructor(
             var tempStageFile: java.io.File? = null
             var tempThumbFile: java.io.File? = null
             fun checkCancel() {
-                if (cancelSignal.isCompleted) throw UploadCancelled()
+                if (cancelSignal.isCompleted || (incomingId != null && incomingId in cancelledIncomingIds)) {
+                    throw UploadCancelled()
+                }
             }
             try {
             var finalPath = filePath
@@ -4060,7 +4336,7 @@ class DriveRepository @Inject constructor(
                             sourceDiskFile.length()
                         } else null
                         saveLocalFileOriginalTime(result.id, targetChatId, resolvedOrigTs)
-                        pendingSendMetaMap[result.id] = PendingSendMeta(
+                        pendingSendMetaMap[targetChatId to result.id] = PendingSendMeta(
                             fileName = originalFileName,
                             virtualFolderId = resolvedVfId,
                             isEncrypted = isSecure,
@@ -4131,7 +4407,7 @@ class DriveRepository @Inject constructor(
                     // forget it, so a new send starts clean and no half message stays in the chat.
                     runCatching { sendTdSuspend(TdApi.DeleteMessages(targetChatId, longArrayOf(temporaryMessageId), true)) }
                     pendingMessageSends.remove(temporaryMessageId)
-                    pendingSendMetaMap.remove(temporaryMessageId)
+                    pendingSendMetaMap.remove(targetChatId to temporaryMessageId)
                     runCatching { driveDao.deleteItemCompletely(temporaryMessageId, targetChatId) }
                 }
                 transferRepository.clearActiveSend(tempId)
@@ -4244,12 +4520,36 @@ class DriveRepository @Inject constructor(
                     } else if (finishedMessageId == null) {
                         transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + (failReason ?: "Upload failed"))
                     }
-                    // Preserve a local retry copy only for failed non-URI Home uploads (cancelled uploads are removed immediately).
+                    // Preserve a local retry copy safely: NEVER move a journal-owned file while its
+                    // journal stays alive; only copy out to durable retry storage if the journal is
+                    // being dropped after hitting UPLOAD_JOB_MAX_ATTEMPTS.
                     var preservedRetryPath: String? = null
+                    val doneForJournal = finishedMessageId != null || cancelled || permanentFailure
+                    val updatedJournalJob = if (jobKey != null && !doneForJournal) {
+                        uploadJobStore.update(jobKey) { it.copy(attempts = it.attempts + 1) }
+                    } else null
+                    val droppingJournal = jobKey != null &&
+                        (doneForJournal || updatedJournalJob == null || updatedJournalJob.attempts >= UPLOAD_JOB_MAX_ATTEMPTS)
+
                     if (!cancelled && incomingId != null && onPartProgress == null && finishedMessageId == null) {
                         val existingPlaceholder = homeIncomingUploadStore.get(incomingId)
-                        if (existingPlaceholder?.retryUri.isNullOrBlank()) {
-                            preservedRetryPath = homeIncomingUploadStore.preserveRetryFile(incomingId, java.io.File(filePath), originalFileName)
+                        if (jobKey != null) {
+                            if (!droppingJournal) {
+                                preservedRetryPath = updatedJournalJob?.sourcePath ?: filePath
+                            } else if (!permanentFailure && existingPlaceholder?.retryUri.isNullOrBlank()) {
+                                preservedRetryPath = homeIncomingUploadStore.preserveRetryFile(
+                                    incomingId,
+                                    java.io.File(filePath),
+                                    originalFileName,
+                                    copyFromJournal = true
+                                )
+                            }
+                        } else if (existingPlaceholder?.retryUri.isNullOrBlank()) {
+                            preservedRetryPath = homeIncomingUploadStore.preserveRetryFile(
+                                incomingId,
+                                java.io.File(filePath),
+                                originalFileName
+                            )
                         }
                     }
                     // Working copies are never needed again: a later try makes new ones.
@@ -4271,9 +4571,7 @@ class DriveRepository @Inject constructor(
                             if (sourceFile.exists()) sourceFile.delete()
                         }
                         if (jobKey != null) {
-                            val done = finishedMessageId != null || cancelled || permanentFailure
-                            val job = if (done) null else uploadJobStore.update(jobKey) { it.copy(attempts = it.attempts + 1) }
-                            if (done || job == null || job.attempts >= UPLOAD_JOB_MAX_ATTEMPTS) {
+                            if (droppingJournal) {
                                 uploadJobStore.delete(jobKey)
                             }
                             runningUploadJobs.remove(jobKey)
@@ -4297,6 +4595,10 @@ class DriveRepository @Inject constructor(
                     reportFinished(finishedMessageId)
                 }
             }
+        }
+        // Secondary guard if user cancelled while enqueueTransfer was executing.
+        if (incomingId != null && incomingId in cancelledIncomingIds) {
+            transferRepository.cancelTransfer(tempId)
         }
     }
 
@@ -5024,11 +5326,11 @@ class DriveRepository @Inject constructor(
         return try {
             transferRepository.withUploadLane(laneKey, isBig = true, cancelSignal = laneCancelSignal) {
                 splitUploadMutex.withLock {
-                    runSplitJobInBigLane(start, resumed, effectiveIncomingId)
+                    runSplitJobInBigLane(start, resumed, effectiveIncomingId, laneKey, laneCancelSignal)
                 }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
-            if (laneCancelSignal.isCompleted) {
+            if (laneCancelSignal.isCompleted || effectiveIncomingId in cancelledIncomingIds) {
                 homeIncomingUploadStore.markCancelled(effectiveIncomingId)
                 // Clean up journal if cancelled while waiting for the big lane.
                 val ids = LinkedHashSet<Long>(start.doneIds)
@@ -5049,10 +5351,21 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    private suspend fun runSplitJobInBigLane(start: SplitUploadJob, resumed: Boolean, effectiveIncomingId: String): Boolean {
+    private suspend fun runSplitJobInBigLane(
+        start: SplitUploadJob,
+        resumed: Boolean,
+        effectiveIncomingId: String,
+        laneKey: String,
+        laneCancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>
+    ): Boolean {
         var job = start
         val runStartedAt = System.currentTimeMillis()
         val holdKey = "split_${job.groupId}"
+        fun isSplitCancelled(): Boolean =
+            laneCancelSignal.isCompleted ||
+                transferRepository.wasCancelledByUser(laneKey, runStartedAt) ||
+                transferRepository.cancelAllPressedSince(runStartedAt) ||
+                effectiveIncomingId in cancelledIncomingIds
         val tags = (if (job.virtualFolderId != null && job.virtualFolderId != "0") "[VF:${job.virtualFolderId}]" else "") +
             (if (job.originalTimestampMillis > 0L) "[OTIME:${job.originalTimestampMillis}]" else "")
         fun publish(running: Boolean) {
@@ -5083,12 +5396,16 @@ class DriveRepository @Inject constructor(
                     waitForAccount = true // continues when this account is active again
                     break
                 }
-                if (transferRepository.cancelAllPressedSince(runStartedAt)) {
+                if (isSplitCancelled()) {
                     cancelled = true
                     break
                 }
                 var failed = false
                 val copies = findPartCopies(job.slot, job.chatId, job.groupId, job.partCount)
+                if (isSplitCancelled()) {
+                    cancelled = true
+                    break
+                }
                 if (copies == null) {
                     failed = true // Telegram did not answer: deciding now could send a part twice
                 } else {
@@ -5117,23 +5434,24 @@ class DriveRepository @Inject constructor(
                             var stalled = false
                             val sent = kotlinx.coroutines.coroutineScope {
                                 val w = async {
-                                    when (val o = awaitSendOutcome(job.chatId, action.messageId, deferred, partFileId)) {
+                                    when (val o = awaitSendOutcome(job.chatId, action.messageId, deferred, partFileId, laneCancelSignal)) {
                                         is SendOutcome.Sent -> o.message
                                         is SendOutcome.Stalled -> { stalled = true; null }
+                                        is SendOutcome.Cancelled -> { userCancelled = true; null }
                                         else -> null
                                     }
                                 }
                                 while (w.isActive) {
-                                    if (transferRepository.cancelAllPressedSince(runStartedAt)) {
+                                    if (isSplitCancelled()) {
                                         userCancelled = true
                                         w.cancel()
                                         break
                                     }
-                                    kotlinx.coroutines.delay(1_500L)
+                                    kotlinx.coroutines.delay(500L)
                                 }
                                 if (userCancelled) null else w.await()
                             }
-                            if (userCancelled) {
+                            if (userCancelled || isSplitCancelled()) {
                                 cancelled = true
                                 break
                             }
@@ -5153,8 +5471,16 @@ class DriveRepository @Inject constructor(
                             }
                         }
                         is SplitResumePlan.Action.Send -> {
+                            if (isSplitCancelled()) {
+                                cancelled = true
+                                break
+                            }
                             val index = action.index
                             val part = ensureSplitPart(job, index)
+                            if (isSplitCancelled()) {
+                                cancelled = true
+                                break
+                            }
                             if (part == null) {
                                 Log.w("DriveRepo", "Split upload ${job.groupId}: part $index cannot be made (file gone or changed)")
                                 fatal = true
@@ -5202,7 +5528,7 @@ class DriveRepository @Inject constructor(
                             } else {
                                 val key = transferKey
                                 if ((key != null && transferRepository.wasCancelledByUser(key, startedAt)) ||
-                                    transferRepository.cancelAllPressedSince(runStartedAt)
+                                    isSplitCancelled()
                                 ) {
                                     cancelled = true
                                     break
@@ -5213,13 +5539,21 @@ class DriveRepository @Inject constructor(
                     }
                 }
                 if (failed) {
+                    if (isSplitCancelled()) {
+                        cancelled = true
+                        break
+                    }
                     failures++
                     if (failures > SPLIT_PART_RETRIES) {
                         paused = true
                         break
                     }
                     publish(running = false)
-                    kotlinx.coroutines.delay(SPLIT_RETRY_DELAY_MS)
+                    kotlinx.coroutines.withTimeoutOrNull(SPLIT_RETRY_DELAY_MS) { laneCancelSignal.await() }
+                    if (isSplitCancelled()) {
+                        cancelled = true
+                        break
+                    }
                     startTransferService()
                     publish(running = true)
                 }
@@ -5551,8 +5885,10 @@ class DriveRepository @Inject constructor(
                 try {
                     // Read the journal again: it may have moved on while waiting for the big lane.
                     val current = splitJobStore.load(job.groupId)
-                    val incomingId = "split_${job.groupId}"
-                    if (current != null && runSplitJob(current, resumed = true, incomingId = incomingId)) scheduleSplitRetry(job.groupId)
+                    if (current != null) {
+                        val incomingId = seedIncomingPlaceholderForSplitJob(current)
+                        if (runSplitJob(current, resumed = true, incomingId = incomingId)) scheduleSplitRetry(job.groupId)
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -5676,21 +6012,42 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    /**
+     * Materializes a true 0-byte file in app cache for unencrypted [EMPTY0] files so Preview,
+     * Open With, Android Share, and Save never expose Telegram's 1-byte placeholder.
+     */
+    fun ensureEmptyZeroPreviewFile(file: DriveItem.File): java.io.File {
+        val safeName = com.awd.teledrive.core.utils.SafeFileName.of(file.name)
+        val dir = java.io.File(context.cacheDir, "empty_preview_tmp/${file.parentChatId}_${file.id}")
+        dir.mkdirs()
+        val out = java.io.File(dir, safeName)
+        if (!out.isFile || out.length() != 0L) {
+            out.writeBytes(ByteArray(0))
+        }
+        return out
+    }
+
     fun saveToPublicStorage(file: DriveItem.File) {
         if (file.isSplit && file.totalParts > 1) {
             // A big file in parts is saved as ONE joined file (every part, in order, size checked).
             downloadFile(file.id, file.parentChatId, file.name)
             return
         }
+        val isEmptyZero = !file.isEncrypted && file.size == 0L && !file.isSplit
         val source = file.localPath?.let { java.io.File(it) }
         scope.launch(Dispatchers.IO) {
             try {
-                require(source != null && source.isFile)
-                val temp = if (file.isEncrypted) File.createTempFile("export-", ".tmp", context.cacheDir) else null
-                try {
-                    if (temp != null) driveKeyRing.decryptFile(source, temp)
-                    check(transferRepository.saveToPublicDownloads((temp ?: source).absolutePath, file.name, file.createdAt))
-                } finally { temp?.delete() }
+                if (isEmptyZero) {
+                    val zero = ensureEmptyZeroPreviewFile(file)
+                    check(transferRepository.saveToPublicDownloads(zero.absolutePath, file.name, file.createdAt))
+                } else {
+                    require(source != null && source.isFile)
+                    val temp = if (file.isEncrypted) File.createTempFile("export-", ".tmp", context.cacheDir) else null
+                    try {
+                        if (temp != null) driveKeyRing.decryptFile(source, temp)
+                        check(transferRepository.saveToPublicDownloads((temp ?: source).absolutePath, file.name, file.createdAt))
+                    } finally { temp?.delete() }
+                }
                 scope.launch(Dispatchers.Main) { Toast.makeText(context, context.getString(R.string.save_success), Toast.LENGTH_SHORT).show() }
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
@@ -5871,6 +6228,9 @@ class DriveRepository @Inject constructor(
                         trashedFiles[item.id.toString()] = now
                     }
                     is DriveItem.Folder -> {
+                        if (item.isCreating || (!item.isVirtual && item.id < 0L && item.telegramChatId < 0L)) {
+                            return@forEach
+                        }
                         idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
                         if (item.isVirtual && item.virtualId != null) {
                             val descendantVirtualIds = collectDescendantVirtualIds(item.virtualId, allDbFolders)
@@ -6158,6 +6518,38 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    /**
+     * Estimates how many files and total bytes will be downloaded to keep [items] (and any
+     * selected folders' subtrees) available offline. Used to warn before huge offline downloads.
+     */
+    suspend fun estimateOfflineDownloadBytes(items: List<DriveItem>): Pair<Int, Long> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            if (items.isEmpty()) return@withContext 0 to 0L
+            val files = ArrayList<DriveItem.File>()
+            val hasFolders = items.any { it is DriveItem.Folder }
+            val allDbItems = if (hasFolders) driveDao.getAllItemsSync() else emptyList()
+            val allFolders = if (hasFolders) allDbItems.filter { it.isFolder && !it.isTrashed && !it.isSecure } else emptyList()
+            val allFiles = if (hasFolders) allDbItems.filter { !it.isFolder && !it.isTrashed } else emptyList()
+
+            items.forEach { item ->
+                when (item) {
+                    is DriveItem.File -> files.add(item)
+                    is DriveItem.Folder -> {
+                        val subtree = OfflineHierarchyHelper.collectSubtree(item, allFolders, allFiles)
+                        subtree.files.forEach { childFile ->
+                            (mapEntityToDriveItem(childFile, emptyList(), emptyList()) as? DriveItem.File)?.let {
+                                files.add(it)
+                            }
+                        }
+                    }
+                }
+            }
+            val unique = files.distinctBy { "${it.parentChatId}_${it.id}" }
+                .filter { f -> !(f.isOffline && !f.offlinePath.isNullOrBlank() && File(f.offlinePath).exists()) }
+            val totalBytes = unique.sumOf { it.size.coerceAtLeast(0L) }
+            unique.size to totalBytes
+        }
+
     fun setItemsOfflineAvailable(items: List<DriveItem>, makeOffline: Boolean) {
         if (items.isEmpty()) return
         scope.launch {
@@ -6280,7 +6672,8 @@ class DriveRepository @Inject constructor(
             if (accountDatabaseManager.activeSlotId.value != slot) return@launch
             if (deletedFiles.isNotEmpty()) forgetDeletedFiles(slot, deletedFiles)
 
-            val physicalFolders = items.filterIsInstance<DriveItem.Folder>().filter { !it.isVirtual }
+            val physicalFolders = items.filterIsInstance<DriveItem.Folder>()
+                .filter { !it.isVirtual && !it.isCreating && !(it.id < 0L && it.telegramChatId < 0L) }
             var physicalManifestChanged = false
             physicalFolders.forEach { folder ->
                 val answer = withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) { sendForAccount(slot, TdApi.DeleteChat(folder.telegramChatId)) }
@@ -6643,7 +7036,10 @@ class DriveRepository @Inject constructor(
     fun cancelMoveCopyJob(jobId: String) {
         cancelledMoveCopyJobIds.add(jobId)
         transferRepository.removeBackgroundOp(jobId)
-        val running = activeMoveCopyJobs.remove(jobId)
+        val running = synchronized(moveCopyLaunchLock) {
+            activeMoveCopySlots.remove(jobId)
+            activeMoveCopyJobs.remove(jobId)
+        }
         running?.cancel()
         scope.launch {
             runCatching { running?.join() }
@@ -6657,6 +7053,28 @@ class DriveRepository @Inject constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Stops and awaits all running Move/Copy jobs belonging to [slot], clears their progress
+     * indicators, and deletes their journals. Called before deleting slot storage on logout.
+     */
+    suspend fun stopAndDeleteMoveCopyJobsForSlot(slot: String) {
+        val clean = slot.ifBlank { "default" }
+        val toStop = synchronized(moveCopyLaunchLock) {
+            val matchingIds = activeMoveCopySlots.entries
+                .filter { it.value == clean }
+                .map { it.key }
+            matchingIds.mapNotNull { id ->
+                cancelledMoveCopyJobIds.add(id)
+                activeMoveCopySlots.remove(id)
+                transferRepository.removeBackgroundOp(id)
+                moveCopyCallbacks.remove(id)
+                activeMoveCopyJobs.remove(id)?.also { it.cancel() }
+            }
+        }
+        toStop.forEach { runCatching { it.join() } }
+        runCatching { moveCopyJobStore.deleteForSlot(clean) }
     }
 
     fun resumeMoveCopyJobs() {
@@ -6763,25 +7181,37 @@ class DriveRepository @Inject constructor(
 
     private fun launchMoveCopyJob(initialJob: MoveCopyJob) {
         val jobId = initialJob.jobId
-        val existing = activeMoveCopyJobs[jobId]
-        if (existing != null && existing.isActive) return
-        cancelledMoveCopyJobIds.remove(jobId)
-        val launched = scope.launch {
-            try {
-                runMoveCopyJob(jobId)
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                Log.e("DriveRepo", "Move/Copy job $jobId stopped unexpectedly: ${e.message}", e)
-            } finally {
-                activeMoveCopyJobs.remove(jobId)
-                transferRepository.removeBackgroundOp(jobId)
+        val slot = initialJob.slot.ifBlank { "default" }
+        var myJob: kotlinx.coroutines.Job? = null
+        val jobToStart: kotlinx.coroutines.Job = synchronized(moveCopyLaunchLock) {
+            val existing = activeMoveCopyJobs[jobId]
+            if (existing != null && existing.isActive) return
+            cancelledMoveCopyJobIds.remove(jobId)
+            val created = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                try {
+                    runMoveCopyJob(jobId)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.e("DriveRepo", "Move/Copy job $jobId stopped unexpectedly: ${e.message}", e)
+                } finally {
+                    val removed = synchronized(moveCopyLaunchLock) {
+                        val self = myJob
+                        val wasRemoved = self != null && activeMoveCopyJobs.remove(jobId, self)
+                        if (wasRemoved) activeMoveCopySlots.remove(jobId)
+                        wasRemoved
+                    }
+                    if (removed) {
+                        transferRepository.removeBackgroundOp(jobId)
+                    }
+                }
             }
+            myJob = created
+            activeMoveCopyJobs[jobId] = created
+            activeMoveCopySlots[jobId] = slot
+            created
         }
-        val prev = activeMoveCopyJobs.putIfAbsent(jobId, launched)
-        if (prev != null && prev.isActive) {
-            launched.cancel()
-        }
+        jobToStart.start()
     }
 
     private fun extractTdCaption(msg: TdApi.Message?): String = when (val c = msg?.content) {
@@ -6823,8 +7253,13 @@ class DriveRepository @Inject constructor(
         fun isSameAccount(): Boolean = accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
         fun isCancelled(): Boolean = jobId in cancelledMoveCopyJobIds
 
+        if (!isSameAccount() || isCancelled()) return
+
+        var journalDirty = false
+        var debouncedSaveJob: kotlinx.coroutines.Job? = null
+
         fun publishProgress(job: MoveCopyJob, waitingNet: Boolean = false, floodSec: Int = 0) {
-            if (isCancelled()) return
+            if (isCancelled() || !isSameAccount()) return
             transferRepository.updateBackgroundOp(
                 TransferRepository.BackgroundOpProgress(
                     opId = job.jobId,
@@ -6840,18 +7275,46 @@ class DriveRepository @Inject constructor(
             )
         }
 
-        suspend fun mutateJob(transform: (MoveCopyJob) -> MoveCopyJob): MoveCopyJob {
+        suspend fun flushJournalNow() {
+            jobMutex.withLock {
+                debouncedSaveJob?.cancel()
+                debouncedSaveJob = null
+                if (journalDirty && !isCancelled()) {
+                    moveCopyJobStore.save(currentJob)
+                    journalDirty = false
+                }
+            }
+        }
+
+        suspend fun mutateJob(immediate: Boolean = true, transform: (MoveCopyJob) -> MoveCopyJob): MoveCopyJob {
             return jobMutex.withLock {
                 val updated = transform(currentJob)
                 currentJob = updated
-                moveCopyJobStore.save(updated)
+                if (immediate) {
+                    debouncedSaveJob?.cancel()
+                    debouncedSaveJob = null
+                    moveCopyJobStore.save(updated)
+                    journalDirty = false
+                } else {
+                    journalDirty = true
+                    if (debouncedSaveJob?.isActive != true) {
+                        debouncedSaveJob = scope.launch {
+                            kotlinx.coroutines.delay(450L)
+                            flushJournalNow()
+                        }
+                    }
+                }
                 publishProgress(updated)
                 updated
             }
         }
 
-        suspend fun updateItemAt(index: Int, transform: (MoveCopyJobItem) -> MoveCopyJobItem): MoveCopyJob {
-            return mutateJob { job ->
+        suspend fun updateItemAt(
+            index: Int,
+            immediate: Boolean = true,
+            transform: (MoveCopyJobItem) -> MoveCopyJobItem
+        ): MoveCopyJob {
+            return mutateJob(immediate = immediate) { job ->
                 val nextItems = job.items.toMutableList()
                 nextItems[index] = transform(nextItems[index])
                 job.copy(items = nextItems)
@@ -6862,9 +7325,11 @@ class DriveRepository @Inject constructor(
             while (true) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (isCancelled()) throw kotlinx.coroutines.CancellationException("Move/Copy cancelled")
+                if (!isSameAccount()) throw kotlinx.coroutines.CancellationException("Account switched")
                 if (!tdConnectionReady) {
                     publishProgress(currentJob, waitingNet = true, floodSec = 0)
                     moveCopyConnectionFlow.first { it }
+                    if (isCancelled() || !isSameAccount()) throw kotlinx.coroutines.CancellationException("Stopped while waiting for network")
                     publishProgress(currentJob, waitingNet = false, floodSec = 0)
                     continue
                 }
@@ -6883,8 +7348,10 @@ class DriveRepository @Inject constructor(
         publishProgress(currentJob)
         startTransferService()
 
+        try {
         // 1. Instant local batch commit for Same-Chat Move items (500+ files appear in target folder in <200ms)
         if (!currentJob.isCopy && !currentJob.sameChatBatchedLocally) {
+            if (!isSameAccount()) return
             val sameChatIndices = currentJob.items.indices.filter { idx ->
                 val item = currentJob.items[idx]
                 item.state == MoveCopyItemState.PENDING && item.sourceChatId == currentJob.destChatId
@@ -6949,7 +7416,7 @@ class DriveRepository @Inject constructor(
                     if (isSameAccount()) saveCloudManifest()
                 }
 
-                mutateJob { job ->
+                mutateJob(immediate = true) { job ->
                     val nextItems = job.items.toMutableList()
                     for (idx in sameChatIndices) {
                         nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.PENDING_CAPTION_SYNC)
@@ -6957,7 +7424,7 @@ class DriveRepository @Inject constructor(
                     job.copy(sameChatBatchedLocally = true, items = nextItems)
                 }
             } else {
-                mutateJob { it.copy(sameChatBatchedLocally = true) }
+                mutateJob(immediate = true) { it.copy(sameChatBatchedLocally = true) }
             }
         }
 
@@ -6967,7 +7434,7 @@ class DriveRepository @Inject constructor(
                 MoveCopyQueuePlanner.ResumeAction.SKIP_UNSUPPORTED_SPLIT
         }
         if (splitSkipIndices.isNotEmpty()) {
-            mutateJob { job ->
+            mutateJob(immediate = true) { job ->
                 val nextItems = job.items.toMutableList()
                 for (idx in splitSkipIndices) {
                     nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.SKIPPED)
@@ -6992,6 +7459,10 @@ class DriveRepository @Inject constructor(
                                 awaitNetworkAndFloodGate()
                                 val item = currentJob.items[idx]
                                 if (item.state == MoveCopyItemState.DONE || item.state == MoveCopyItemState.SKIPPED) break
+                                if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                    updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                    break
+                                }
 
                                 val msgRes = withTimeoutOrNull(30_000L) {
                                     sendForAccount(slot, TdApi.GetMessage(item.sourceChatId, item.sourceMessageId))
@@ -7003,16 +7474,26 @@ class DriveRepository @Inject constructor(
                                         continue
                                     }
                                     if (MoveCopyQueuePlanner.isTerminalTelegramError(msgRes.code, msgRes.message)) {
-                                        updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                        updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED) }
                                         break
                                     }
                                     attempt++
+                                    updateItemAt(idx, immediate = false) { it.copy(attempts = attempt) }
+                                    if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                        updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                        break
+                                    }
                                     kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     continue
                                 }
                                 val msgObj = msgRes as? TdApi.Message
                                 if (msgObj == null) {
                                     attempt++
+                                    updateItemAt(idx, immediate = false) { it.copy(attempts = attempt) }
+                                    if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                        updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                        break
+                                    }
                                     kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     continue
                                 }
@@ -7026,7 +7507,7 @@ class DriveRepository @Inject constructor(
                                     item.originalTimestamp
                                 )
                                 if (updatedCaption == existingCaption) {
-                                    updateItemAt(idx) { it.copy(state = MoveCopyItemState.DONE) }
+                                    updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.DONE) }
                                     break
                                 }
 
@@ -7044,12 +7525,12 @@ class DriveRepository @Inject constructor(
                                 }
                                 when (editRes) {
                                     is TdApi.Message -> {
-                                        updateItemAt(idx) { it.copy(state = MoveCopyItemState.DONE) }
+                                        updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.DONE) }
                                         break
                                     }
                                     is TdApi.Error -> {
                                         if (MoveCopyQueuePlanner.isMessageNotModified(editRes.code, editRes.message)) {
-                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.DONE) }
+                                            updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.DONE) }
                                             break
                                         }
                                         val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(editRes.code, editRes.message)
@@ -7058,14 +7539,24 @@ class DriveRepository @Inject constructor(
                                             continue
                                         }
                                         if (MoveCopyQueuePlanner.isTerminalTelegramError(editRes.code, editRes.message)) {
-                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                            updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED) }
                                             break
                                         }
                                         attempt++
+                                        updateItemAt(idx, immediate = false) { it.copy(attempts = attempt) }
+                                        if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                            updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                            break
+                                        }
                                         kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     }
                                     else -> {
                                         attempt++
+                                        updateItemAt(idx, immediate = false) { it.copy(attempts = attempt) }
+                                        if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                            updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                            break
+                                        }
                                         kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     }
                                 }
@@ -7074,6 +7565,7 @@ class DriveRepository @Inject constructor(
                     }
                 }.awaitAll()
             }
+            flushJournalNow()
         }
 
         // 4. Chunked confirmed source deletion helper for Cross-Chat Moves (two-phase commit: NEVER deletes unconfirmed sources)
@@ -7124,7 +7616,7 @@ class DriveRepository @Inject constructor(
                         }
 
                         val confirmedIndexSet = chunk.filter { currentJob.items[it].sourceMessageId in confirmedGone }.toSet()
-                        mutateJob { job ->
+                        mutateJob(immediate = true) { job ->
                             val nextItems = job.items.toMutableList()
                             for (idx in confirmedIndexSet) {
                                 nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.DONE)
@@ -7158,6 +7650,10 @@ class DriveRepository @Inject constructor(
                                 awaitNetworkAndFloodGate()
                                 val item = currentJob.items[idx]
                                 if (item.state != MoveCopyItemState.PENDING) break
+                                if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                    updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                    break
+                                }
 
                                 val srcRes = withTimeoutOrNull(30_000L) {
                                     sendForAccount(slot, TdApi.GetMessage(item.sourceChatId, item.sourceMessageId))
@@ -7169,16 +7665,26 @@ class DriveRepository @Inject constructor(
                                         continue
                                     }
                                     if (MoveCopyQueuePlanner.isTerminalTelegramError(srcRes.code, srcRes.message)) {
-                                        updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                        updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED) }
                                         break
                                     }
                                     attempt++
+                                    updateItemAt(idx, immediate = false) { it.copy(attempts = attempt) }
+                                    if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                        updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                        break
+                                    }
                                     kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     continue
                                 }
                                 val srcMsgObj = srcRes as? TdApi.Message
                                 if (srcMsgObj == null) {
                                     attempt++
+                                    updateItemAt(idx, immediate = false) { it.copy(attempts = attempt) }
+                                    if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                        updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
+                                        break
+                                    }
                                     kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     continue
                                 }
@@ -7194,7 +7700,8 @@ class DriveRepository @Inject constructor(
                                 )
                                 val formattedCaption = TdApi.FormattedText(targetCaption, emptyArray())
 
-                                // Crash-dedup: if killed mid-send previously, check recent destination messages before re-sending
+                                // Crash-dedup: if killed mid-send previously, inspect destination history
+                                // and verify sendingState so pending/failed local copies NEVER cause source deletion!
                                 var confirmedMsg: TdApi.Message? = null
                                 var usedForwardFallback = false
                                 var tempMsgIdToReplace: Long? = null
@@ -7203,17 +7710,73 @@ class DriveRepository @Inject constructor(
                                     val histRes = withTimeoutOrNull(25_000L) {
                                         sendForAccount(slot, TdApi.GetChatHistory(currentJob.destChatId, 0L, 0, 100, false))
                                     } as? TdApi.Messages
-                                    val matched = histRes?.messages?.firstOrNull { candidate ->
-                                        MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
-                                            item = item,
-                                            expectedCaption = targetCaption,
-                                            candidateCaption = extractTdCaption(candidate),
-                                            candidateDateSec = candidate.date.toLong(),
-                                            candidateRemoteUniqueId = extractTdRemoteUniqueId(candidate)
-                                        )
+                                    val candidates = histRes?.messages.orEmpty().filterNotNull()
+                                    val failedCopyIds = ArrayList<Long>()
+                                    var pendingCandidate: TdApi.Message? = null
+
+                                    for (candidate in candidates) {
+                                        val sendState = when (candidate.sendingState) {
+                                            null -> MoveCopyQueuePlanner.CandidateSendState.SENT
+                                            is TdApi.MessageSendingStateFailed -> MoveCopyQueuePlanner.CandidateSendState.FAILED
+                                            else -> MoveCopyQueuePlanner.CandidateSendState.PENDING
+                                        }
+                                        when (
+                                            MoveCopyQueuePlanner.classifyInterruptedDestinationCopy(
+                                                item = item,
+                                                expectedCaption = targetCaption,
+                                                candidateCaption = extractTdCaption(candidate),
+                                                candidateDateSec = candidate.date.toLong(),
+                                                candidateRemoteUniqueId = extractTdRemoteUniqueId(candidate),
+                                                candidateSendState = sendState
+                                            )
+                                        ) {
+                                            MoveCopyQueuePlanner.InterruptedCopyMatch.CONFIRMED_SENT -> {
+                                                confirmedMsg = candidate
+                                                break
+                                            }
+                                            MoveCopyQueuePlanner.InterruptedCopyMatch.STILL_PENDING -> {
+                                                if (pendingCandidate == null) pendingCandidate = candidate
+                                            }
+                                            MoveCopyQueuePlanner.InterruptedCopyMatch.FAILED_COPY -> {
+                                                failedCopyIds.add(candidate.id)
+                                            }
+                                            MoveCopyQueuePlanner.InterruptedCopyMatch.NO_MATCH -> Unit
+                                        }
                                     }
-                                    if (matched != null) {
-                                        confirmedMsg = matched
+
+                                    if (failedCopyIds.isNotEmpty()) {
+                                        runCatching {
+                                            sendForAccount(slot, TdApi.DeleteMessages(currentJob.destChatId, failedCopyIds.toLongArray(), true))
+                                        }
+                                        failedCopyIds.forEach { slotDao.deleteItemCompletely(it, currentJob.destChatId) }
+                                    }
+
+                                    if (confirmedMsg == null && pendingCandidate != null) {
+                                        val pMsg = pendingCandidate
+                                        tempMsgIdToReplace = pMsg.id
+                                        val pDeferred = pendingMessageSends.getOrPut(pMsg.id) { kotlinx.coroutines.CompletableDeferred() }
+                                        val alreadyDone = completedMessageSends.remove(pMsg.id)
+                                        val waited = if (alreadyDone != null) {
+                                            alreadyDone
+                                        } else if (failedMessageSends.remove(pMsg.id) == true) {
+                                            null
+                                        } else {
+                                            val outcome = withTimeoutOrNull(MOVE_CONFIRM_TIMEOUT_MS) {
+                                                awaitSendOutcome(currentJob.destChatId, pMsg.id, pDeferred, slot = slot)
+                                            }
+                                            (outcome as? SendOutcome.Sent)?.message
+                                        }
+                                        if (waited != null && waited.sendingState == null) {
+                                            confirmedMsg = waited
+                                        } else {
+                                            // Pending copy failed or timed out: remove failed copy if failed and resend cleanly.
+                                            pendingMessageSends.remove(pMsg.id)
+                                            runCatching {
+                                                sendForAccount(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(pMsg.id), true))
+                                            }
+                                            slotDao.deleteItemCompletely(pMsg.id, currentJob.destChatId)
+                                            updateItemAt(idx, immediate = true) { it.copy(sentAtMs = 0L) }
+                                        }
                                     }
                                 }
 
@@ -7261,7 +7824,7 @@ class DriveRepository @Inject constructor(
                                     }
 
                                     // Mark sentAtMs BEFORE sending so a crash mid-send triggers crash-dedup on resume
-                                    updateItemAt(idx) { it.copy(sentAtMs = System.currentTimeMillis(), attempts = attempt + 1) }
+                                    updateItemAt(idx, immediate = true) { it.copy(sentAtMs = System.currentTimeMillis()) }
 
                                     var initialSentMsg: TdApi.Message? = null
                                     var sendFloodSec: Int? = null
@@ -7279,7 +7842,7 @@ class DriveRepository @Inject constructor(
                                     }
 
                                     if (sendFloodSec != null) {
-                                        updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                        updateItemAt(idx, immediate = true) { it.copy(sentAtMs = 0L) }
                                         recordMoveCopyFloodWait(slot, sendFloodSec)
                                         continue
                                     }
@@ -7298,12 +7861,12 @@ class DriveRepository @Inject constructor(
                                             is TdApi.Error -> {
                                                 val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(fwdRes.code, fwdRes.message)
                                                 if (retrySec != null) {
-                                                    updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                                    updateItemAt(idx, immediate = true) { it.copy(sentAtMs = 0L) }
                                                     recordMoveCopyFloodWait(slot, retrySec)
                                                     continue
                                                 }
                                                 if (MoveCopyQueuePlanner.isTerminalTelegramError(fwdRes.code, fwdRes.message)) {
-                                                    updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED, sentAtMs = 0L) }
+                                                    updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, sentAtMs = 0L) }
                                                     break
                                                 }
                                             }
@@ -7312,9 +7875,9 @@ class DriveRepository @Inject constructor(
 
                                     if (initialSentMsg == null) {
                                         attempt++
-                                        updateItemAt(idx) { it.copy(sentAtMs = 0L) }
-                                        if (attempt >= 6) {
-                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                        updateItemAt(idx, immediate = true) { it.copy(sentAtMs = 0L, attempts = attempt) }
+                                        if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                            updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
                                             break
                                         }
                                         kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
@@ -7332,8 +7895,8 @@ class DriveRepository @Inject constructor(
                                         handledByCaller = true,
                                         originalTimestamp = item.originalTimestamp
                                     )
-                                    pendingSendMetaMap[tempMsg.id] = sendMeta
-                                    recentlyCreatedMessageIds[tempMsg.id] = System.currentTimeMillis()
+                                    pendingSendMetaMap[currentJob.destChatId to tempMsg.id] = sendMeta
+                                    recentlyCreatedMessageIds[currentJob.destChatId to tempMsg.id] = System.currentTimeMillis()
 
                                     val sendDeferred = if (tempMsg.sendingState != null) {
                                         pendingMessageSends.getOrPut(tempMsg.id) { kotlinx.coroutines.CompletableDeferred() }
@@ -7369,30 +7932,30 @@ class DriveRepository @Inject constructor(
                                         tempMsg
                                     }
 
-                                    if (confirmedMsg == null) {
+                                    if (confirmedMsg == null || confirmedMsg.sendingState != null) {
                                         if (!sendTimedOut) {
                                             pendingMessageSends.remove(tempMsg.id)
-                                            pendingSendMetaMap.remove(tempMsg.id)
+                                            pendingSendMetaMap.remove(currentJob.destChatId to tempMsg.id)
                                             slotDao.deleteItemCompletely(tempMsg.id, currentJob.destChatId)
                                             telegramClient.sendToSlot(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(tempMsg.id), true)) {}
                                         }
                                         val retrySec = outcomeError?.let { com.awd.teledrive.core.TdErrors.retryAfterSec(it.code, it.message) }
                                         if (retrySec != null) {
-                                            updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                            updateItemAt(idx, immediate = true) { it.copy(sentAtMs = 0L) }
                                             recordMoveCopyFloodWait(slot, retrySec)
                                             continue
                                         }
                                         if (outcomeError != null && MoveCopyQueuePlanner.isTerminalTelegramError(outcomeError.code, outcomeError.message)) {
-                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED, sentAtMs = 0L) }
+                                            updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, sentAtMs = 0L) }
                                             break
                                         }
                                         attempt++
-                                        if (!sendTimedOut) {
-                                            updateItemAt(idx) { it.copy(sentAtMs = 0L) }
+                                        updateItemAt(idx, immediate = true) {
+                                            it.copy(sentAtMs = if (!sendTimedOut) 0L else it.sentAtMs, attempts = attempt)
                                         }
-                                        if (attempt >= 5) {
+                                        if (MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
                                             // Leave original untouched; skip safely rather than hanging forever.
-                                            updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                            updateItemAt(idx, immediate = false) { it.copy(state = MoveCopyItemState.SKIPPED, attempts = attempt) }
                                             break
                                         }
                                         kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
@@ -7400,29 +7963,57 @@ class DriveRepository @Inject constructor(
                                     }
                                 }
 
-                                // Destination message confirmed by Telegram!
+                                // Destination message confirmed by Telegram (sendingState == null guaranteed)!
                                 val finalMsg = confirmedMsg
-                                val finalSendMeta = PendingSendMeta(
-                                    fileName = item.fileName,
-                                    virtualFolderId = effectiveDestVfId,
-                                    isEncrypted = item.isEncrypted,
-                                    thumbnailPath = item.thumbnailPath,
-                                    localPath = item.localPath,
-                                    handledByCaller = true,
-                                    originalTimestamp = item.originalTimestamp
-                                )
-                                pendingSendMetaMap[finalMsg.id] = finalSendMeta
-                                recentlyCreatedMessageIds[finalMsg.id] = System.currentTimeMillis()
+                                recentlyCreatedMessageIds[currentJob.destChatId to finalMsg.id] = System.currentTimeMillis()
                                 saveLocalFileMetadataBatch(finalMsg.id, currentJob.destChatId, item.fileName, effectiveDestVfId, item.originalTimestamp)
 
-                                if (usedForwardFallback && finalMsg.sendingState == null) {
-                                    val capRes = withTimeoutOrNull(20_000L) {
-                                        sendForAccount(slot, TdApi.EditMessageCaption(currentJob.destChatId, finalMsg.id, null, formattedCaption, false))
-                                    }
-                                    if (capRes is TdApi.Error) {
-                                        com.awd.teledrive.core.TdErrors.retryAfterSec(capRes.code, capRes.message)?.let {
-                                            recordMoveCopyFloodWait(slot, it)
+                                // If ForwardMessages fallback was used, the destination caption MUST be updated
+                                // with [VF:...]/[ENC]/[OTIME:...] before marking done or deleting the source!
+                                if (usedForwardFallback) {
+                                    val currentDestCaption = extractTdCaption(finalMsg)
+                                    var captionSynced = currentDestCaption == targetCaption
+                                    var capAttempt = 0
+                                    while (!captionSynced && !MoveCopyQueuePlanner.hasReachedAttemptCap(capAttempt)) {
+                                        awaitNetworkAndFloodGate()
+                                        val capRes = withTimeoutOrNull(25_000L) {
+                                            sendForAccount(slot, TdApi.EditMessageCaption(currentJob.destChatId, finalMsg.id, null, formattedCaption, false))
                                         }
+                                        when (capRes) {
+                                            is TdApi.Message -> captionSynced = true
+                                            is TdApi.Error -> {
+                                                if (MoveCopyQueuePlanner.isMessageNotModified(capRes.code, capRes.message)) {
+                                                    captionSynced = true
+                                                } else {
+                                                    val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(capRes.code, capRes.message)
+                                                    if (retrySec != null) {
+                                                        recordMoveCopyFloodWait(slot, retrySec)
+                                                        continue
+                                                    }
+                                                    if (MoveCopyQueuePlanner.isTerminalTelegramError(capRes.code, capRes.message)) {
+                                                        break
+                                                    }
+                                                    capAttempt++
+                                                    kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(capAttempt, null))
+                                                }
+                                            }
+                                            else -> {
+                                                capAttempt++
+                                                kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(capAttempt, null))
+                                            }
+                                        }
+                                    }
+                                    if (!captionSynced) {
+                                        // Do NOT delete source when forwarded copy lacks its required metadata caption!
+                                        // Clean up the mis-tagged destination copy and skip safely.
+                                        Log.w("DriveRepo", "Forward fallback caption edit failed for ${item.fileName}; cleaning destination copy and keeping source safe")
+                                        deleteMessagesConfirmed(slot, currentJob.destChatId, listOf(finalMsg.id))
+                                        slotDao.deleteItemCompletely(finalMsg.id, currentJob.destChatId)
+                                        if (tempMsgIdToReplace != null && tempMsgIdToReplace != finalMsg.id) {
+                                            slotDao.deleteItemCompletely(tempMsgIdToReplace, currentJob.destChatId)
+                                        }
+                                        updateItemAt(idx, immediate = true) { it.copy(state = MoveCopyItemState.SKIPPED, sentAtMs = 0L) }
+                                        break
                                     }
                                 }
 
@@ -7460,7 +8051,7 @@ class DriveRepository @Inject constructor(
                                 }
 
                                 val nextState = MoveCopyQueuePlanner.nextStateAfterCopyConfirmed(currentJob.isCopy)
-                                updateItemAt(idx) {
+                                updateItemAt(idx, immediate = nextState == MoveCopyItemState.COPIED_AWAITING_DELETE) {
                                     it.copy(
                                         state = nextState,
                                         destMessageId = finalMsg.id
@@ -7476,6 +8067,7 @@ class DriveRepository @Inject constructor(
                     }
                 }.awaitAll()
             }
+            flushJournalNow()
         }
 
         // 6. Final flush of any remaining cross-chat source deletes (up to 3 passes with backoff)
@@ -7492,7 +8084,7 @@ class DriveRepository @Inject constructor(
                 currentJob.items[it].state == MoveCopyItemState.COPIED_AWAITING_DELETE
             }
             if (unconfirmedDeletes.isNotEmpty()) {
-                mutateJob { job ->
+                mutateJob(immediate = true) { job ->
                     val nextItems = job.items.toMutableList()
                     for (idx in unconfirmedDeletes) {
                         nextItems[idx] = nextItems[idx].copy(state = MoveCopyItemState.SKIPPED)
@@ -7530,6 +8122,15 @@ class DriveRepository @Inject constructor(
                     Toast.makeText(context, context.getString(R.string.move_not_confirmed, finalJob.skippedCount), Toast.LENGTH_LONG).show()
                 }
                 callback?.invoke(finalJob.doneCount)
+            }
+        }
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                if (!currentJob.isComplete && !isCancelled()) {
+                    runCatching { flushJournalNow() }
+                } else {
+                    debouncedSaveJob?.cancel()
+                }
             }
         }
     }
@@ -8236,7 +8837,7 @@ class DriveRepository @Inject constructor(
         uploadsSnapshot.forEach { (syncKey, info) ->
             val (chatId, tempMsgId, tdFileId) = info
             if (tempMsgId != 0L && chatId != 0L) {
-                pendingSendMetaMap.remove(tempMsgId)
+                pendingSendMetaMap.remove(chatId to tempMsgId)
                 pendingMessageSends.remove(tempMsgId)?.complete(null)
                 completedMessageSends.remove(tempMsgId)
                 telegramClient.send(TdApi.DeleteMessages(chatId, longArrayOf(tempMsgId), true)) {}
@@ -8368,7 +8969,7 @@ class DriveRepository @Inject constructor(
             saveLocalFileVirtualParent(tempMsgId, resolvedChatId, resolvedVfId)
 
             // Set handledByCaller = true so we don't spam 100+ redundant text messages during batch sync
-            pendingSendMetaMap[tempMsgId] = PendingSendMeta(
+            pendingSendMetaMap[resolvedChatId to tempMsgId] = PendingSendMeta(
                 fileName = localFile.name,
                 virtualFolderId = resolvedVfId,
                 isEncrypted = isSecure,
@@ -8536,7 +9137,7 @@ class DriveRepository @Inject constructor(
             val cancelSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
             if (tdFileId != 0) liveFileUploadBytes.remove(cancelSlot to tdFileId)
             if (tempMsgId != 0L) {
-                pendingSendMetaMap.remove(tempMsgId)
+                pendingSendMetaMap.remove(resolvedChatId to tempMsgId)
                 pendingMessageSends.remove(tempMsgId)?.cancel()
                 completedMessageSends.remove(tempMsgId)
                 telegramClient.send(TdApi.DeleteMessages(resolvedChatId, longArrayOf(tempMsgId), true)) {}

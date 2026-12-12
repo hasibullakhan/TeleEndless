@@ -698,4 +698,15 @@
     <string name="bg_op_to_folder_subtitle">To %1$s · Runs in background</string>
     <string name="bg_op_background_subtitle">Runs safely in background</string>
     <string name="bg_op_cancel_cd">Cancel operation</string>
+
+    <!-- Reliability & safety polish (3.17.1) -->
+    <string name="folder_create_failed">Could not create folder. Check your connection and try again.</string>
+    <string name="upload_permission_lost">Android revoked access to this file before upload could start. Pick the file again.</string>
+    <string name="share_empty_file_telegram_unsupported">0-byte empty files cannot be forwarded directly to a Telegram user. Open the file and use Share or Save to Device instead.</string>
+    <string name="split_remove_confirm_title">Remove failed split upload?</string>
+    <string name="split_remove_confirm_message">Removing \"%1$s\" will also delete any parts already uploaded to Telegram. You can tap Retry instead to continue uploading.</string>
+    <string name="split_remove_confirm_button">Remove</string>
+    <string name="offline_large_folder_title">Download large folder offline?</string>
+    <string name="offline_large_folder_message">This will download %1$d files (%2$s) to your phone for offline access. Make sure you have enough free space and data.</string>
+    <string name="offline_large_folder_confirm">Download offline</string>
 </resources>

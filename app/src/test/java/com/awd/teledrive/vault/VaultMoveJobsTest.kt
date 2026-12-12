@@ -130,4 +130,39 @@ class VaultMoveJobsTest {
         assertEquals("dest_1", (overlaid[1] as VaultEntry.Folder).parentId)
         assertEquals("keep_here", (overlaid[2] as VaultEntry.File).folder)
     }
+
+    @Test
+    fun supersedeEntriesMarksOnlyPendingMatchesAsSkippedAndDeleteAllClearsStore() {
+        val job = VaultMoveJob(
+            jobId = "vm_sup",
+            slot = "default",
+            chatId = 1L,
+            targetFolderId = "dest_1",
+            createdAt = 100L,
+            items = listOf(
+                VaultMoveJobItem("f1", 1L, "dest_1", "TNVF1:1", isFolder = false, state = VaultMoveItemState.PENDING),
+                VaultMoveJobItem("f2", 2L, "dest_1", "TNVF1:2", isFolder = false, state = VaultMoveItemState.DONE),
+                VaultMoveJobItem("f3", 3L, "dest_1", "TNVF1:3", isFolder = false, state = VaultMoveItemState.PENDING)
+            )
+        )
+
+        val untouched = VaultMoveOverlay.supersedeEntries(job, setOf("f2", "missing"))
+        assertTrue(untouched === job)
+
+        val superseded = VaultMoveOverlay.supersedeEntries(job, setOf("f1", "f2"))
+        assertEquals(VaultMoveItemState.SKIPPED, superseded.items[0].state)
+        assertEquals(VaultMoveItemState.DONE, superseded.items[1].state)
+        assertEquals(VaultMoveItemState.PENDING, superseded.items[2].state)
+
+        val dir = createTempDirectory("vault_move_delete_all_test").toFile()
+        try {
+            val store = VaultMoveJobStore(dir)
+            store.save(superseded)
+            assertEquals(1, store.loadAll().size)
+            store.deleteAll()
+            assertTrue(store.loadAll().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

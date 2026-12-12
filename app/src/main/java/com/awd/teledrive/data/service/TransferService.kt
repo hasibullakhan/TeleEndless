@@ -30,7 +30,9 @@ class TransferService : Service() {
     @Inject
     lateinit var transferRepository: TransferRepository
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Confine all mutable service lifecycle/notification state to Main thread (B16) so
+    // onStartCommand, collectors, and stopSelfResult(latestStartId) never race.
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val NOTIFICATION_ID = 1001
     private val COMPLETED_NOTIFICATION_ID = 1003
     private val CHANNEL_ID = "transfer_channel"
@@ -128,7 +130,12 @@ class TransferService : Service() {
         isStopping = true
         stopForeground(STOP_FOREGROUND_REMOVE)
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
-        stopSelf()
+        val stopId = latestStartId
+        if (stopId > 0) {
+            stopSelfResult(stopId)
+        } else {
+            stopSelf()
+        }
     }
 
     /** Android 15+ time limit reached (should not happen with specialUse): stop cleanly instead of crashing. */

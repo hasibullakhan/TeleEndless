@@ -98,4 +98,16 @@ class UploadResumePlanTest {
         assertFalse(UploadResumePlan.matchesCopy(job, okSec, job.sentCaption!!, 4097L))
         assertEquals((job.sentAt / 1000L) - UploadResumePlan.COPY_WINDOW_SLACK_SEC, UploadResumePlan.searchCutoffSec(job))
     }
+
+    @Test
+    fun emptyZeroPlaceholderMatchesOneByteOnTelegram() {
+        val job = sampleJob(
+            encrypt = false,
+            size = 0L,
+            sentCaption = "blank.txt [OTIME:1700000000000] [EMPTY0]"
+        )
+        val okSec = (job.sentAt / 1000L) - 5L
+        assertTrue(UploadResumePlan.matchesCopy(job, okSec, job.sentCaption!!, 1L))
+        assertFalse(UploadResumePlan.matchesCopy(job, okSec, job.sentCaption!!, 2L))
+    }
 }

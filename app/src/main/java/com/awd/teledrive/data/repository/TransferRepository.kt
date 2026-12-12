@@ -69,6 +69,8 @@ class TransferRepository @Inject constructor(
     private val uploadScheduler = UploadLaneScheduler()
     private val pendingUploads = linkedMapOf<String, PendingTransfer>()
     private val laneWaiters = linkedMapOf<String, CompletableDeferred<Boolean>>()
+    /** Keys currently running inside [withUploadLane]; released only by withUploadLane's NonCancellable finally. */
+    private val activeLaneHolders = mutableSetOf<String>()
     private val downloadQueue = linkedMapOf<String, PendingTransfer>()
     private var activeDownloadId: String? = null
     private val completionDeferreds = mutableMapOf<String, CompletableDeferred<Unit>>()
@@ -166,24 +168,30 @@ class TransferRepository @Inject constructor(
 
     // In-memory lookup index + live progress overlay so high-frequency TDLib UpdateFile packets
     // never hammer SQLite or trigger 300-row table re-reads on every network chunk.
+    // Every lookup map is scoped by owning account slot (B14) so two accounts sharing the same
+    // remoteUniqueId never cross-pollinate progress or completion.
     private val inMemoryTransfers = java.util.concurrent.ConcurrentHashMap<String, TransferEntity>()
-    private val keyByLocalPath = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val keyBySlotLocalPath = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, String>()
+    private val keyBySlotUniqueId = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, String>()
     private val keyBySlotFileId = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, String>()
     private val lastDbPersistMap = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Float>>()
     private val _liveProgressOverlay = MutableStateFlow<Map<String, LiveProgressTick>>(emptyMap())
 
     private fun indexTransferInMemory(entity: TransferEntity, slot: String) {
+        val normSlot = slot.ifBlank { "default" }
+        transferSlots.putIfAbsent(entity.remoteUniqueId, normSlot)
         inMemoryTransfers[entity.remoteUniqueId] = entity
-        entity.localPath?.takeIf { it.isNotEmpty() }?.let { keyByLocalPath[it] = entity.remoteUniqueId }
+        keyBySlotUniqueId[normSlot to entity.remoteUniqueId] = entity.remoteUniqueId
+        entity.localPath?.takeIf { it.isNotEmpty() }?.let { keyBySlotLocalPath[normSlot to it] = entity.remoteUniqueId }
         if (entity.fileId != 0) {
-            keyBySlotFileId[slot to entity.fileId] = entity.remoteUniqueId
+            keyBySlotFileId[normSlot to entity.fileId] = entity.remoteUniqueId
         }
     }
 
     private fun removeTransferFromMemory(key: String) {
-        val removed = inMemoryTransfers.remove(key)
-        removed?.localPath?.let { keyByLocalPath.remove(it, key) }
-        keyByLocalPath.entries.removeIf { it.value == key }
+        inMemoryTransfers.remove(key)
+        keyBySlotLocalPath.entries.removeIf { it.value == key }
+        keyBySlotUniqueId.entries.removeIf { it.value == key }
         keyBySlotFileId.entries.removeIf { it.value == key }
         lastDbPersistMap.remove(key)
         if (_liveProgressOverlay.value.containsKey(key)) {
@@ -193,7 +201,8 @@ class TransferRepository @Inject constructor(
 
     private fun clearTransfersFromMemory() {
         inMemoryTransfers.clear()
-        keyByLocalPath.clear()
+        keyBySlotLocalPath.clear()
+        keyBySlotUniqueId.clear()
         keyBySlotFileId.clear()
         lastDbPersistMap.clear()
         if (_liveProgressOverlay.value.isNotEmpty()) {
@@ -288,10 +297,19 @@ class TransferRepository @Inject constructor(
                 }
                 if (!hasAnyTrackedTransfer) return@collect
 
-                // Fast in-memory match first: skips dbMutex + 3 SQLite SELECTs for 99% of non-tracked TDLib file packets.
-                val cachedKey = (if (localPath.isNotEmpty()) keyByLocalPath[localPath] else null)
-                    ?: (if (uniqueId.isNotEmpty() && inMemoryTransfers.containsKey(uniqueId)) uniqueId else null)
-                    ?: (if (fileId != 0) keyBySlotFileId[slot to fileId] else null)
+                // Fast in-memory match first (strictly slot-scoped): skips dbMutex + 3 SQLite SELECTs for 99% of non-tracked TDLib file packets.
+                val cachedKey = TransferUpdateMatcher.matchInMemoryTransferKey(
+                    updateSlot = slot,
+                    localPath = localPath,
+                    uniqueId = uniqueId,
+                    fileId = fileId,
+                    keyBySlotLocalPath = keyBySlotLocalPath,
+                    keyBySlotUniqueId = keyBySlotUniqueId,
+                    keyBySlotFileId = keyBySlotFileId,
+                    inMemoryKeys = inMemoryTransfers.keys,
+                    transferSlots = transferSlots,
+                    activeSlot = activeSlot
+                )
                 val cachedEntity = cachedKey?.let { inMemoryTransfers[it] }
                 if (cachedEntity != null) {
                     if (isTerminalStatus(cachedEntity.status) || cachedEntity.remoteUniqueId in savingDownloads) return@collect
@@ -358,8 +376,11 @@ class TransferRepository @Inject constructor(
                         return@collect
                     }
                 } else if (inMemoryTransfers.isNotEmpty()) {
-                    // Check if any tracked transfer in this slot lacks a localPath/fileId binding yet before hitting SQLite.
-                    val hasUnbound = inMemoryTransfers.values.any { !isTerminalStatus(it.status) && (it.fileId == 0 || it.localPath.isNullOrEmpty()) }
+                    // Check if any tracked transfer belonging to THIS slot lacks a localPath/fileId binding yet before hitting SQLite.
+                    val hasUnbound = inMemoryTransfers.values.any {
+                        val owner = transferSlots[it.remoteUniqueId]?.ifBlank { activeSlot } ?: activeSlot
+                        owner == slot && !isTerminalStatus(it.status) && (it.fileId == 0 || it.localPath.isNullOrEmpty())
+                    }
                     if (!hasUnbound) return@collect
                 }
 
@@ -826,6 +847,7 @@ class TransferRepository @Inject constructor(
         } catch (e: kotlinx.coroutines.CancellationException) {
             synchronized(queueLock) {
                 laneWaiters.remove(key)
+                activeLaneHolders.remove(key)
                 if (uploadScheduler.cancel(key) == UploadLaneScheduler.CancelResult.WAS_ACTIVE) {
                     processUploadQueueLocked()
                 }
@@ -836,6 +858,7 @@ class TransferRepository @Inject constructor(
         if (!granted) {
             synchronized(queueLock) {
                 laneWaiters.remove(key)
+                activeLaneHolders.remove(key)
                 if (uploadScheduler.cancel(key) == UploadLaneScheduler.CancelResult.WAS_ACTIVE) {
                     processUploadQueueLocked()
                 }
@@ -843,12 +866,16 @@ class TransferRepository @Inject constructor(
             throw kotlinx.coroutines.CancellationException("Upload lane cancelled for $key")
         }
 
+        synchronized(queueLock) {
+            activeLaneHolders.add(key)
+        }
         return try {
             block()
         } finally {
             withContext(NonCancellable) {
                 synchronized(queueLock) {
                     laneWaiters.remove(key)
+                    activeLaneHolders.remove(key)
                     uploadScheduler.markFinished(key)
                     processUploadQueueLocked()
                 }
@@ -971,6 +998,7 @@ class TransferRepository @Inject constructor(
         for (entry in toStart) {
             val waiter = laneWaiters.remove(entry.key)
             if (waiter != null) {
+                activeLaneHolders.add(entry.key)
                 waiter.complete(true)
                 continue
             }
@@ -1313,12 +1341,17 @@ class TransferRepository @Inject constructor(
                         completionDeferreds[k]?.complete(Unit)
                         if (removedPending == null) removedPending = downloadQueue.remove(k)
                         if (removedPending == null) {
-                            val cancelResult = uploadScheduler.cancel(k)
-                            if (cancelResult == UploadLaneScheduler.CancelResult.REMOVED_FROM_QUEUE) {
-                                removedPending = pendingUploads.remove(k)
-                                removedWaiter = laneWaiters.remove(k)
-                            } else if (cancelResult == UploadLaneScheduler.CancelResult.WAS_ACTIVE) {
-                                processUploadQueueLocked()
+                            if (k in activeLaneHolders) {
+                                // A3: Active withUploadLane holder (e.g. split_lane_<group>) must keep its
+                                // scheduler slot until withUploadLane's NonCancellable finally releases it once.
+                            } else {
+                                val cancelResult = uploadScheduler.cancel(k)
+                                if (cancelResult == UploadLaneScheduler.CancelResult.REMOVED_FROM_QUEUE) {
+                                    removedPending = pendingUploads.remove(k)
+                                    removedWaiter = laneWaiters.remove(k)
+                                } else if (cancelResult == UploadLaneScheduler.CancelResult.WAS_ACTIVE) {
+                                    processUploadQueueLocked()
+                                }
                             }
                         }
                         uploadProgressListeners.remove(k)
@@ -1359,7 +1392,7 @@ class TransferRepository @Inject constructor(
                     activeDownloadId = null
                     processDownloadQueueLocked()
                 }
-                if (chain.any { uploadScheduler.markFinished(it) }) {
+                if (chain.any { it !in activeLaneHolders && uploadScheduler.markFinished(it) }) {
                     processUploadQueueLocked()
                 }
             }
@@ -1379,6 +1412,7 @@ class TransferRepository @Inject constructor(
             downloadQueue.clear()
             pendingUploads.clear()
             laneWaiters.clear()
+            activeLaneHolders.clear()
             uploadScheduler.clear()
             activeDownloadId = null
             completionDeferreds.values.forEach { it.complete(Unit) }

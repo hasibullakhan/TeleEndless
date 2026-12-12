@@ -120,6 +120,7 @@ fun PreviewScreen(
     val folders by viewModel.folders.collectAsState()
     val transfers by viewModel.transfers.collectAsState()
     val decryptedPaths by viewModel.decryptedPaths.collectAsState()
+    val emptyFilePaths by viewModel.emptyFilePaths.collectAsState()
     val isDecrypting by viewModel.isDecrypting.collectAsState()
     val isOpening by viewModel.isOpening.collectAsState()
     val previewLoading by viewModel.previewLoading.collectAsState()
@@ -152,6 +153,7 @@ fun PreviewScreen(
             folders = folders,
             transfers = transfers,
             decryptedPaths = decryptedPaths,
+            emptyFilePaths = emptyFilePaths,
             isDecrypting = isDecrypting,
             isOpening = isOpening,
             previewLoading = previewLoading,
@@ -186,6 +188,7 @@ fun PreviewPager(
     folders: List<DriveItem.Folder>,
     transfers: Map<String, TransferInfo>,
     decryptedPaths: Map<Long, String>,
+    emptyFilePaths: Map<Long, String> = emptyMap(),
     isDecrypting: Map<Long, Boolean>,
     isOpening: Map<Long, Boolean>,
     previewLoading: Map<Long, Boolean> = emptyMap(),
@@ -300,12 +303,14 @@ fun PreviewPager(
         actions = { page ->
             val file = items[page.coerceIn(0, items.lastIndex)]
             val bigFile = file.isSplit && file.totalParts > 1
+            val isEmptyZero = !file.isEncrypted && file.size == 0L && !file.isSplit
             val shown = when {
                 bigFile -> joins[file.id]?.path ?: file.localPath
                 file.isEncrypted -> decryptedPaths[file.id]
+                isEmptyZero -> emptyFilePaths[file.id]
                 else -> file.localPath
             }
-            if (file.localPath != null || (bigFile && !file.splitIncomplete && !file.isSplitUploadPending)) {
+            if (file.localPath != null || isEmptyZero || (bigFile && !file.splitIncomplete && !file.isSplitUploadPending)) {
                 ViewerAction(Icons.Default.DownloadForOffline, stringResource(R.string.save_success)) {
                     onSaveToDevice(file)
                 }
@@ -363,11 +368,13 @@ fun PreviewPager(
         }
 
         // An encrypted file's localPath is scrambled bytes: wait for the decrypted copy.
+        // An unencrypted 0-byte [EMPTY0] file uses a true 0-byte materialized cache file.
+        val isEmptyZero = !file.isEncrypted && file.size == 0L && !file.isSplit
         val validLocalPath = file.localPath?.takeIf { File(it).isFile }
-        val displayPath = if (file.isEncrypted) {
-            decryptedPaths[file.id]?.takeIf { File(it).isFile }
-        } else {
-            validLocalPath
+        val displayPath = when {
+            file.isEncrypted -> decryptedPaths[file.id]?.takeIf { File(it).isFile }
+            isEmptyZero -> emptyFilePaths[file.id]?.takeIf { File(it).isFile }
+            else -> validLocalPath
         }
 
         val decrypting = isDecrypting[file.id] ?: false
@@ -408,7 +415,7 @@ fun PreviewPager(
                 )
             }
             file.isSplit -> ViewerDarkTheme { SplitFilePreviewPlaceholder(file) }
-            isImage || isVideo -> DriveMediaPage(
+            (isImage || isVideo) && !isEmptyZero -> DriveMediaPage(
                 file = file,
                 state = state,
                 displayPath = displayPath,
@@ -700,7 +707,7 @@ fun PreviewContent(
                 }
             ) {
                 androidx.compose.animation.Crossfade(targetState = displayPath, label = "PreviewCrossfade") { path ->
-                    if (path != null) {
+                    if (path != null && (file.size > 0L || file.isEncrypted)) {
                         AsyncImage(
                             model = path,
                             contentDescription = null,

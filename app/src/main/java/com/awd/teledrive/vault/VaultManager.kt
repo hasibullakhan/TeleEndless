@@ -116,7 +116,8 @@ class VaultManager @Inject constructor(
     val intruders: IntruderStore,
     private val accountDatabaseManager: AccountDatabaseManager,
     private val transferRepository: com.awd.teledrive.data.repository.TransferRepository,
-    private val connectivityObserver: com.awd.teledrive.core.ConnectivityObserver
+    private val connectivityObserver: com.awd.teledrive.core.ConnectivityObserver,
+    private val telegramClient: com.awd.teledrive.data.remote.TelegramClient
 ) {
     companion object {
         private const val TAG = "VaultManager"
@@ -149,6 +150,11 @@ class VaultManager @Inject constructor(
     @Volatile private var prepareUploadJob: Job? = null
 
     fun cancelPreparingUploads() {
+        synchronized(uploadBatchLock) {
+            while (pendingUploadBatches.isNotEmpty()) {
+                pendingUploadBatches.removeFirst().keys.wipe()
+            }
+        }
         prepareUploadJob?.cancel()
         prepareUploadJob = null
         _preparingUploads.value = null
@@ -171,14 +177,27 @@ class VaultManager @Inject constructor(
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
     private var lastCloudKeyCheck = 0L
 
+    private val processStartedAt = System.currentTimeMillis()
+    private val vaultMoveLaunchLock = Any()
     private val activeVaultMoveJobs = ConcurrentHashMap<String, Job>()
+    private val activeVaultMoveSlots = ConcurrentHashMap<String, String>()
     private val cancelledVaultMoveJobIds = ConcurrentHashMap.newKeySet<String>()
     private val vaultMoveJobMutexes = ConcurrentHashMap<String, Mutex>()
     private val vaultMoveFloodUntilMs = ConcurrentHashMap<String, AtomicLong>()
+    private val supersededMoveEntries = ConcurrentHashMap<String, MutableSet<String>>()
     private val networkAvailableFlow = MutableStateFlow(true)
+    private val moveJobStores = ConcurrentHashMap<String, VaultMoveJobStore>()
 
-    private fun moveJobStore(slot: String): VaultMoveJobStore =
-        VaultMoveJobStore(File(store.dir(slot), "move_jobs"))
+    private data class PendingUploadBatch(val uris: List<Uri>, val folderId: String, val slot: String, val keys: VaultKeys)
+    private val uploadBatchLock = Any()
+    private val pendingUploadBatches = ArrayDeque<PendingUploadBatch>()
+
+    private fun moveJobStore(slot: String): VaultMoveJobStore {
+        val clean = slot.ifBlank { "default" }
+        return moveJobStores.computeIfAbsent(clean) { s ->
+            VaultMoveJobStore(File(store.dir(s), "move_jobs"))
+        }
+    }
 
     val activeVaultMoveOps: StateFlow<List<com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress>>
         get() = _activeVaultMoveOps.asStateFlow()
@@ -225,9 +244,12 @@ class VaultManager @Inject constructor(
         scope.launch {
             // The vault may be locked from outside (background timeout): reflect it.
             session.unlocked.collect { open ->
-                if (!open && _state.value is VaultState.Unlocked) {
-                    _entries.value = emptyList()
-                    _state.value = VaultState.Locked
+                if (!open) {
+                    cancelPreparingUploads()
+                    if (_state.value is VaultState.Unlocked) {
+                        _entries.value = emptyList()
+                        _state.value = VaultState.Locked
+                    }
                 }
             }
         }
@@ -239,6 +261,7 @@ class VaultManager @Inject constructor(
                 } else {
                     // Another Telegram account: its vault is a different one.
                     val hadActiveUploads = _transfers.value.any { it.isActive }
+                    cancelPreparingUploads()
                     session.lock()
                     _entries.value = emptyList()
                     // Wipe keys and cancel any queued uploads from the previous account so secret filenames
@@ -277,7 +300,10 @@ class VaultManager @Inject constructor(
         }
         scope.launch {
             transferRepository.cancelBackgroundOpEvents.collect { opId ->
-                if (activeVaultMoveJobs.containsKey(opId) || moveJobStore(slot()).load(opId) != null) {
+                if (activeVaultMoveJobs.containsKey(opId) ||
+                    activeVaultMoveSlots.containsKey(opId) ||
+                    moveJobStore(slot()).load(opId) != null
+                ) {
                     cancelVaultMove(opId)
                 }
             }
@@ -293,6 +319,14 @@ class VaultManager @Inject constructor(
                 networkAvailableFlow.value = online
                 if (online) {
                     resumeVaultMoveJobs(slot())
+                }
+            }
+        }
+        scope.launch {
+            telegramClient.slotUpdates.collect { slotUpdate ->
+                val auth = (slotUpdate.update as? TdApi.UpdateAuthorizationState)?.authorizationState
+                if (auth is TdApi.AuthorizationStateReady) {
+                    resumeVaultMoveJobs(slotUpdate.slotId)
                 }
             }
         }
@@ -521,6 +555,7 @@ class VaultManager @Inject constructor(
     }
 
     fun lock() {
+        cancelPreparingUploads()
         session.lock()
         _entries.value = emptyList()
         if (_state.value is VaultState.Unlocked) _state.value = VaultState.Locked
@@ -678,8 +713,12 @@ class VaultManager @Inject constructor(
 
     /** Reads Saved Messages again and replaces the list. Keeps the saved list when the cloud cannot be read. */
     suspend fun refresh(): Boolean {
-        val keys = session.currentKeys() ?: return false
-        if (!syncMutex.tryLock()) return false
+        val liveKeys = session.currentKeys() ?: return false
+        val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
+        if (!syncMutex.tryLock()) {
+            localKeys.wipe()
+            return false
+        }
         _syncing.value = true
         try {
             val slot = slot()
@@ -692,21 +731,31 @@ class VaultManager @Inject constructor(
                 emit(VaultNotice.OFFLINE_LIST)
                 return false
             }
-            val scanned = cloud.scan(slot, chat, keys)
+            val scanned = cloud.scan(slot, chat, localKeys)
             if (scanned == null) {
                 emit(VaultNotice.OFFLINE_LIST)
                 return false
             }
-            if (session.currentKeys() !== keys || slot() != slot) return false
-            // A file uploaded while the scan ran may be missing from it: keep what was added in the last 2 minutes.
+            if (session.currentKeys() !== liveKeys || slot() != slot) return false
+            // A file uploaded while the scan ran may be missing from it: keep what was added in the last 2 minutes,
+            // except drop any stale optimistic folder with messageId == 0L that is no longer being created.
             val now = System.currentTimeMillis()
             val have = scanned.map { it.id }.toHashSet()
-            val extras = recentAdds.values.filter { now - it.first < 120_000L && it.second.id !in have }.map { it.second }
+            val extras = recentAdds.values
+                .filter { (_, entry) ->
+                    entry.id !in have &&
+                        (entry.messageId != 0L || pendingFolderCreates.containsKey(entry.id))
+                }
+                .filter { now - it.first < 120_000L }
+                .map { it.second }
             val pendingTargets = VaultMoveOverlay.pendingTargetsByEntryId(moveJobStore(slot).loadAll())
             val merged = VaultMoveOverlay.applyPendingMoves(scanned + extras, pendingTargets)
-            recentAdds.entries.removeIf { now - it.value.first >= 120_000L }
+            recentAdds.entries.removeIf {
+                now - it.value.first >= 120_000L ||
+                    (it.value.second.messageId == 0L && !pendingFolderCreates.containsKey(it.key))
+            }
             _entries.value = merged
-            store.writeIndex(slot, keys, merged)
+            store.writeIndex(slot, localKeys, merged)
             purgeExpiredTrash()
             return true
         } catch (e: CancellationException) {
@@ -716,6 +765,7 @@ class VaultManager @Inject constructor(
             emit(VaultNotice.OFFLINE_LIST)
             return false
         } finally {
+            localKeys.wipe()
             _syncing.value = false
             syncMutex.unlock()
         }
@@ -752,20 +802,27 @@ class VaultManager @Inject constructor(
 
     /** Writes the changed entry to its Telegram message, then to the list. */
     private suspend fun rewrite(old: VaultEntry, changed: VaultEntry): Boolean {
-        val keys = session.currentKeys() ?: return false
-        val slot = slot()
-        val chat = chatId(slot) ?: return false
-        val msgId = resolveMessageId(old)
-        if (msgId == 0L) return false
-        val withId = when (changed) {
-            is VaultEntry.File -> changed.copy(messageId = msgId)
-            is VaultEntry.Folder -> changed.copy(messageId = msgId)
+        val keys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return false
+        try {
+            val slot = slot()
+            val chat = chatId(slot) ?: return false
+            val msgId = resolveMessageId(old)
+            if (msgId == 0L) return false
+            if (session.currentKeys() == null || slot() != slot) return false
+            val withId = when (changed) {
+                is VaultEntry.File -> changed.copy(messageId = msgId)
+                is VaultEntry.Folder -> changed.copy(messageId = msgId)
+            }
+            val caption = captionFor(keys, withId)
+            if (caption.length > VaultTag.MAX_CAPTION) return false
+            if (!cloud.editCaption(slot, chat, msgId, caption)) return false
+            if (session.currentKeys() != null && slot() == slot) {
+                putEntry(withId)
+            }
+            return true
+        } finally {
+            keys.wipe()
         }
-        val caption = captionFor(keys, withId)
-        if (caption.length > VaultTag.MAX_CAPTION) return false
-        if (!cloud.editCaption(slot, chat, msgId, caption)) return false
-        putEntry(withId)
-        return true
     }
 
     private fun nowSec(): Long = System.currentTimeMillis() / 1000L
@@ -810,13 +867,26 @@ class VaultManager @Inject constructor(
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "createFolder failed: ${e.message}")
-                if (slot() == slot) {
-                    _entries.update { list -> list.filter { it.id != id } }
-                    recentAdds.remove(id)
-                    persistIndex()
+                // Reconcile against cloud before removing: an upload timeout can happen after Telegram accepted the message.
+                val landed = runCatching {
+                    cloud.scan(slot, chat, keys)?.firstOrNull { it is VaultEntry.Folder && it.id == id } as? VaultEntry.Folder
+                }.getOrNull()
+                if (landed != null && landed.messageId != 0L) {
+                    if (slot() == slot) {
+                        putEntry(landed)
+                        recentAdds[id] = System.currentTimeMillis() to landed
+                        persistIndex()
+                    }
+                    pendingMsgId.complete(landed.messageId)
+                } else {
+                    if (slot() == slot) {
+                        _entries.update { list -> list.filter { it.id != id } }
+                        recentAdds.remove(id)
+                        persistIndex()
+                    }
+                    pendingMsgId.complete(0L)
+                    emit(VaultNotice.ACTION_FAILED)
                 }
-                pendingMsgId.complete(0L)
-                emit(VaultNotice.ACTION_FAILED)
             } finally {
                 pendingFolderCreates.remove(id, pendingMsgId)
                 tmp.delete()
@@ -827,6 +897,8 @@ class VaultManager @Inject constructor(
     }
 
     suspend fun rename(entry: VaultEntry, newName: String): Boolean = withContext(Dispatchers.IO) {
+        val slot = slot()
+        supersedePendingMoveItems(slot, setOf(entry.id))
         val clean = VaultMeta.cleanName(newName)
         val changed = when (entry) {
             is VaultEntry.File -> entry.copy(name = clean)
@@ -855,24 +927,78 @@ class VaultManager @Inject constructor(
         }
     }
 
+    /**
+     * Marks any still-PENDING move items for [entryIds] in [slot] as SKIPPED before a newer
+     * rename, move, trash, restore, or permanent delete runs so an older background move worker
+     * can never overwrite the newer encrypted caption in Telegram.
+     */
+    private suspend fun supersedePendingMoveItems(slot: String, entryIds: Set<String>) {
+        if (entryIds.isEmpty()) return
+        val cleanSlot = slot.ifBlank { "default" }
+        val jobStore = moveJobStore(cleanSlot)
+        val jobs = runCatching { jobStore.loadAll() }.getOrDefault(emptyList())
+        for (job in jobs) {
+            val jobMutex = vaultMoveJobMutexes.getOrPut(job.jobId) { Mutex() }
+            jobMutex.withLock {
+                val latest = runCatching { jobStore.load(job.jobId) }.getOrNull() ?: return@withLock
+                val updated = VaultMoveOverlay.supersedeEntries(latest, entryIds)
+                if (updated !== latest) {
+                    supersededMoveEntries.getOrPut(job.jobId) { ConcurrentHashMap.newKeySet() }.addAll(entryIds)
+                    runCatching { jobStore.save(updated) }
+                }
+            }
+        }
+    }
+
     fun cancelVaultMove(opId: String) {
         cancelledVaultMoveJobIds.add(opId)
         transferRepository.removeBackgroundOp(opId)
-        val running = activeVaultMoveJobs.remove(opId)
+        var targetSlot: String? = null
+        val running = synchronized(vaultMoveLaunchLock) {
+            targetSlot = activeVaultMoveSlots.remove(opId)
+            activeVaultMoveJobs.remove(opId)
+        }
         running?.cancel()
-        val currentSlot = slot()
+        val resolvedSlot = targetSlot ?: slot()
         scope.launch {
             runCatching { running?.join() }
-            runCatching { moveJobStore(currentSlot).delete(opId) }
+            runCatching { moveJobStore(resolvedSlot).delete(opId) }
+            supersededMoveEntries.remove(opId)
             vaultMoveJobMutexes.remove(opId)
         }
+    }
+
+    /**
+     * Stops and awaits all running Vault move jobs belonging to [slot], clears their progress
+     * indicators, and deletes their journals. Called before wiping slot storage on logout.
+     */
+    suspend fun stopAndCancelVaultMovesForSlot(slot: String) {
+        val clean = slot.ifBlank { "default" }
+        val toStop = synchronized(vaultMoveLaunchLock) {
+            val matchingIds = activeVaultMoveSlots.entries
+                .filter { it.value == clean }
+                .map { it.key }
+            matchingIds.mapNotNull { id ->
+                cancelledVaultMoveJobIds.add(id)
+                activeVaultMoveSlots.remove(id)
+                supersededMoveEntries.remove(id)
+                transferRepository.removeBackgroundOp(id)
+                activeVaultMoveJobs.remove(id)?.also { it.cancel() }
+            }
+        }
+        toStop.forEach { runCatching { it.join() } }
+        runCatching { moveJobStore(clean).deleteAll() }
     }
 
     fun resumeVaultMoveJobs(targetSlot: String = slot()) {
         val cleanSlot = targetSlot.ifBlank { "default" }
         scope.launch {
             val jobStore = moveJobStore(cleanSlot)
-            runCatching { jobStore.orphanDirs().forEach { it.deleteRecursively() } }
+            runCatching {
+                jobStore.orphanDirs()
+                    .filter { it.lastModified() < processStartedAt }
+                    .forEach { it.deleteRecursively() }
+            }
             val pending = runCatching { jobStore.loadAll() }.getOrDefault(emptyList())
             if (pending.isEmpty()) return@launch
             if (!cloud.isReady(cleanSlot)) return@launch
@@ -887,26 +1013,38 @@ class VaultManager @Inject constructor(
     }
 
     private fun launchVaultMoveJob(slot: String, job: VaultMoveJob) {
+        val cleanSlot = slot.ifBlank { "default" }
         val jobId = job.jobId
-        val existing = activeVaultMoveJobs[jobId]
-        if (existing != null && existing.isActive) return
-        cancelledVaultMoveJobIds.remove(jobId)
-        val launched = scope.launch {
-            try {
-                runVaultMoveJob(slot, jobId)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                Log.w(TAG, "Vault move job $jobId stopped unexpectedly: ${e.message}")
-            } finally {
-                activeVaultMoveJobs.remove(jobId)
-                transferRepository.removeBackgroundOp(jobId)
+        var myJob: Job? = null
+        val jobToStart: Job = synchronized(vaultMoveLaunchLock) {
+            val existing = activeVaultMoveJobs[jobId]
+            if (existing != null && existing.isActive) return
+            cancelledVaultMoveJobIds.remove(jobId)
+            val created = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                try {
+                    runVaultMoveJob(cleanSlot, jobId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w(TAG, "Vault move job $jobId stopped unexpectedly: ${e.message}")
+                } finally {
+                    val removed = synchronized(vaultMoveLaunchLock) {
+                        val self = myJob
+                        val wasRemoved = self != null && activeVaultMoveJobs.remove(jobId, self)
+                        if (wasRemoved) activeVaultMoveSlots.remove(jobId)
+                        wasRemoved
+                    }
+                    if (removed) {
+                        transferRepository.removeBackgroundOp(jobId)
+                    }
+                }
             }
+            myJob = created
+            activeVaultMoveJobs[jobId] = created
+            activeVaultMoveSlots[jobId] = cleanSlot
+            created
         }
-        val prev = activeVaultMoveJobs.putIfAbsent(jobId, launched)
-        if (prev != null && prev.isActive) {
-            launched.cancel()
-        }
+        jobToStart.start()
     }
 
     private suspend fun runVaultMoveJob(slot: String, jobId: String) {
@@ -940,7 +1078,7 @@ class VaultManager @Inject constructor(
                 nextItems[index] = transform(nextItems[index])
                 val updated = currentJob.copy(items = nextItems)
                 currentJob = updated
-                jobStore.save(updated)
+                runCatching { jobStore.save(updated) }
                 publishProgress(updated)
                 updated
             }
@@ -984,6 +1122,14 @@ class VaultManager @Inject constructor(
                                 awaitNetworkAndFloodGate()
                                 val item = currentJob.items[idx]
                                 if (item.state != VaultMoveItemState.PENDING) break
+                                if (item.entryId in supersededMoveEntries[jobId].orEmpty()) {
+                                    updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED) }
+                                    break
+                                }
+                                if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                    updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED, attempts = attempt) }
+                                    break
+                                }
 
                                 when (val res = cloud.editCaptionDetailed(slot, currentJob.chatId, item.messageId, item.sealedCaption)) {
                                     is VaultCloud.EditCaptionResult.Ok -> {
@@ -1000,6 +1146,11 @@ class VaultManager @Inject constructor(
                                     }
                                     is VaultCloud.EditCaptionResult.TransientError -> {
                                         attempt++
+                                        updateItemAt(idx) { it.copy(attempts = attempt) }
+                                        if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                            updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED, attempts = attempt) }
+                                            break
+                                        }
                                         delay(com.awd.teledrive.data.repository.MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
                                     }
                                 }
@@ -1013,6 +1164,7 @@ class VaultManager @Inject constructor(
         val finalJob = currentJob
         if (finalJob.isComplete && !isCancelled()) {
             runCatching { jobStore.delete(jobId) }
+            supersededMoveEntries.remove(jobId)
             vaultMoveJobMutexes.remove(jobId)
             transferRepository.removeBackgroundOp(jobId)
             transferRepository.emitBackgroundOpCompleted(
@@ -1038,6 +1190,8 @@ class VaultManager @Inject constructor(
             emit(VaultNotice.ACTION_FAILED)
             return@withContext false
         }
+
+        supersedePendingMoveItems(slot, items.map { it.id }.toSet())
 
         val updatedById = LinkedHashMap<String, VaultEntry>(items.size)
         val jobItems = ArrayList<VaultMoveJobItem>(items.size)
@@ -1102,10 +1256,113 @@ class VaultManager @Inject constructor(
             createdAt = System.currentTimeMillis(),
             items = jobItems
         )
-        moveJobStore(slot).save(job)
+        runCatching { moveJobStore(slot).save(job) }
         launchVaultMoveJob(slot, job)
         if (anyFailedToPrepare) emit(VaultNotice.ACTION_FAILED)
         !anyFailedToPrepare
+    }
+
+    /**
+     * Runs a resilient caption-edit batch (for Trash or Restore) inside [VaultManager]'s own scope
+     * so leaving the Vault screen never aborts in-flight Telegram edits, and FLOOD_WAITs are retried
+     * safely with the shared per-slot gate.
+     */
+    private suspend fun executeResilientCaptionBatch(
+        slot: String,
+        chat: Long,
+        keys: VaultKeys,
+        updates: Map<String, Pair<VaultEntry, VaultEntry>>
+    ): Boolean {
+        val task = scope.async {
+            try {
+                // Pre-resolve and seal captions while key copy is alive.
+                val sealedItems = ArrayList<Triple<VaultEntry, Long, String>>(updates.size)
+                val failedOriginals = java.util.Collections.synchronizedList(ArrayList<VaultEntry>())
+                for ((old, changed) in updates.values) {
+                    val msgId = resolveMessageId(old)
+                    if (msgId == 0L) {
+                        failedOriginals.add(old)
+                        continue
+                    }
+                    val withId = when (changed) {
+                        is VaultEntry.File -> changed.copy(messageId = msgId)
+                        is VaultEntry.Folder -> changed.copy(messageId = msgId)
+                    }
+                    val caption = captionFor(keys, withId)
+                    if (caption.length > VaultTag.MAX_CAPTION) {
+                        failedOriginals.add(old)
+                        continue
+                    }
+                    sealedItems.add(Triple(old, msgId, caption))
+                }
+
+                coroutineScope {
+                    sealedItems.map { (old, msgId, caption) ->
+                        async {
+                            bulkEditGate.withPermit {
+                                var attempt = 0
+                                while (true) {
+                                    val gateUntil = vaultMoveFloodUntilMs[slot]?.get() ?: 0L
+                                    val remainingMs = gateUntil - System.currentTimeMillis()
+                                    if (remainingMs > 0L) {
+                                        delay(minOf(remainingMs, 2_000L))
+                                        continue
+                                    }
+                                    if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                        failedOriginals.add(old)
+                                        break
+                                    }
+                                    when (val res = cloud.editCaptionDetailed(slot, chat, msgId, caption)) {
+                                        is VaultCloud.EditCaptionResult.Ok -> break
+                                        is VaultCloud.EditCaptionResult.FloodWait -> {
+                                            recordVaultMoveFloodWait(slot, res.retryAfterSec)
+                                            continue
+                                        }
+                                        is VaultCloud.EditCaptionResult.TerminalError -> {
+                                            failedOriginals.add(old)
+                                            break
+                                        }
+                                        is VaultCloud.EditCaptionResult.TransientError -> {
+                                            attempt++
+                                            if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                                failedOriginals.add(old)
+                                                break
+                                            }
+                                            delay(com.awd.teledrive.data.repository.MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+
+                if (failedOriginals.isNotEmpty() && slot() == slot) {
+                    val rollback = failedOriginals.associateBy { it.id }
+                    if (session.currentKeys() != null) {
+                        _entries.update { list -> list.map { rollback[it.id] ?: it } }
+                        persistIndex()
+                    } else {
+                        // Vault locked while edits were running: keep on-disk encrypted index consistent.
+                        store.readIndex(slot, keys)?.let { cached ->
+                            val fixed = cached.map { rollback[it.id] ?: it }
+                            store.writeIndex(slot, keys, fixed)
+                        }
+                    }
+                    emit(VaultNotice.ACTION_FAILED)
+                    return@async false
+                }
+                true
+            } finally {
+                keys.wipe()
+            }
+        }
+        return try {
+            task.await()
+        } catch (ce: CancellationException) {
+            // Caller (e.g. VaultViewModel) left screen while task continues safely in VaultManager.scope.
+            true
+        }
     }
 
     suspend fun moveToTrash(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
@@ -1117,6 +1374,7 @@ class VaultManager @Inject constructor(
             emit(VaultNotice.ACTION_FAILED)
             return@withContext false
         }
+        supersedePendingMoveItems(slot, items.map { it.id }.toSet())
         val now = nowSec()
         val updates = items.associate { entry ->
             val changed: VaultEntry = when (entry) {
@@ -1125,40 +1383,11 @@ class VaultManager @Inject constructor(
             }
             entry.id to (entry to changed)
         }
-        // Apply immediately in memory so large Vault bulk deletes feel instant, then sync captions in parallel.
+        // Apply immediately in memory so large Vault bulk deletes feel instant, then sync captions reliably.
         _entries.update { list -> list.map { updates[it.id]?.second ?: it } }
         persistIndex()
 
-        try {
-            val failedOriginals = coroutineScope {
-                updates.values.map { (old, changed) ->
-                    async {
-                        bulkEditGate.withPermit {
-                            val msgId = resolveMessageId(old)
-                            if (msgId == 0L) return@withPermit old
-                            val withId = when (changed) {
-                                is VaultEntry.File -> changed.copy(messageId = msgId)
-                                is VaultEntry.Folder -> changed.copy(messageId = msgId)
-                            }
-                            val caption = captionFor(keys, withId)
-                            val ok = caption.length <= VaultTag.MAX_CAPTION && cloud.editCaption(slot, chat, msgId, caption)
-                            if (ok) null else old
-                        }
-                    }
-                }.awaitAll().filterNotNull()
-            }
-
-            if (failedOriginals.isNotEmpty() && slot() == slot) {
-                val rollback = failedOriginals.associateBy { it.id }
-                _entries.update { list -> list.map { rollback[it.id] ?: it } }
-                persistIndex()
-                emit(VaultNotice.ACTION_FAILED)
-                return@withContext false
-            }
-            true
-        } finally {
-            keys.wipe()
-        }
+        executeResilientCaptionBatch(slot, chat, keys, updates)
     }
 
     suspend fun restore(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
@@ -1170,6 +1399,7 @@ class VaultManager @Inject constructor(
             emit(VaultNotice.ACTION_FAILED)
             return@withContext false
         }
+        supersedePendingMoveItems(slot, items.map { it.id }.toSet())
         val all = _entries.value
         val updates = items.associate { entry ->
             val parentOk = entry.parentId == VaultTree.ROOT ||
@@ -1184,48 +1414,24 @@ class VaultManager @Inject constructor(
         _entries.update { list -> list.map { updates[it.id]?.second ?: it } }
         persistIndex()
 
-        try {
-            val failedOriginals = coroutineScope {
-                updates.values.map { (old, changed) ->
-                    async {
-                        bulkEditGate.withPermit {
-                            val msgId = resolveMessageId(old)
-                            if (msgId == 0L) return@withPermit old
-                            val withId = when (changed) {
-                                is VaultEntry.File -> changed.copy(messageId = msgId)
-                                is VaultEntry.Folder -> changed.copy(messageId = msgId)
-                            }
-                            val caption = captionFor(keys, withId)
-                            val ok = caption.length <= VaultTag.MAX_CAPTION && cloud.editCaption(slot, chat, msgId, caption)
-                            if (ok) null else old
-                        }
-                    }
-                }.awaitAll().filterNotNull()
-            }
-
-            if (failedOriginals.isNotEmpty() && slot() == slot) {
-                val rollback = failedOriginals.associateBy { it.id }
-                _entries.update { list -> list.map { rollback[it.id] ?: it } }
-                persistIndex()
-                emit(VaultNotice.ACTION_FAILED)
-                return@withContext false
-            }
-            true
-        } finally {
-            keys.wipe()
-        }
+        executeResilientCaptionBatch(slot, chat, keys, updates)
     }
 
     /** Deletes for good: the Telegram messages of the items (and everything inside folders) are removed. */
     suspend fun deleteForever(items: List<VaultEntry>): Boolean = withContext(Dispatchers.IO) {
         val slot = slot()
         val chat = chatId(slot) ?: run { emit(VaultNotice.ACTION_FAILED); return@withContext false }
+        supersedePendingMoveItems(slot, items.map { it.id }.toSet())
         items.forEach { pendingFolderCreates[it.id]?.await() }
         val local = _entries.value
         val refreshed = items.any { it is VaultEntry.Folder || (it is VaultEntry.File && it.partCount > 1) }
         val all = if (refreshed) {
-            val keys = session.currentKeys() ?: return@withContext false
-            cloud.scan(slot, chat, keys) ?: return@withContext false
+            val localKeys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return@withContext false
+            try {
+                cloud.scan(slot, chat, localKeys) ?: return@withContext false
+            } finally {
+                localKeys.wipe()
+            }
         } else local
         val doomed = LinkedHashMap<String, VaultEntry>()
         for (e in items) {
@@ -1237,6 +1443,7 @@ class VaultManager @Inject constructor(
             doomed[e.id] = current
             if (e is VaultEntry.Folder) VaultTree.descendants(all, e.id).forEach { doomed[it.id] = it }
         }
+        supersedePendingMoveItems(slot, doomed.keys)
         val removed = mutableSetOf<String>()
         val files = doomed.values.filterIsInstance<VaultEntry.File>()
         val partIds = files.flatMap { it.partIds }
@@ -1279,66 +1486,103 @@ class VaultManager @Inject constructor(
 
     // ---- upload ---------------------------------------------------------------------------------------------
 
-    /** Adds files to the upload queue. Each is encrypted on the phone, then sent to Saved Messages. */
+    /**
+     * Adds files to the upload queue. Each is encrypted on the phone, then sent to Saved Messages.
+     * If a previous batch is still being prepared, subsequent picks are queued instead of dropped.
+     */
     fun enqueueUploads(uris: List<Uri>, folderId: String) {
-        if (uris.isEmpty() || prepareUploadJob?.isActive == true) return
+        if (uris.isEmpty()) return
         val baseKeys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return
         val slot = slot()
-        val batchBaseMs = System.currentTimeMillis()
-        val total = uris.size
-        _preparingUploads.value = 0 to total
-        prepareUploadJob = scope.launch {
-            try {
-                val gate = Semaphore(6)
-                val completed = AtomicInteger(0)
-                val lastUiUpdateMs = AtomicLong(0L)
-                val described = coroutineScope {
-                    uris.map { uri ->
-                        async {
-                            gate.withPermit {
-                                ensureActive()
-                                val meta = com.awd.teledrive.core.utils.FileTimestampResolver.inspectUriFast(context, uri)
-                                val done = completed.incrementAndGet()
-                                val now = android.os.SystemClock.uptimeMillis()
-                                val prev = lastUiUpdateMs.get()
-                                if (done == total || (now - prev >= 40L && lastUiUpdateMs.compareAndSet(prev, now))) {
-                                    _preparingUploads.value = done to total
+        val batch = PendingUploadBatch(uris.toList(), folderId, slot, baseKeys)
+        synchronized(uploadBatchLock) {
+            pendingUploadBatches.addLast(batch)
+            if (prepareUploadJob?.isActive == true) return
+            prepareUploadJob = scope.launch {
+                drainPendingUploadBatches()
+            }
+        }
+    }
+
+    private suspend fun drainPendingUploadBatches() {
+        try {
+            while (true) {
+                val batch = synchronized(uploadBatchLock) {
+                    if (pendingUploadBatches.isEmpty()) {
+                        prepareUploadJob = null
+                        null
+                    } else {
+                        pendingUploadBatches.removeFirst()
+                    }
+                } ?: break
+
+                try {
+                    if (slot() != batch.slot || session.currentKeys() == null) {
+                        continue
+                    }
+                    val batchBaseMs = System.currentTimeMillis()
+                    val total = batch.uris.size
+                    _preparingUploads.value = 0 to total
+                    val gate = Semaphore(6)
+                    val completed = AtomicInteger(0)
+                    val lastUiUpdateMs = AtomicLong(0L)
+                    val described = coroutineScope {
+                        batch.uris.map { uri ->
+                            async {
+                                gate.withPermit {
+                                    ensureActive()
+                                    val meta = com.awd.teledrive.core.utils.FileTimestampResolver.inspectUriFast(context, uri)
+                                    val done = completed.incrementAndGet()
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    val prev = lastUiUpdateMs.get()
+                                    if (done == total || (now - prev >= 40L && lastUiUpdateMs.compareAndSet(prev, now))) {
+                                        _preparingUploads.value = done to total
+                                    }
+                                    uri to meta
                                 }
-                                uri to meta
                             }
-                        }
-                    }.awaitAll()
-                }
-                val resolvedMs = com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(
-                    candidates = described.map { it.second.timestampMillis },
-                    batchBaseMs = batchBaseMs
-                )
-                val newTransfers = ArrayList<VaultTransfer>(described.size)
-                val newJobs = ArrayList<UploadJob>(described.size)
-                described.forEachIndexed { idx, (uri, meta) ->
-                    val id = VaultMeta.newId()
-                    val createdSec = (resolvedMs[idx] / 1000L).coerceAtLeast(1L)
-                    newTransfers.add(
-                        VaultTransfer(
-                            id = id,
-                            name = meta.displayName,
-                            totalBytes = meta.sizeBytes.coerceAtLeast(0),
-                            doneBytes = 0,
-                            phase = TransferPhase.QUEUED,
-                            folderId = folderId,
-                            mime = meta.mimeType
-                        )
+                        }.awaitAll()
+                    }
+                    if (slot() != batch.slot || session.currentKeys() == null) {
+                        continue
+                    }
+                    val resolvedMs = com.awd.teledrive.core.utils.FileTimestampResolver.resolveBatchMillis(
+                        candidates = described.map { it.second.timestampMillis },
+                        batchBaseMs = batchBaseMs
                     )
-                    val job = UploadJob(id, uri, folderId, slot, createdSec = createdSec)
-                    job.keys = VaultKeys(baseKeys.vaultKey.copyOf())
-                    jobs[id] = job
-                    newJobs.add(job)
+                    val newTransfers = ArrayList<VaultTransfer>(described.size)
+                    val newJobs = ArrayList<UploadJob>(described.size)
+                    described.forEachIndexed { idx, (uri, meta) ->
+                        val id = VaultMeta.newId()
+                        val createdSec = (resolvedMs[idx] / 1000L).coerceAtLeast(1L)
+                        newTransfers.add(
+                            VaultTransfer(
+                                id = id,
+                                name = meta.displayName,
+                                totalBytes = meta.sizeBytes.coerceAtLeast(0),
+                                doneBytes = 0,
+                                phase = TransferPhase.QUEUED,
+                                folderId = batch.folderId,
+                                mime = meta.mimeType
+                            )
+                        )
+                        val job = UploadJob(id, uri, batch.folderId, batch.slot, createdSec = createdSec)
+                        job.keys = VaultKeys(batch.keys.vaultKey.copyOf())
+                        jobs[id] = job
+                        newJobs.add(job)
+                    }
+                    _transfers.update { it + newTransfers }
+                    newJobs.forEach { uploadQueue.trySend(it) }
+                } finally {
+                    batch.keys.wipe()
                 }
-                _transfers.update { it + newTransfers }
-                newJobs.forEach { uploadQueue.trySend(it) }
-            } finally {
-                baseKeys.wipe()
-                _preparingUploads.value = null
+            }
+        } finally {
+            _preparingUploads.value = null
+            synchronized(uploadBatchLock) {
+                while (pendingUploadBatches.isNotEmpty()) {
+                    pendingUploadBatches.removeFirst().keys.wipe()
+                }
                 prepareUploadJob = null
             }
         }

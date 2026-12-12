@@ -94,13 +94,18 @@ class VaultMoveJobStore(private val dir: File) {
     }
 
     @Synchronized
+    fun deleteAll() {
+        dir.listFiles { f -> f.isDirectory }?.forEach { it.deleteRecursively() }
+    }
+
+    @Synchronized
     fun orphanDirs(): List<File> =
         dir.listFiles { f -> f.isDirectory && !File(f, "job.json").isFile }?.toList() ?: emptyList()
 }
 
 /**
  * Pure helper ensuring a concurrent Vault cloud scan never reverts items whose move captions
- * are still being synced in the background.
+ * are still being synced in the background, and newer operations cleanly supersede pending moves.
  */
 object VaultMoveOverlay {
     fun pendingTargetsByEntryId(jobs: List<VaultMoveJob>): Map<String, String> {
@@ -127,5 +132,24 @@ object VaultMoveOverlay {
                 is VaultEntry.Folder -> if (entry.parentId == target) entry else entry.copy(parentId = target)
             }
         }
+    }
+
+    /**
+     * Marks any still-PENDING item in [job] whose entry id is in [entryIds] as SKIPPED so a newer
+     * rename, move, trash, restore, or permanent delete cannot be overwritten by an older move job.
+     * Returns the exact [job] instance unchanged when no item is affected.
+     */
+    fun supersedeEntries(job: VaultMoveJob, entryIds: Set<String>): VaultMoveJob {
+        if (entryIds.isEmpty()) return job
+        var changed = false
+        val nextItems = job.items.map { item ->
+            if (item.state == VaultMoveItemState.PENDING && item.entryId in entryIds) {
+                changed = true
+                item.copy(state = VaultMoveItemState.SKIPPED)
+            } else {
+                item
+            }
+        }
+        return if (changed) job.copy(items = nextItems) else job
     }
 }

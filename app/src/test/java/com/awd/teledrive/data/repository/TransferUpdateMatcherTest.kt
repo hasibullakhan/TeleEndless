@@ -64,4 +64,72 @@ class TransferUpdateMatcherTest {
         assertEquals(".mp4", TransferUpdateMatcher.dedupeSafExtension(".mp4", "mp4"))
         assertEquals("notes.txt", TransferUpdateMatcher.dedupeSafExtension("notes.txt", null))
     }
+
+    @Test
+    fun matchInMemoryTransferKey_isolatesSharedUniqueIdAndLocalPathAcrossSlots() {
+        val sharedUnique = "AgAD_SHARED_FILE"
+        val sharedPath = "/cache/upload_tmp/shared.pdf"
+        val keyA = "up_slot_a"
+        val keyB = "up_slot_b"
+
+        val byLocal = mapOf(
+            ("slot_a" to sharedPath) to keyA,
+            ("slot_b" to sharedPath) to keyB
+        )
+        val byUnique = mapOf(
+            ("slot_a" to sharedUnique) to keyA,
+            ("slot_b" to sharedUnique) to keyB
+        )
+        val byFileId = mapOf(
+            ("slot_a" to 99) to keyA,
+            ("slot_b" to 99) to keyB
+        )
+        val inMemory = setOf(keyA, keyB)
+        val slots = mapOf(keyA to "slot_a", keyB to "slot_b")
+
+        assertEquals(
+            keyA,
+            TransferUpdateMatcher.matchInMemoryTransferKey(
+                updateSlot = "slot_a",
+                localPath = sharedPath,
+                uniqueId = sharedUnique,
+                fileId = 99,
+                keyBySlotLocalPath = byLocal,
+                keyBySlotUniqueId = byUnique,
+                keyBySlotFileId = byFileId,
+                inMemoryKeys = inMemory,
+                transferSlots = slots,
+                activeSlot = "slot_b"
+            )
+        )
+        assertEquals(
+            keyB,
+            TransferUpdateMatcher.matchInMemoryTransferKey(
+                updateSlot = "slot_b",
+                localPath = sharedPath,
+                uniqueId = sharedUnique,
+                fileId = 99,
+                keyBySlotLocalPath = byLocal,
+                keyBySlotUniqueId = byUnique,
+                keyBySlotFileId = byFileId,
+                inMemoryKeys = inMemory,
+                transferSlots = slots,
+                activeSlot = "slot_a"
+            )
+        )
+        assertNull(
+            TransferUpdateMatcher.matchInMemoryTransferKey(
+                updateSlot = "slot_c",
+                localPath = sharedPath,
+                uniqueId = sharedUnique,
+                fileId = 99,
+                keyBySlotLocalPath = byLocal,
+                keyBySlotUniqueId = byUnique,
+                keyBySlotFileId = byFileId,
+                inMemoryKeys = inMemory,
+                transferSlots = slots,
+                activeSlot = "slot_a"
+            )
+        )
+    }
 }

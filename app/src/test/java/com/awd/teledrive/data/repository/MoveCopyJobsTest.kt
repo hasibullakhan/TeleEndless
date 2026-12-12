@@ -209,4 +209,61 @@ class MoveCopyJobsTest {
             )
         )
     }
+
+    @Test
+    fun crashDedupClassifiesPendingAndFailedCandidatesSafely() {
+        val sentAtMs = 1_700_000_500_000L
+        val item = sampleItem(sentAtMs = sentAtMs, remoteUniqueId = "AgAD12345")
+        val caption = "photo_10.jpg\n[VF:vf_1]"
+
+        assertEquals(
+            MoveCopyQueuePlanner.InterruptedCopyMatch.CONFIRMED_SENT,
+            MoveCopyQueuePlanner.classifyInterruptedDestinationCopy(
+                item, caption, caption, 1_700_000_505L, "AgAD12345",
+                MoveCopyQueuePlanner.CandidateSendState.SENT
+            )
+        )
+        assertEquals(
+            MoveCopyQueuePlanner.InterruptedCopyMatch.STILL_PENDING,
+            MoveCopyQueuePlanner.classifyInterruptedDestinationCopy(
+                item, caption, caption, 1_700_000_505L, "AgAD12345",
+                MoveCopyQueuePlanner.CandidateSendState.PENDING
+            )
+        )
+        assertEquals(
+            MoveCopyQueuePlanner.InterruptedCopyMatch.FAILED_COPY,
+            MoveCopyQueuePlanner.classifyInterruptedDestinationCopy(
+                item, caption, caption, 1_700_000_505L, "AgAD12345",
+                MoveCopyQueuePlanner.CandidateSendState.FAILED
+            )
+        )
+        assertFalse(
+            MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                item, caption, caption, 1_700_000_505L, "AgAD12345",
+                MoveCopyQueuePlanner.CandidateSendState.PENDING
+            )
+        )
+        assertFalse(
+            MoveCopyQueuePlanner.matchesInterruptedDestinationCopy(
+                item, caption, caption, 1_700_000_505L, "AgAD12345",
+                MoveCopyQueuePlanner.CandidateSendState.FAILED
+            )
+        )
+    }
+
+    @Test
+    fun terminalErrorsAndAttemptCapPreventInfiniteRetryLoops() {
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(404, "Not Found"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "Message not found"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "Message can't be edited"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_NOT_FOUND"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "MESSAGE_ID_INVALID"))
+        assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(400, "FILE_REFERENCE_EXPIRED"))
+        assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(429, "Too Many Requests: retry after 10"))
+        assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(502, "Bad Gateway"))
+
+        assertFalse(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS - 1))
+        assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS))
+        assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS + 2))
+    }
 }

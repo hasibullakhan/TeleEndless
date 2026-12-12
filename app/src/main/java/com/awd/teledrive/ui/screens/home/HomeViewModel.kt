@@ -688,6 +688,9 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    suspend fun estimateOfflineDownloadBytes(items: List<DriveItem>): Pair<Int, Long> =
+        driveRepository.estimateOfflineDownloadBytes(items)
+
     fun moveItems(ids: Set<Long>, targetChatId: Long) {
         val fromChatId = _currentFolderId.value ?: driveRepository.getSavedMessagesChatId()
         val destination = if (targetChatId == 0L) driveRepository.getSavedMessagesChatId() else targetChatId
@@ -760,6 +763,10 @@ class HomeViewModel @Inject constructor(
     fun shareFileToPhone(phoneNumber: String, file: DriveItem.File, onResult: (Boolean, String?) -> Unit) {
         if (file.splitGroupId != null || file.totalParts > 1) {
             onResult(false, context.getString(com.awd.teledrive.R.string.share_split_file_unsupported))
+            return
+        }
+        if (!file.isEncrypted && file.size == 0L) {
+            onResult(false, context.getString(com.awd.teledrive.R.string.share_empty_file_telegram_unsupported))
             return
         }
         val chatId = file.parentChatId.takeIf { it != 0L } ?: driveRepository.getSavedMessagesChatId()

@@ -330,6 +330,7 @@ fun HomeScreen(
         onRestoreItems = viewModel::restoreItemsFromTrash,
         onEmptyTrash = viewModel::emptyTrash,
         onSetItemsOffline = viewModel::setItemsOfflineAvailable,
+        onEstimateOfflineBytes = viewModel::estimateOfflineDownloadBytes,
         onSetItemsStarred = viewModel::setItemsStarred,
         onMoveItems = viewModel::moveItems,
         onMoveOrCopyItems = viewModel::moveOrCopyItems,
@@ -416,6 +417,7 @@ fun HomeContent(
     onRestoreItems: (List<DriveItem>) -> Unit = {},
     onEmptyTrash: () -> Unit = {},
     onSetItemsOffline: (List<DriveItem>, Boolean) -> Unit = { _, _ -> },
+    onEstimateOfflineBytes: suspend (List<DriveItem>) -> Pair<Int, Long> = { 0 to 0L },
     onSetItemsStarred: (List<DriveItem>, Boolean) -> Unit = { _, _ -> },
     onMoveItems: (Set<Long>, Long) -> Unit,
     onMoveOrCopyItems: (List<DriveItem>, MoveCopyDestination, Boolean, (Int) -> Unit) -> Unit = { _, _, _, cb -> cb(0) },
@@ -464,6 +466,67 @@ fun HomeContent(
     var itemToRename by remember { mutableStateOf<DriveItem?>(null) }
     var renameValue by remember { mutableStateOf("") }
     var folderToChangeColor by remember { mutableStateOf<DriveItem.Folder?>(null) }
+    var pendingLargeOffline by remember { mutableStateOf<Triple<List<DriveItem>, Int, Long>?>(null) }
+
+    val requestSetOffline: (List<DriveItem>, Boolean, () -> Unit) -> Unit = { targetItems, makeOffline, onDispatched ->
+        if (!makeOffline || targetItems.none { it is DriveItem.Folder }) {
+            onSetItemsOffline(targetItems, makeOffline)
+            val toastText = if (targetItems.size == 1) {
+                if (makeOffline) "Making \"${targetItems.first().name}\" available offline"
+                else "Removed \"${targetItems.first().name}\" from offline"
+            } else {
+                if (makeOffline) "Making ${targetItems.size} item(s) available offline"
+                else "Removed ${targetItems.size} item(s) from offline"
+            }
+            Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+            onDispatched()
+        } else {
+            scope.launch {
+                val (fileCount, totalBytes) = onEstimateOfflineBytes(targetItems)
+                if (totalBytes > 1_073_741_824L) {
+                    pendingLargeOffline = Triple(targetItems, fileCount, totalBytes)
+                } else {
+                    onSetItemsOffline(targetItems, true)
+                    val toastText = if (targetItems.size == 1) {
+                        "Making \"${targetItems.first().name}\" available offline"
+                    } else {
+                        "Making ${targetItems.size} item(s) available offline"
+                    }
+                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                    onDispatched()
+                }
+            }
+        }
+    }
+
+    pendingLargeOffline?.let { (targetItems, fileCount, totalBytes) ->
+        val sizeText = android.text.format.Formatter.formatShortFileSize(context, totalBytes)
+        AlertDialog(
+            onDismissRequest = { pendingLargeOffline = null },
+            title = { Text(stringResource(R.string.offline_large_folder_title)) },
+            text = { Text(stringResource(R.string.offline_large_folder_message, fileCount, sizeText)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    onSetItemsOffline(targetItems, true)
+                    val toastText = if (targetItems.size == 1) {
+                        "Making \"${targetItems.first().name}\" available offline"
+                    } else {
+                        "Making ${targetItems.size} item(s) available offline"
+                    }
+                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                    selectedItems = emptySet()
+                    pendingLargeOffline = null
+                }) {
+                    Text(stringResource(R.string.offline_large_folder_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingLargeOffline = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
 
     if (folderToChangeColor != null) {
         FolderColorPickerDialog(
@@ -1333,14 +1396,8 @@ fun HomeContent(
             },
             onToggleOfflineClick = {
                 val makeOffline = !menuItem.isOffline
-                onSetItemsOffline(listOf(menuItem), makeOffline)
-                Toast.makeText(
-                    context,
-                    if (makeOffline) "Making \"${menuItem.name}\" available offline"
-                    else "Removed \"${menuItem.name}\" from offline",
-                    Toast.LENGTH_SHORT
-                ).show()
                 activeMenuDriveItem = null
+                requestSetOffline(listOf(menuItem), makeOffline) {}
             },
             onRenameClick = {
                 activeMenuDriveItem = null
@@ -1972,13 +2029,14 @@ fun HomeContent(
                                 }
                             },
                             actions = {
-                                val allVisibleSelected = items.isNotEmpty() && items.all { it.uniqueKey in selectedItems }
+                                val selectableItems = items.filterNot { it is DriveItem.Folder && it.isCreating }
+                                val allVisibleSelected = selectableItems.isNotEmpty() && selectableItems.all { it.uniqueKey in selectedItems }
                                 IconButton(
                                     onClick = {
                                         selectedItems = if (allVisibleSelected) {
                                             emptySet()
                                         } else {
-                                            items.map { it.uniqueKey }.toSet()
+                                            selectableItems.map { it.uniqueKey }.toSet()
                                         }
                                     }
                                 ) {
@@ -2112,14 +2170,9 @@ fun HomeContent(
                                                 onClick = {
                                                     showSelectionMenu = false
                                                     val makeOffline = !allSelectedOffline
-                                                    onSetItemsOffline(selectedList, makeOffline)
-                                                    Toast.makeText(
-                                                        context,
-                                                        if (makeOffline) "Making ${selectedList.size} item(s) available offline"
-                                                        else "Removed ${selectedList.size} item(s) from offline",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                    selectedItems = emptySet()
+                                                    requestSetOffline(selectedList, makeOffline) {
+                                                        selectedItems = emptySet()
+                                                    }
                                                 }
                                             )
                                         }
@@ -2664,7 +2717,15 @@ fun HomeContent(
                     val handleItemClick: (DriveItem) -> Unit = { item ->
                         val isSelected = selectedItems.contains(item.uniqueKey)
                         if (isSelectionMode) {
-                            selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
+                            if (item is DriveItem.Folder && item.isCreating) {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.folder_creating_wait),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                selectedItems = if (isSelected) selectedItems - item.uniqueKey else selectedItems + item.uniqueKey
+                            }
                         } else if (currentSection == HomeSection.TRASH) {
                             activeMenuDriveItem = item
                         } else {
@@ -2752,6 +2813,31 @@ private fun HomeItemsBody(
         kotlinx.coroutines.flow.MutableStateFlow(fallbackIncomingUploads)
     }
     val incomingUploads by (incomingUploadsFlow ?: fallbackFlow).collectAsState()
+    var splitUploadToRemove by remember { mutableStateOf<HomeIncomingUpload?>(null) }
+
+    splitUploadToRemove?.let { target ->
+        AlertDialog(
+            onDismissRequest = { splitUploadToRemove = null },
+            title = { Text(stringResource(R.string.split_remove_confirm_title)) },
+            text = { Text(stringResource(R.string.split_remove_confirm_message, target.fileName)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    onRemoveIncomingUpload(target.id)
+                    splitUploadToRemove = null
+                }) {
+                    Text(
+                        stringResource(R.string.split_remove_confirm_button),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { splitUploadToRemove = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
 
     if (items.isEmpty() && incomingUploads.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2839,11 +2925,11 @@ private fun HomeItemsBody(
                             isSelected = isSelected,
                             isTrashMode = isTrashSection,
                             onClick = { onItemClick(item) },
-                            onLongClick = { if (!isSelectionMode) onSelectItems(setOf(item.uniqueKey)) },
+                            onLongClick = { if (!isSelectionMode && !item.isCreating) onSelectItems(setOf(item.uniqueKey)) },
                             onStarClick = { onToggleStarred(item) },
                             onShareClick = { onShareItem(item) },
                             onDownloadClick = { onDownloadFolder(item) },
-                            onMoreClick = { onOpenItemMenu(item) },
+                            onMoreClick = { if (!item.isCreating) onOpenItemMenu(item) },
                             modifier = Modifier.animateItem()
                         )
                     }
@@ -2879,7 +2965,13 @@ private fun HomeItemsBody(
                                 },
                                 onCancel = { onCancelIncomingUpload(upload.id) },
                                 onRetry = { onRetryIncomingUpload(upload.id) },
-                                onRemove = { onRemoveIncomingUpload(upload.id) },
+                                onRemove = {
+                                    if (!upload.splitGroupId.isNullOrBlank()) {
+                                        splitUploadToRemove = upload
+                                    } else {
+                                        onRemoveIncomingUpload(upload.id)
+                                    }
+                                },
                                 modifier = Modifier.animateItem()
                             )
                         }
@@ -2935,11 +3027,11 @@ private fun HomeItemsBody(
                             isSelected = isSelected,
                             isTrashMode = isTrashSection,
                             onClick = { onItemClick(item) },
-                            onLongClick = { if (!isSelectionMode) onSelectItems(setOf(item.uniqueKey)) },
+                            onLongClick = { if (!isSelectionMode && !item.isCreating) onSelectItems(setOf(item.uniqueKey)) },
                             onStarClick = { onToggleStarred(item) },
                             onShareClick = { onShareItem(item) },
                             onDownloadClick = { onDownloadFolder(item) },
-                            onMoreClick = { onOpenItemMenu(item) },
+                            onMoreClick = { if (!item.isCreating) onOpenItemMenu(item) },
                             modifier = Modifier.animateItem()
                         )
                     }
@@ -2975,7 +3067,13 @@ private fun HomeItemsBody(
                                 },
                                 onCancel = { onCancelIncomingUpload(upload.id) },
                                 onRetry = { onRetryIncomingUpload(upload.id) },
-                                onRemove = { onRemoveIncomingUpload(upload.id) },
+                                onRemove = {
+                                    if (!upload.splitGroupId.isNullOrBlank()) {
+                                        splitUploadToRemove = upload
+                                    } else {
+                                        onRemoveIncomingUpload(upload.id)
+                                    }
+                                },
                                 modifier = Modifier.animateItem()
                             )
                         }
@@ -4386,14 +4484,26 @@ fun DriveListItem(
                 Spacer(modifier = Modifier.width(4.dp))
             }
 
-            IconButton(onClick = {
-                if (onMoreClick != null) onMoreClick() else showItemMenu = true
-            }) {
-                Icon(
-                    Icons.Default.MoreVert,
-                    contentDescription = "More",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            if (item.isCreating) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp
+                    )
+                }
+            } else {
+                IconButton(onClick = {
+                    if (onMoreClick != null) onMoreClick() else showItemMenu = true
+                }) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = "More",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
         return
@@ -4887,18 +4997,30 @@ fun DriveGridItem(
                             )
                             Spacer(Modifier.width(2.dp))
                         }
-                        IconButton(
-                            onClick = {
-                                if (onMoreClick != null) onMoreClick() else showItemMenu = true
-                            },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "More",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
+                        if (item.isCreating) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    if (onMoreClick != null) onMoreClick() else showItemMenu = true
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "More",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
 

@@ -141,6 +141,22 @@ object MoveCopyQueuePlanner {
 
     const val MAX_FLOOD_WAIT_SEC: Int = 15 * 60
     const val DEDUP_WINDOW_SLACK_SEC: Long = 120L
+    const val MAX_NON_FLOOD_ATTEMPTS: Int = 8
+
+    enum class CandidateSendState {
+        SENT,
+        PENDING,
+        FAILED
+    }
+
+    enum class InterruptedCopyMatch {
+        NO_MATCH,
+        CONFIRMED_SENT,
+        STILL_PENDING,
+        FAILED_COPY
+    }
+
+    fun hasReachedAttemptCap(attempts: Int): Boolean = attempts >= MAX_NON_FLOOD_ATTEMPTS
 
     fun classifyItem(item: MoveCopyJobItem, isCopy: Boolean, destChatId: Long): ResumeAction {
         if (item.state == MoveCopyItemState.DONE || item.state == MoveCopyItemState.SKIPPED) {
@@ -174,21 +190,32 @@ object MoveCopyQueuePlanner {
 
     /**
      * Permanent Telegram errors where retrying the exact same message cannot succeed
-     * (e.g., source message was already deleted or invalid). Network/timeout/429/5xx are NEVER terminal.
+     * (e.g., source message was already deleted, 404 not found, message can't be edited,
+     * invalid message/chat id). Network/timeout/429/5xx/FILE_REFERENCE_EXPIRED are NEVER terminal.
      */
     fun isTerminalTelegramError(code: Int, message: String?): Boolean {
         if (code == 429 || code >= 500 || code <= 0) return false
-        val msg = message.orEmpty().uppercase()
-        if (msg.contains("FLOOD") || msg.contains("RETRY AFTER") || msg.contains("TIMEOUT") || msg.contains("NETWORK")) {
+        val raw = message.orEmpty().uppercase()
+        val norm = raw.replace('_', ' ').replace('\u2019', '\'')
+        if (norm.contains("FLOOD") ||
+            norm.contains("RETRY AFTER") ||
+            norm.contains("TIMEOUT") ||
+            norm.contains("NETWORK") ||
+            norm.contains("FILE REFERENCE EXPIRED")
+        ) {
             return false
         }
-        return code == 400 && (
-            msg.contains("MESSAGE_ID_INVALID") ||
-                msg.contains("MESSAGE_NOT_FOUND") ||
-                msg.contains("MESSAGE_NOT_MODIFIED") ||
-                msg.contains("CHAT_ID_INVALID") ||
-                msg.contains("FILE_REFERENCE_EXPIRED").not() && msg.contains("MESSAGE_CANNOT_BE_EDITED")
-            )
+        if (code == 404) return true
+        if (code == 400) {
+            return norm.contains("MESSAGE ID INVALID") ||
+                norm.contains("NOT FOUND") ||
+                norm.contains("MESSAGE NOT MODIFIED") ||
+                norm.contains("CHAT ID INVALID") ||
+                norm.contains("CAN'T BE EDITED") ||
+                norm.contains("CANT BE EDITED") ||
+                norm.contains("CANNOT BE EDITED")
+        }
+        return false
     }
 
     /** True when Telegram says the caption already equals what we tried to set (counts as synced). */
@@ -205,23 +232,52 @@ object MoveCopyQueuePlanner {
     }
 
     /**
-     * Checks if a message already present in the destination chat matches an interrupted in-flight
-     * copy/move attempt (prevents creating duplicates when the app was killed right after SendMessage).
+     * Classifies a candidate message in the destination chat against an interrupted in-flight
+     * copy/move attempt. Only [CandidateSendState.SENT] (`sendingState == null`) counts as a
+     * confirmed destination copy; pending copies must be awaited and failed copies must be deleted
+     * and resent before a source message may ever be deleted.
+     */
+    fun classifyInterruptedDestinationCopy(
+        item: MoveCopyJobItem,
+        expectedCaption: String,
+        candidateCaption: String,
+        candidateDateSec: Long,
+        candidateRemoteUniqueId: String?,
+        candidateSendState: CandidateSendState
+    ): InterruptedCopyMatch {
+        if (item.sentAtMs <= 0L) return InterruptedCopyMatch.NO_MATCH
+        val cutoffSec = (item.sentAtMs / 1000L) - DEDUP_WINDOW_SLACK_SEC
+        if (candidateDateSec < cutoffSec) return InterruptedCopyMatch.NO_MATCH
+        if (candidateCaption != expectedCaption) return InterruptedCopyMatch.NO_MATCH
+        if (item.remoteUniqueId.isNotEmpty() && !candidateRemoteUniqueId.isNullOrEmpty() &&
+            item.remoteUniqueId != candidateRemoteUniqueId
+        ) {
+            return InterruptedCopyMatch.NO_MATCH
+        }
+        return when (candidateSendState) {
+            CandidateSendState.SENT -> InterruptedCopyMatch.CONFIRMED_SENT
+            CandidateSendState.PENDING -> InterruptedCopyMatch.STILL_PENDING
+            CandidateSendState.FAILED -> InterruptedCopyMatch.FAILED_COPY
+        }
+    }
+
+    /**
+     * Checks if a message already present in the destination chat is a CONFIRMED server copy
+     * (`sendingState == null`) matching an interrupted in-flight copy/move attempt.
      */
     fun matchesInterruptedDestinationCopy(
         item: MoveCopyJobItem,
         expectedCaption: String,
         candidateCaption: String,
         candidateDateSec: Long,
-        candidateRemoteUniqueId: String?
-    ): Boolean {
-        if (item.sentAtMs <= 0L) return false
-        val cutoffSec = (item.sentAtMs / 1000L) - DEDUP_WINDOW_SLACK_SEC
-        if (candidateDateSec < cutoffSec) return false
-        if (candidateCaption != expectedCaption) return false
-        if (item.remoteUniqueId.isNotEmpty() && !candidateRemoteUniqueId.isNullOrEmpty()) {
-            return item.remoteUniqueId == candidateRemoteUniqueId
-        }
-        return true
-    }
+        candidateRemoteUniqueId: String?,
+        candidateSendState: CandidateSendState = CandidateSendState.SENT
+    ): Boolean = classifyInterruptedDestinationCopy(
+        item = item,
+        expectedCaption = expectedCaption,
+        candidateCaption = candidateCaption,
+        candidateDateSec = candidateDateSec,
+        candidateRemoteUniqueId = candidateRemoteUniqueId,
+        candidateSendState = candidateSendState
+    ) == InterruptedCopyMatch.CONFIRMED_SENT
 }

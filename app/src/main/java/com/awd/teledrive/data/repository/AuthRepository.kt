@@ -59,6 +59,8 @@ class AuthRepository @Inject constructor(
     private val vaultLocalStore: com.awd.teledrive.vault.VaultLocalStore,
     private val galleryCloudState: dagger.Lazy<com.awd.teledrive.gallery.GalleryCloudState>,
     private val driveKeyRing: dagger.Lazy<com.awd.teledrive.data.secure.DriveKeyRing>,
+    private val driveRepository: dagger.Lazy<DriveRepository>,
+    private val vaultManager: dagger.Lazy<com.awd.teledrive.vault.VaultManager>,
     @param:ApplicationContext private val context: Context,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -577,14 +579,18 @@ class AuthRepository @Inject constructor(
         phoneBeingSentBySlot.remove(cancelledSlot)
         tdlibParamsSentBySlot.remove(cancelledSlot)
         if (cancelledSlot != fallbackSlot && _savedAccounts.value.none { it.slotId == cancelledSlot }) {
-            cleanupSlotStorage(cancelledSlot)
+            scope.launch { cleanupSlotStorage(cancelledSlot) }
         }
         switchToAccount(fallbackSlot)
         return true
     }
 
-    private fun cleanupSlotStorage(slotId: String) {
+    private suspend fun cleanupSlotStorage(slotId: String) {
         val clean = slotId.ifBlank { "default" }
+        // Stop and join any active Drive Move/Copy or Vault Move runners for this slot BEFORE
+        // deleting databases or journals so no background coroutine recreates deleted files.
+        try { driveRepository.get().stopAndDeleteMoveCopyJobsForSlot(clean) } catch (_: Exception) {}
+        try { vaultManager.get().stopAndCancelVaultMovesForSlot(clean) } catch (_: Exception) {}
         tdlibParamsSentBySlot.remove(clean)
         pendingPhoneBySlot.remove(clean)
         phoneBeingSentBySlot.remove(clean)
@@ -647,7 +653,7 @@ class AuthRepository @Inject constructor(
      */
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
     private fun clearSharedPreviewCaches() {
-        for (name in listOf("sharp_previews", "enc_preview_tmp", "gallery_to_drive", "joined", "thumbs")) {
+        for (name in listOf("sharp_previews", "enc_preview_tmp", "empty_preview_tmp", "gallery_to_drive", "joined", "thumbs")) {
             try {
                 File(context.cacheDir, name).listFiles()?.forEach { it.deleteRecursively() }
             } catch (_: Exception) {}

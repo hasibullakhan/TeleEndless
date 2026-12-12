@@ -146,7 +146,12 @@ object UploadResumePlan {
         val expectedCaption = job.sentCaption ?: return false
         if (messageDateSec < searchCutoffSec(job)) return false
         if (messageCaption != expectedCaption) return false
-        if (!job.encrypt && messageSize != null && messageSize > 0L && messageSize != job.size) {
+        val expectedTelegramSize = if (!job.encrypt && job.size == 0L && SplitCaption.isEmptyZeroCaption(expectedCaption)) {
+            1L
+        } else {
+            job.size
+        }
+        if (!job.encrypt && messageSize != null && messageSize > 0L && messageSize != expectedTelegramSize) {
             return false
         }
         return true

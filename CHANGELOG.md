@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.1 (2026-12-12)
+
+**Reliability, data-safety, multi-account, Vault, and 0-byte file fixes**
+- **0-byte `[EMPTY0]` files now open, share, and save as exact `0 B`:** Opening, sharing via Android Share, using "Open with", or saving an unencrypted 0-byte file now always produces a real 0-byte file instead of Telegram's 1-byte placeholder. Forwarding a 0-byte file directly to another Telegram user is blocked with a clear explanation (suggesting Share or Save instead), and files whose names contain `[EMPTY0]` literally are never misidentified.
+- **Safer resumable Move & Copy (Home & Vault):** Cross-chat crash deduplication now verifies Telegram has confirmed the destination copy before ever deleting a source message, retries failed caption edits after forwarding with cleanup on failure, caps infinite retry loops on permanently failing items, eliminates duplicate-runner races on app resume, and cleanly stops and purges Move/Copy journals on account switch or removal.
+- **Vault reliability & key hygiene:** Vault index writes, refreshes, and permanent deletes now work on defensive key copies that are always wiped on exit; renaming, moving, trashing, restoring, or deleting Vault items cleanly supersedes any queued background move for those entries; bulk Vault trash/restore/rename now finishes reliably in a background scope with shared `FLOOD_WAIT` handling; Vault uploads cancel cleanly on lock or account switch and queue new picks while a batch is already preparing; and folder creation reconciles with Telegram on timeout/error.
+- **Smoother mixed uploads, split cancel & safer folders:** Small files in mixed batches now upload before big files and use separate staging slots so big files can't block small ones; cancelling a split upload stops all in-flight waits immediately and removing a failed split card asks for confirmation before deleting uploaded parts; optimistic "Creating..." folders disable selection and the 3-dot menu until confirmed and report creation timeouts; marking large folders (> 1 GB) available offline asks for confirmation with total file count and size; multi-account transfer updates never collide across accounts; and stable builds stay strictly on stable releases while `-beta` builds can receive newer beta and stable updates.
+
 ## 3.17.0 (2026-12-11)
 
 **Fast, background-capable & crash-resumable Move and Copy (Home & Vault)**

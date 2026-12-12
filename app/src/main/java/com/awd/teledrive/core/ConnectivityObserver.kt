@@ -21,26 +21,49 @@ class ConnectivityObserver @Inject constructor(
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
+    fun isCurrentlyOnline(): Boolean {
+        val activeNetwork = connectivityManager.activeNetwork ?: return false
+        val caps = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
     val status: Flow<Status> = callbackFlow {
+        val lock = Any()
+        val availableNetworks = LinkedHashSet<Network>()
+
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 super.onAvailable(network)
+                synchronized(lock) { availableNetworks.add(network) }
                 launch { send(Status.Available) }
             }
 
             override fun onLosing(network: Network, maxMsToLive: Int) {
                 super.onLosing(network, maxMsToLive)
-                launch { send(Status.Losing) }
+                val stillHasOther = synchronized(lock) {
+                    availableNetworks.any { it != network }
+                }
+                if (!stillHasOther) {
+                    launch { send(Status.Losing) }
+                }
             }
 
             override fun onLost(network: Network) {
                 super.onLost(network)
-                launch { send(Status.Lost) }
+                val anyLeft = synchronized(lock) {
+                    availableNetworks.remove(network)
+                    availableNetworks.isNotEmpty()
+                }
+                val online = anyLeft || isCurrentlyOnline()
+                launch { send(if (online) Status.Available else Status.Lost) }
             }
 
             override fun onUnavailable() {
                 super.onUnavailable()
-                launch { send(Status.Unavailable) }
+                val anyLeft = synchronized(lock) { availableNetworks.isNotEmpty() }
+                if (!anyLeft && !isCurrentlyOnline()) {
+                    launch { send(Status.Unavailable) }
+                }
             }
         }
 
@@ -52,7 +75,8 @@ class ConnectivityObserver @Inject constructor(
         // Initial state
         val activeNetwork = connectivityManager.activeNetwork
         val caps = connectivityManager.getNetworkCapabilities(activeNetwork)
-        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
+        if (activeNetwork != null && caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
+            synchronized(lock) { availableNetworks.add(activeNetwork) }
             send(Status.Available)
         } else {
             send(Status.Unavailable)

@@ -695,4 +695,15 @@
     <string name="bg_op_to_folder_subtitle">%1$s-এ যাচ্ছে · ব্যাকগ্রাউন্ডে চলবে</string>
     <string name="bg_op_background_subtitle">ব্যাকগ্রাউন্ডে নিরাপদে চলছে</string>
     <string name="bg_op_cancel_cd">কাজটি বাতিল করুন</string>
+
+    <!-- Reliability & safety polish (3.17.1) -->
+    <string name="folder_create_failed">ফোল্ডার তৈরি করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।</string>
+    <string name="upload_permission_lost">আপলোড শুরু হওয়ার আগেই Android ফাইলটির অনুমতি বন্ধ করে দিয়েছে। ফাইলটি আবার বেছে নিন।</string>
+    <string name="share_empty_file_telegram_unsupported">০-বাইট খালি ফাইল সরাসরি অন্য Telegram ইউজারকে ফরওয়ার্ড করা যায় না। ফাইলটি খুলে Share বা Save to Device ব্যবহার করুন।</string>
+    <string name="split_remove_confirm_title">ব্যর্থ split আপলোড সরাবেন?</string>
+    <string name="split_remove_confirm_message">\"%1$s\" সরালে Telegram-এ ইতিমধ্যে আপলোড হওয়া অংশগুলোও মুছে যাবে। চাইলে এর বদলে Retry চেপে আবার চেষ্টা করতে পারেন।</string>
+    <string name="split_remove_confirm_button">সরান</string>
+    <string name="offline_large_folder_title">বড় ফোল্ডার অফলাইনে ডাউনলোড করবেন?</string>
+    <string name="offline_large_folder_message">এতে মোট %1$dটি ফাইল (%2$s) আপনার ফোনে অফলাইনে ডাউনলোড হবে। পর্যাপ্ত স্টোরেজ ও ডেটা আছে কিনা দেখে নিন।</string>
+    <string name="offline_large_folder_confirm">অফলাইনে ডাউনলোড করুন</string>
 </resources>

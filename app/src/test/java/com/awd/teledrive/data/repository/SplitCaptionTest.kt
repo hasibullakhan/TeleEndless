@@ -86,4 +86,15 @@ class SplitCaptionTest {
         assertEquals("Receipt [2026] | empty.pdf", SplitCaption.stripMetadataTags(renamed))
         assertEquals("vf_archive", SplitCaption.parseVirtualFolderTag(renamed))
     }
+
+    @Test
+    fun literalEmptyZeroInFilename_isNotMistakenForTrailingTag() {
+        val literal = "notes [EMPTY0] final.txt [VF:vf_1] [OTIME:1733900000000]"
+        org.junit.Assert.assertFalse(SplitCaption.isEmptyZeroCaption(literal))
+        assertEquals("notes [EMPTY0] final.txt", SplitCaption.stripMetadataTags(literal))
+
+        val taggedLiteral = SplitCaption.appendEmptyZeroTag(literal)
+        org.junit.Assert.assertTrue(SplitCaption.isEmptyZeroCaption(taggedLiteral))
+        assertEquals("notes [EMPTY0] final.txt", SplitCaption.stripMetadataTags(taggedLiteral))
+    }
 }

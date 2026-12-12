@@ -93,10 +93,31 @@ object UpdateVersionLogic {
         return release.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browser_download_url.isNotBlank() }
     }
 
+    /** True when [versionName] is a pre-release build (e.g. `3.17.1-beta`). */
+    fun isBetaBuild(versionName: String): Boolean = versionName.trim().contains('-')
+
     /** Returns [release] only when it is a stable/main release strictly newer than [currentVersion]. */
     fun pickEligibleStableUpdate(release: GitHubRelease?, currentVersion: String): GitHubRelease? {
         if (release == null || !isStableRelease(release)) return null
         return release.takeIf { isNewerVersion(it.tag_name, currentVersion) }
+    }
+
+    /**
+     * Picks the newest eligible update from [releases] for [currentVersion]:
+     * - Stable builds strictly receive published stable releases only.
+     * - Pre-release builds (`versionName` contains `-`) also consider newer pre-releases and stable releases.
+     */
+    fun pickEligibleUpdate(releases: List<GitHubRelease>, currentVersion: String): GitHubRelease? {
+        val candidate = if (isBetaBuild(currentVersion)) {
+            pickBestBetaRelease(releases)
+        } else {
+            releases
+                .filter { isStableRelease(it) }
+                .fold<GitHubRelease, GitHubRelease?>(null) { best, r ->
+                    if (best == null || isNewerVersion(r.tag_name, best.tag_name)) r else best
+                }
+        }
+        return candidate?.takeIf { isNewerVersion(it.tag_name, currentVersion) }
     }
 
     /** Extracts a lowercase 64-char SHA-256 hex digest from GitHub `digest` (`sha256:...`) or `.sha256` file content. */

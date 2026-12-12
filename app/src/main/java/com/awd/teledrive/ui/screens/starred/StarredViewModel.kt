@@ -85,6 +85,10 @@ class StarredViewModel @Inject constructor(
             onResult(false, context.getString(com.awd.teledrive.R.string.share_split_file_unsupported))
             return
         }
+        if (!file.isEncrypted && file.size == 0L) {
+            onResult(false, context.getString(com.awd.teledrive.R.string.share_empty_file_telegram_unsupported))
+            return
+        }
         val chatId = file.parentChatId.takeIf { it != 0L } ?: driveRepository.getSavedMessagesChatId()
         if (chatId == 0L) { onResult(false, "Chat not found"); return }
         shareRepository.shareFileToPhone(phoneNumber, file.id, chatId, onResult)

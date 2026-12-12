@@ -270,7 +270,8 @@ class HomeIncomingUploadStore @Inject constructor(
     val uploads: StateFlow<List<HomeIncomingUpload>> = _uploads.asStateFlow()
 
     init {
-        // Clean stale thumbnail & retry files left over from a previous app process.
+        // Clean stale thumbnail files and legacy cacheDir retry copies left over from previous runs.
+        // Durable retry copies live in noBackupFilesDir and are only swept once journals are loaded.
         scope.launch {
             runCatching { File(context.cacheDir, THUMBS_DIR).deleteRecursively() }
             runCatching { File(context.cacheDir, RETRY_DIR).deleteRecursively() }
@@ -278,14 +279,61 @@ class HomeIncomingUploadStore @Inject constructor(
     }
 
     private fun thumbsDir(): File = File(context.cacheDir, THUMBS_DIR).apply { mkdirs() }
-    private fun retryDirFor(id: String): File = File(File(context.cacheDir, RETRY_DIR), sanitizeId(id))
+    private fun durableRetryRoot(): File = File(context.noBackupFilesDir, RETRY_DIR)
+    private fun retryDirFor(id: String): File = File(durableRetryRoot(), sanitizeId(id))
     private fun thumbFileFor(id: String): File = File(thumbsDir(), "${sanitizeId(id)}.jpg")
     private fun sanitizeId(id: String): String = id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    /** True when [file] lives inside a durable UploadJobStore or SplitUploadStore directory and must never be moved or deleted by retry preservation. */
+    fun isJournalOwnedFile(file: File): Boolean {
+        val target = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        val uploadJobsRoot = runCatching { File(context.noBackupFilesDir, "upload_jobs").canonicalFile }.getOrNull()
+        val splitJobsRoot = runCatching { File(context.noBackupFilesDir, "split_jobs").canonicalFile }.getOrNull()
+        val targetPath = target.path
+        if (uploadJobsRoot != null && (targetPath == uploadJobsRoot.path || targetPath.startsWith(uploadJobsRoot.path + File.separator))) {
+            return true
+        }
+        if (splitJobsRoot != null && (targetPath == splitJobsRoot.path || targetPath.startsWith(splitJobsRoot.path + File.separator))) {
+            return true
+        }
+        return false
+    }
+
+    /** Deletes only unreferenced subdirectories inside durable retry storage (safe at startup). */
+    fun sweepUnreferencedRetryDirs(referencedFilePaths: Set<String>) {
+        scope.launch {
+            runCatching {
+                val root = durableRetryRoot()
+                if (!root.isDirectory) return@runCatching
+                val activePaths = HashSet<String>(referencedFilePaths.size + _uploads.value.size)
+                referencedFilePaths.forEach { p ->
+                    runCatching { File(p).canonicalPath }.getOrNull()?.let { activePaths.add(it) }
+                }
+                _uploads.value.forEach { u ->
+                    u.retryFilePath?.let { p ->
+                        runCatching { File(p).canonicalPath }.getOrNull()?.let { activePaths.add(it) }
+                    }
+                }
+                root.listFiles()?.forEach { sub ->
+                    val subCanonical = runCatching { sub.canonicalPath }.getOrNull() ?: return@forEach
+                    val stillReferenced = activePaths.any { ref ->
+                        ref == subCanonical || ref.startsWith(subCanonical + File.separator)
+                    }
+                    if (!stillReferenced) {
+                        sub.deleteRecursively()
+                    }
+                }
+            }
+        }
+    }
 
     fun get(id: String): HomeIncomingUpload? = _uploads.value.firstOrNull { it.id == id }
 
     fun findByTransferKey(transferKey: String): HomeIncomingUpload? =
         _uploads.value.firstOrNull { it.transferKey == transferKey }
+
+    fun findByJobKey(jobKey: String): HomeIncomingUpload? =
+        _uploads.value.firstOrNull { it.jobKey == jobKey }
 
     fun findBySplitGroup(splitGroupId: String): HomeIncomingUpload? =
         _uploads.value.firstOrNull { it.splitGroupId == splitGroupId }
@@ -558,17 +606,27 @@ class HomeIncomingUploadStore @Inject constructor(
     }
 
     /**
-     * Moves or copies a staged source file into a non-auto-resumed retry directory so the user can
-     * tap Retry on a failed/cancelled placeholder without the file auto-resuming after app restart.
+     * Preserves a local retry copy under `noBackupFilesDir/incoming_retry/<id>/` ONLY when the
+     * file does NOT belong to an UploadJobStore or SplitUploadStore journal. Journal-owned files
+     * stay in place inside their durable journal folder and are returned as-is.
      */
-    fun preserveRetryFile(id: String, sourceFile: File, fileName: String): String? {
+    fun preserveRetryFile(
+        id: String,
+        sourceFile: File,
+        fileName: String,
+        copyFromJournal: Boolean = false
+    ): String? {
         if (!sourceFile.isFile) return null
+        val journalOwned = isJournalOwnedFile(sourceFile)
+        if (journalOwned && !copyFromJournal) {
+            return sourceFile.absolutePath
+        }
         return try {
             val dir = retryDirFor(id).apply { mkdirs() }
             val target = File(dir, SafeFileName.of(fileName))
             if (target.absolutePath == sourceFile.absolutePath) return target.absolutePath
             if (target.exists()) target.delete()
-            if (sourceFile.renameTo(target)) {
+            if (!journalOwned && sourceFile.renameTo(target)) {
                 sourceFile.parentFile?.let { p -> if (p.listFiles().isNullOrEmpty()) p.delete() }
                 target.absolutePath
             } else if (FileUtils.freeBytes(dir) > sourceFile.length() + FileUtils.SPACE_RESERVE) {

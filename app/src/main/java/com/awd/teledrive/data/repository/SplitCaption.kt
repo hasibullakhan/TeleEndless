@@ -70,10 +70,10 @@ object SplitCaption {
         return StrippedTrailing(remaining, vf, otime, encrypted, emptyZero)
     }
 
-    /** True when the caption marks an unencrypted 0-byte file uploaded with a 1-byte placeholder. */
+    /** True when the caption carries [EMPTY_ZERO_TAG] as a trailing metadata tag (not inside a filename). */
     fun isEmptyZeroCaption(caption: String?): Boolean {
         if (caption.isNullOrBlank()) return false
-        return stripTrailingTags(caption).emptyZero || caption.contains(EMPTY_ZERO_TAG)
+        return stripTrailingTags(caption).emptyZero
     }
 
     /** Appends [EMPTY_ZERO_TAG] once to [caption] without duplicating an existing tag. */
@@ -83,13 +83,12 @@ object SplitCaption {
         return if (trimmed.isEmpty()) EMPTY_ZERO_TAG else "$trimmed $EMPTY_ZERO_TAG"
     }
 
-    /** Removes all internal metadata tags from [caption], leaving the clean display name. */
+    /** Removes internal metadata tags from [caption], leaving the clean display name without stripping literal filename text like `[EMPTY0]`. */
     fun stripMetadataTags(caption: String): String {
-        return caption
+        return stripTrailingTags(caption).body
             .replace(Regex("\\[VF:.*?\\]"), "")
             .replace(Regex("\\[OTIME:\\d+\\]"), "")
             .replace("[ENC]", "")
-            .replace(EMPTY_ZERO_TAG, "")
             .trim()
     }
 

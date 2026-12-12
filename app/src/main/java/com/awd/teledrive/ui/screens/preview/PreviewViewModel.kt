@@ -90,6 +90,9 @@ class PreviewViewModel @Inject constructor(
     private val _decryptedPaths = MutableStateFlow<Map<Long, String>>(emptyMap())
     val decryptedPaths = _decryptedPaths.asStateFlow()
 
+    private val _emptyFilePaths = MutableStateFlow<Map<Long, String>>(emptyMap())
+    val emptyFilePaths = _emptyFilePaths.asStateFlow()
+
     private val _isDecrypting = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
     val isDecrypting = _isDecrypting.asStateFlow()
 
@@ -102,6 +105,30 @@ class PreviewViewModel @Inject constructor(
     private val _previewErrors = MutableStateFlow<Map<Long, String>>(emptyMap())
     val previewErrors = _previewErrors.asStateFlow()
 
+    private fun isEmptyZeroFile(file: DriveItem.File): Boolean =
+        !file.isEncrypted && file.size == 0L && !file.isSplit
+
+    private fun materializeEmptyForPreview(file: DriveItem.File) {
+        val existing = _emptyFilePaths.value[file.id]?.let { File(it) }
+        if (existing != null && existing.isFile && existing.length() == 0L) {
+            _previewLoading.value = _previewLoading.value - file.id
+            _previewErrors.value = _previewErrors.value - file.id
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val empty = driveRepository.ensureEmptyZeroPreviewFile(file)
+                _emptyFilePaths.value = _emptyFilePaths.value + (file.id to empty.absolutePath)
+                _previewLoading.value = _previewLoading.value - file.id
+                _previewErrors.value = _previewErrors.value - file.id
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: context.getString(R.string.gallery_viewer_failed)
+                _previewLoading.value = _previewLoading.value - file.id
+                _previewErrors.value = _previewErrors.value + (file.id to msg)
+            }
+        }
+    }
+
     init {
         if (secureSessionManager.decryptedPassword.value == null) {
             secureSessionManager.setSessionPassword(masterPasswordService.getOrCreateDefaultPassword())
@@ -113,6 +140,15 @@ class PreviewViewModel @Inject constructor(
                 itemList to password
             }.collect { (itemList, password) ->
                 itemList.forEach { file ->
+                    if (isEmptyZeroFile(file)) {
+                        if (_previewLoading.value[file.id] == true) {
+                            _previewLoading.value = _previewLoading.value - file.id
+                        }
+                        if (_emptyFilePaths.value[file.id]?.let { File(it).isFile && File(it).length() == 0L } != true) {
+                            materializeEmptyForPreview(file)
+                        }
+                        return@forEach
+                    }
                     val hasLocalFile = file.localPath?.let { File(it).isFile && File(it).length() > 0L } == true
                     if (hasLocalFile && _previewLoading.value[file.id] == true) {
                         _previewLoading.value = _previewLoading.value - file.id
@@ -166,6 +202,10 @@ class PreviewViewModel @Inject constructor(
     private fun ensureLoadedForPreview(file: DriveItem.File, forceRetry: Boolean) {
         if (forceRetry) {
             _previewErrors.value = _previewErrors.value - file.id
+        }
+        if (isEmptyZeroFile(file)) {
+            materializeEmptyForPreview(file)
+            return
         }
         val localFile = file.localPath?.let { File(it) }?.takeIf { it.isFile && it.length() > 0L }
         if (localFile == null) {
@@ -296,8 +336,11 @@ class PreviewViewModel @Inject constructor(
         joinJobs.values.forEach { it.cancel() }
         splitStreams.values.forEach { runCatching { driveRepository.closeSplitStream(it) } }
         splitStreams.clear()
-        // Cleanup decrypted preview files
+        // Cleanup decrypted and materialized empty preview files
         _decryptedPaths.value.values.forEach { path ->
+            try { File(path).delete() } catch (e: Exception) {}
+        }
+        _emptyFilePaths.value.values.forEach { path ->
             try { File(path).delete() } catch (e: Exception) {}
         }
     }

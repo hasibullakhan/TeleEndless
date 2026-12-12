@@ -50,6 +50,45 @@ object TransferUpdateMatcher {
     }
 
     /**
+     * Slot-scoped fast-path lookup for [TransferRepository]'s in-memory transfer index.
+     * Ensures [localPath], [uniqueId], and [fileId] matches ONLY resolve to a transfer owned by
+     * [updateSlot] (remote uniqueIds are identical when two accounts hold the same Telegram file).
+     */
+    fun matchInMemoryTransferKey(
+        updateSlot: String,
+        localPath: String,
+        uniqueId: String,
+        fileId: Int,
+        keyBySlotLocalPath: Map<Pair<String, String>, String>,
+        keyBySlotUniqueId: Map<Pair<String, String>, String>,
+        keyBySlotFileId: Map<Pair<String, Int>, String>,
+        inMemoryKeys: Set<String>,
+        transferSlots: Map<String, String>,
+        activeSlot: String
+    ): String? {
+        val normUpdateSlot = updateSlot.ifBlank { "default" }
+        val normActiveSlot = activeSlot.ifBlank { "default" }
+
+        fun ownsKey(key: String): Boolean {
+            if (key !in inMemoryKeys) return false
+            val owner = transferSlots[key]?.ifBlank { normActiveSlot } ?: normActiveSlot
+            return owner == normUpdateSlot
+        }
+
+        if (localPath.isNotEmpty()) {
+            keyBySlotLocalPath[normUpdateSlot to localPath]?.takeIf { ownsKey(it) }?.let { return it }
+        }
+        if (uniqueId.isNotEmpty()) {
+            keyBySlotUniqueId[normUpdateSlot to uniqueId]?.takeIf { ownsKey(it) }?.let { return it }
+            if (ownsKey(uniqueId)) return uniqueId
+        }
+        if (fileId != 0) {
+            keyBySlotFileId[normUpdateSlot to fileId]?.takeIf { ownsKey(it) }?.let { return it }
+        }
+        return null
+    }
+
+    /**
      * Removes a trailing extension matching [extFromMime] before calling `DocumentFile.createFile`,
      * preventing SAF document providers from producing `name.mp4.mp4`. Keeps the full name if
      * stripping would leave it blank (e.g. `.mp4`).
