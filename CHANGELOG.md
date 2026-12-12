@@ -3,6 +3,13 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.2 (2026-12-12)
+
+**Whole-batch transfer banners & in-app Cancel (`X`) buttons (Home & Vault)**
+- **Accurate whole-batch progress (`done / total`, `MB/GB`, and `%`):** The Home Upload, Home Download, and Vault Upload banners now calculate progress across the entire selected batch by total bytes (e.g., `12 / 100` with `50 MB / 100 MB · 50%` or `1 GB / 100 GB · 1%`) instead of averaging only the 3 active lanes. Progress climbs smoothly as files complete and no longer jumps back to `0%` when an individual lane finishes.
+- **Separate Upload & Download banners on Home:** Running uploads and downloads at the same time now shows two independent stacked banners, each with its own progress bar and `X` cancel button.
+- **Always-visible `X` Cancel-All button with confirmation:** Both single-file and multi-file parallel upload/download banners on Home (My Drive, Virtual Folders, Channel Folders) and Vault now include an `X` button right on the banner—no need to pull down the notification shade. Tapping `X` on any Upload, Download, Move, or Copy banner asks for confirmation before stopping all remaining items in that group without disturbing other running operations.
+
 ## 3.17.1 (2026-12-12)
 
 **Reliability, data-safety, multi-account, Vault, and 0-byte file fixes**

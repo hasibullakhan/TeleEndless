@@ -125,6 +125,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -137,6 +138,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import coil.compose.AsyncImage
 import com.awd.teledrive.R
 import com.awd.teledrive.core.FileSharingHelper
+import com.awd.teledrive.data.repository.TransferBatchSummary
 import com.awd.teledrive.ui.screens.home.FilterSortRow
 import com.awd.teledrive.ui.screens.home.GoogleDriveFolderIcon
 import com.awd.teledrive.ui.screens.home.GoogleDriveSectionHeader
@@ -209,6 +211,7 @@ private fun BrowserMain(
     val ascending by viewModel.ascending.collectAsState()
     val filter by viewModel.filter.collectAsState()
     val transfers by viewModel.transfers.collectAsState()
+    val uploadBatchSummary by manager.uploadBatchSummary.collectAsState()
     val syncing by viewModel.syncing.collectAsState()
     val preparingUploads by manager.preparingUploads.collectAsState()
 
@@ -400,7 +403,12 @@ private fun BrowserMain(
             modifier = Modifier.padding(padding).fillMaxSize()
         ) {
             Column(Modifier.fillMaxSize()) {
-                VaultTransferBanner(transfers = transfers, onOpen = { showTransfers = true }, onCancel = manager::cancelTransfer)
+                VaultTransferBanner(
+                    summary = uploadBatchSummary,
+                    transfers = transfers,
+                    onOpen = { showTransfers = true },
+                    onCancelAll = manager::cancelAllUploads
+                )
                 VaultMoveProgressBanner(
                     opsFlow = viewModel.activeVaultMoveOps,
                     onCancel = viewModel::cancelVaultMove
@@ -820,46 +828,74 @@ private fun VaultEmptyState(searching: Boolean) {
 
 /** The bar at the top while files are being sent (same look as the Drive's transfer banner). */
 @Composable
-private fun VaultTransferBanner(transfers: List<VaultTransfer>, onOpen: () -> Unit, onCancel: (String) -> Unit) {
-    val active = transfers.filter { it.isActive }
+private fun VaultTransferBanner(
+    summary: TransferBatchSummary?,
+    transfers: List<VaultTransfer>,
+    onOpen: () -> Unit,
+    onCancelAll: () -> Unit
+) {
+    val context = LocalContext.current
     val failed = transfers.count { it.phase == TransferPhase.FAILED }
+    var confirmCancelAll by remember { mutableStateOf(false) }
+
+    LaunchedEffect(summary == null) {
+        if (summary == null) confirmCancelAll = false
+    }
+
     AnimatedVisibility(
-        visible = active.isNotEmpty() || failed > 0,
+        visible = summary != null || failed > 0,
         enter = fadeIn() + slideInVertically(),
         exit = fadeOut() + slideOutVertically()
     ) {
-        val first = active.firstOrNull { it.phase != TransferPhase.QUEUED } ?: active.firstOrNull()
         Surface(
-            color = if (first == null) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+            color = if (summary == null) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.88f),
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 4.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .clickable(onClick = onOpen)
+                .testTag("vault_upload_banner")
         ) {
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                if (first == null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            stringResource(R.string.vault_uploads_failed, failed),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                    }
+            if (summary == null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        stringResource(R.string.vault_uploads_failed, failed),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
+            } else {
+                val title = if (summary.totalCount == 1 && !summary.singleFileName.isNullOrBlank()) {
+                    stringResource(R.string.transfer_banner_uploading_single, summary.singleFileName)
                 } else {
-                    val overall = active.map { it.progress }.average().toFloat().coerceIn(0f, 1f)
-                    val pct = (overall * 100).toInt()
+                    stringResource(
+                        R.string.transfer_banner_uploading_count,
+                        summary.completedCount,
+                        summary.totalCount
+                    )
+                }
+                val tapHint = stringResource(R.string.transfer_banner_tap_hint)
+                val subtitle = if (summary.totalBytes > 0L) {
+                    val doneText = android.text.format.Formatter.formatShortFileSize(context, summary.transferredBytes)
+                    val totalText = android.text.format.Formatter.formatShortFileSize(context, summary.totalBytes)
+                    stringResource(R.string.transfer_banner_bytes_progress, doneText, totalText, summary.percentage, tapHint)
+                } else {
+                    stringResource(R.string.transfer_banner_pct_progress, summary.percentage, tapHint)
+                }
+                Column(Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Default.CloudUpload, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
-                                text = stringResource(R.string.vault_uploading_name, first.name) +
-                                    if (active.size > 1) stringResource(R.string.vault_more_count, active.size - 1) else "",
+                                text = title,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -867,25 +903,68 @@ private fun VaultTransferBanner(transfers: List<VaultTransfer>, onOpen: () -> Un
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
                             Text(
-                                text = stringResource(R.string.vault_banner_progress, pct, phaseLabel(first)),
+                                text = subtitle,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f)
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
                             )
                         }
-                        IconButton(onClick = { onCancel(first.id) }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = stringResource(R.string.vault_cancel), tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(16.dp))
+                        IconButton(
+                            onClick = { confirmCancelAll = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("vault_upload_cancel_all_button")
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = stringResource(R.string.transfer_cancel_uploads_cd),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(4.dp))
                     LinearProgressIndicator(
-                        progress = { overall },
-                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                        progress = { summary.progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = 8.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp)),
                         color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant
                     )
                 }
             }
         }
+    }
+
+    if (confirmCancelAll && summary != null) {
+        AlertDialog(
+            onDismissRequest = { confirmCancelAll = false },
+            title = { Text(stringResource(R.string.cancel_vault_uploads_title)) },
+            text = { Text(stringResource(R.string.cancel_vault_uploads_message, summary.activeCount)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmCancelAll = false
+                        onCancelAll()
+                    },
+                    modifier = Modifier.testTag("confirm_cancel_vault_uploads_button")
+                ) {
+                    Text(
+                        stringResource(R.string.cancel_all_uploads_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCancelAll = false }) {
+                    Text(stringResource(R.string.transfer_keep_running))
+                }
+            }
+        )
     }
 }
 
@@ -895,6 +974,15 @@ private fun VaultMoveProgressBanner(
     onCancel: (String) -> Unit
 ) {
     val activeOps by opsFlow.collectAsState()
+    var pendingCancelOp by remember { mutableStateOf<com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress?>(null) }
+
+    LaunchedEffect(activeOps) {
+        val target = pendingCancelOp
+        if (target != null && activeOps.none { it.opId == target.opId }) {
+            pendingCancelOp = null
+        }
+    }
+
     AnimatedVisibility(
         visible = activeOps.isNotEmpty(),
         enter = fadeIn() + slideInVertically(),
@@ -915,6 +1003,7 @@ private fun VaultMoveProgressBanner(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("vault_move_banner")
                 ) {
                     Column(Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 10.dp)) {
                         Row(
@@ -946,8 +1035,10 @@ private fun VaultMoveProgressBanner(
                                 )
                             }
                             IconButton(
-                                onClick = { onCancel(op.opId) },
-                                modifier = Modifier.size(48.dp)
+                                onClick = { pendingCancelOp = op },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("vault_move_cancel_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
@@ -972,6 +1063,35 @@ private fun VaultMoveProgressBanner(
                 }
             }
         }
+    }
+
+    pendingCancelOp?.let { op ->
+        val remaining = (op.total - op.completed).coerceAtLeast(1)
+        AlertDialog(
+            onDismissRequest = { pendingCancelOp = null },
+            title = { Text(stringResource(R.string.cancel_bg_op_move_title)) },
+            text = { Text(stringResource(R.string.cancel_bg_op_message, remaining)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = op.opId
+                        pendingCancelOp = null
+                        onCancel(id)
+                    },
+                    modifier = Modifier.testTag("confirm_cancel_vault_move_button")
+                ) {
+                    Text(
+                        stringResource(R.string.cancel_bg_op_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCancelOp = null }) {
+                    Text(stringResource(R.string.transfer_keep_running))
+                }
+            }
+        )
     }
 }
 

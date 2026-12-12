@@ -144,6 +144,13 @@ class VaultManager @Inject constructor(
     private val _transfers = MutableStateFlow<List<VaultTransfer>>(emptyList())
     val transfers: StateFlow<List<VaultTransfer>> = _transfers.asStateFlow()
 
+    private val uploadBatchTracker =
+        com.awd.teledrive.data.repository.TransferBatchSessionTracker(isDownload = false)
+    private val _uploadBatchSummary =
+        MutableStateFlow<com.awd.teledrive.data.repository.TransferBatchSummary?>(null)
+    val uploadBatchSummary: StateFlow<com.awd.teledrive.data.repository.TransferBatchSummary?> =
+        _uploadBatchSummary.asStateFlow()
+
     private val _preparingUploads = MutableStateFlow<Pair<Int, Int>?>(null)
     val preparingUploads: StateFlow<Pair<Int, Int>?> = _preparingUploads.asStateFlow()
 
@@ -273,6 +280,8 @@ class VaultManager @Inject constructor(
                     }
                     jobs.clear()
                     _transfers.value = emptyList()
+                    uploadBatchTracker.reset()
+                    _uploadBatchSummary.value = null
                     recentAdds.clear()
                     noThumb.clear()
                     if (hadActiveUploads) emit(VaultNotice.UPLOADS_CANCELLED_ACCOUNT_SWITCH)
@@ -311,6 +320,31 @@ class VaultManager @Inject constructor(
         scope.launch {
             transferRepository.cancelAllEvents.collect {
                 activeVaultMoveJobs.keys.toList().forEach { cancelVaultMove(it) }
+            }
+        }
+        scope.launch(Dispatchers.Default) {
+            _transfers.collect { list ->
+                val items = list.map { t ->
+                    val state = when (t.phase) {
+                        TransferPhase.ENCRYPTING,
+                        TransferPhase.UPLOADING -> com.awd.teledrive.data.repository.BatchItemState.ACTIVE_RUNNING
+                        TransferPhase.QUEUED -> com.awd.teledrive.data.repository.BatchItemState.ACTIVE_WAITING
+                        TransferPhase.DONE -> com.awd.teledrive.data.repository.BatchItemState.COMPLETED
+                        TransferPhase.FAILED,
+                        TransferPhase.CANCELLED -> com.awd.teledrive.data.repository.BatchItemState.TERMINAL_OTHER
+                    }
+                    val total = t.totalBytes.coerceAtLeast(0L)
+                    val prog = t.progress.coerceIn(0f, 1f)
+                    com.awd.teledrive.data.repository.BatchTrackableItem(
+                        key = t.id,
+                        fileName = t.name,
+                        totalBytes = total,
+                        doneBytes = (prog * total).toLong().coerceIn(0L, total),
+                        progress = prog,
+                        state = state
+                    )
+                }
+                _uploadBatchSummary.value = uploadBatchTracker.update(items)
             }
         }
         scope.launch {
@@ -1591,6 +1625,13 @@ class VaultManager @Inject constructor(
     fun cancelTransfer(id: String) {
         cancelled.add(id)
         setTransfer(id) { if (it.phase == TransferPhase.QUEUED) it.copy(phase = TransferPhase.CANCELLED) else it }
+    }
+
+    /** Cancels any preparing upload batch and all active/queued Vault uploads. */
+    fun cancelAllUploads() {
+        cancelPreparingUploads()
+        val activeIds = _transfers.value.filter { it.isActive }.map { it.id }
+        activeIds.forEach { cancelTransfer(it) }
     }
 
     /** Sends a failed or cancelled file again (the phone must still have it). */

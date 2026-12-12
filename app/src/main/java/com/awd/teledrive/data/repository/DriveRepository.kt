@@ -313,6 +313,12 @@ class DriveRepository @Inject constructor(
             }
         }
         scope.launch {
+            transferRepository.cancelAllUploadsEvents.collect {
+                activeStagingCancels.values.forEach { it.complete(Unit) }
+                homeIncomingUploadStore.markAllActiveCancelled()
+            }
+        }
+        scope.launch {
             transferRepository.cancelBackgroundOpEvents.collect { opId ->
                 if (activeMoveCopyJobs.containsKey(opId) || moveCopyJobStore.load(opId) != null) {
                     cancelMoveCopyJob(opId)

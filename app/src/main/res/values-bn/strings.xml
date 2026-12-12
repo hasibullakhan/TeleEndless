@@ -690,8 +690,8 @@
     <string name="bg_op_copy_completed_count">%1$dটি আইটেম কপি হয়েছে</string>
     <string name="bg_op_vault_move_completed_single">ভল্ট: ১টি আইটেম মুভ হয়েছে</string>
     <string name="bg_op_vault_move_completed_count">ভল্ট: %1$dটি আইটেম মুভ হয়েছে</string>
-    <string name="bg_op_moving_banner_title">মুভ হচ্ছে %1$d/%2$d · %3$d%%</string>
-    <string name="bg_op_copying_banner_title">কপি হচ্ছে %1$d/%2$d · %3$d%%</string>
+    <string name="bg_op_moving_banner_title">মুভ হচ্ছে %1$d / %2$d · %3$d%%</string>
+    <string name="bg_op_copying_banner_title">কপি হচ্ছে %1$d / %2$d · %3$d%%</string>
     <string name="bg_op_to_folder_subtitle">%1$s-এ যাচ্ছে · ব্যাকগ্রাউন্ডে চলবে</string>
     <string name="bg_op_background_subtitle">ব্যাকগ্রাউন্ডে নিরাপদে চলছে</string>
     <string name="bg_op_cancel_cd">কাজটি বাতিল করুন</string>
@@ -706,4 +706,28 @@
     <string name="offline_large_folder_title">বড় ফোল্ডার অফলাইনে ডাউনলোড করবেন?</string>
     <string name="offline_large_folder_message">এতে মোট %1$dটি ফাইল (%2$s) আপনার ফোনে অফলাইনে ডাউনলোড হবে। পর্যাপ্ত স্টোরেজ ও ডেটা আছে কিনা দেখে নিন।</string>
     <string name="offline_large_folder_confirm">অফলাইনে ডাউনলোড করুন</string>
+
+    <!-- Whole-batch transfer banners & cancel confirmation (3.17.2) -->
+    <string name="transfer_banner_uploading_count">আপলোড হচ্ছে %1$d / %2$d</string>
+    <string name="transfer_banner_downloading_count">ডাউনলোড হচ্ছে %1$d / %2$d</string>
+    <string name="transfer_banner_uploading_single">আপলোড হচ্ছে %1$s</string>
+    <string name="transfer_banner_downloading_single">ডাউনলোড হচ্ছে %1$s</string>
+    <string name="transfer_banner_tap_hint">দেখতে ট্যাপ করুন</string>
+    <string name="transfer_banner_bytes_progress">%1$s / %2$s · %3$d%% · %4$s</string>
+    <string name="transfer_banner_pct_progress">%1$d%% · %2$s</string>
+    <string name="transfer_cancel_uploads_cd">সব আপলোড বাতিল করুন</string>
+    <string name="transfer_cancel_downloads_cd">সব ডাউনলোড বাতিল করুন</string>
+    <string name="transfer_keep_running">চালু রাখুন</string>
+    <string name="cancel_all_uploads_title">সব আপলোড বাতিল করবেন?</string>
+    <string name="cancel_all_uploads_message">বাকি %1$dটি আপলোড বন্ধ করবেন? যে ফাইলগুলো ইতিমধ্যে আপলোড হয়েছে সেগুলো ড্রাইভে থাকবে।</string>
+    <string name="cancel_all_uploads_confirm">আপলোড বাতিল করুন</string>
+    <string name="cancel_all_downloads_title">সব ডাউনলোড বাতিল করবেন?</string>
+    <string name="cancel_all_downloads_message">বাকি %1$dটি ডাউনলোড বন্ধ করবেন? যে ফাইলগুলো ইতিমধ্যে ডাউনলোড হয়েছে সেগুলো ফোনে থাকবে।</string>
+    <string name="cancel_all_downloads_confirm">ডাউনলোড বাতিল করুন</string>
+    <string name="cancel_bg_op_move_title">মুভ বাতিল করবেন?</string>
+    <string name="cancel_bg_op_copy_title">কপি বাতিল করবেন?</string>
+    <string name="cancel_bg_op_message">কাজটি বন্ধ করবেন? বাকি %1$dটি আইটেম আর প্রসেস হবে না। যেগুলো ইতিমধ্যে শেষ হয়েছে সেগুলো ঠিক থাকবে।</string>
+    <string name="cancel_bg_op_confirm">বন্ধ করুন</string>
+    <string name="cancel_vault_uploads_title">ভল্টের সব আপলোড বাতিল করবেন?</string>
+    <string name="cancel_vault_uploads_message">ভল্টের বাকি %1$dটি আপলোড বন্ধ করবেন? যে ফাইলগুলো ইতিমধ্যে আপলোড হয়েছে সেগুলো ভল্টে থাকবে।</string>
 </resources>

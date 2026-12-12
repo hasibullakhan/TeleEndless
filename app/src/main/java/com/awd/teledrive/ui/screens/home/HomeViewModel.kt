@@ -5,13 +5,18 @@ import androidx.lifecycle.viewModelScope
 import com.awd.teledrive.core.ConnectivityObserver
 import com.awd.teledrive.data.model.TransferInfo
 import com.awd.teledrive.data.repository.AuthRepository
+import com.awd.teledrive.data.repository.BatchItemState
+import com.awd.teledrive.data.repository.BatchTrackableItem
 import com.awd.teledrive.data.repository.DriveRepository
+import com.awd.teledrive.data.repository.HomeIncomingPhase
 import com.awd.teledrive.data.repository.HomeIncomingUpload
 import com.awd.teledrive.data.repository.IncomingUploadMatcher
 import com.awd.teledrive.data.repository.OfflineHierarchyHelper
 import com.awd.teledrive.data.repository.PendingUploadSource
 import com.awd.teledrive.data.repository.ShareRepository
 import com.awd.teledrive.data.repository.TelegramUserProfile
+import com.awd.teledrive.data.repository.TransferBatchSessionTracker
+import com.awd.teledrive.data.repository.TransferBatchSummary
 import com.awd.teledrive.data.repository.TransferRepository
 import com.awd.teledrive.data.secure.MasterPasswordService
 import com.awd.teledrive.data.secure.SecureSessionManager
@@ -135,6 +140,119 @@ class HomeViewModel @Inject constructor(
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val uploadBatchTracker = TransferBatchSessionTracker(isDownload = false)
+    private val downloadBatchTracker = TransferBatchSessionTracker(isDownload = true)
+
+    val uploadBatchSummary: StateFlow<TransferBatchSummary?> = combine(
+        transferRepository.transfers,
+        driveRepository.homeIncomingUploads,
+        authRepository.activeSlotId
+    ) { transfersMap, incomingList, rawSlot ->
+        val activeSlot = rawSlot.ifBlank { "default" }
+        val aliases = LinkedHashMap<String, String>(transferRepository.migrationAliasesSnapshot())
+        val slotIncoming = incomingList.filter { IncomingUploadMatcher.normalizeSlot(it.slot) == activeSlot }
+        for (inc in slotIncoming) {
+            val tk = inc.transferKey
+            if (!tk.isNullOrBlank()) {
+                aliases[inc.id] = tk
+            }
+        }
+        fun resolveKey(k: String): String {
+            var cur = k
+            var hops = 0
+            while (hops < 16) {
+                val next = aliases[cur] ?: break
+                if (next == cur) break
+                cur = next
+                hops++
+            }
+            return cur
+        }
+
+        val transferResolvedKeys = HashSet<String>(transfersMap.size)
+        val items = ArrayList<BatchTrackableItem>(transfersMap.size + slotIncoming.size)
+        for ((mapKey, info) in transfersMap) {
+            if (info.isDownload) continue
+            val rawKey = info.remoteUniqueId.ifBlank { mapKey }
+            transferResolvedKeys.add(resolveKey(rawKey))
+            val state = when (info.status) {
+                TransferRepository.Status.UPLOADING -> BatchItemState.ACTIVE_RUNNING
+                TransferRepository.Status.QUEUED -> BatchItemState.ACTIVE_WAITING
+                TransferRepository.Status.COMPLETED -> BatchItemState.COMPLETED
+                else -> BatchItemState.TERMINAL_OTHER
+            }
+            items.add(
+                BatchTrackableItem(
+                    key = rawKey,
+                    fileName = info.fileName,
+                    totalBytes = info.totalSize.coerceAtLeast(0L),
+                    doneBytes = info.downloadedSize.coerceAtLeast(0L),
+                    progress = info.progress.coerceIn(0f, 1f),
+                    state = state
+                )
+            )
+        }
+        for (inc in slotIncoming) {
+            val resolvedTk = inc.transferKey?.takeIf { it.isNotBlank() }?.let { resolveKey(it) }
+            if (resolvedTk != null && transferResolvedKeys.contains(resolvedTk)) continue
+            val state = when (inc.phase) {
+                HomeIncomingPhase.UPLOADING,
+                HomeIncomingPhase.PREPARING,
+                HomeIncomingPhase.LOCKING -> BatchItemState.ACTIVE_RUNNING
+                HomeIncomingPhase.WAITING -> BatchItemState.ACTIVE_WAITING
+                HomeIncomingPhase.COMPLETED -> BatchItemState.COMPLETED
+                HomeIncomingPhase.FAILED,
+                HomeIncomingPhase.CANCELLED -> BatchItemState.TERMINAL_OTHER
+            }
+            val totalBytes = inc.totalSize.coerceAtLeast(0L)
+            val progress = inc.progress.coerceIn(0f, 1f)
+            items.add(
+                BatchTrackableItem(
+                    key = inc.id,
+                    fileName = inc.fileName,
+                    totalBytes = totalBytes,
+                    doneBytes = (progress * totalBytes).toLong().coerceIn(0L, totalBytes),
+                    progress = progress,
+                    state = state
+                )
+            )
+        }
+        uploadBatchTracker.update(items, aliases)
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val downloadBatchSummary: StateFlow<TransferBatchSummary?> = transferRepository.transfers
+        .map { transfersMap ->
+            val aliases = transferRepository.migrationAliasesSnapshot()
+            val items = ArrayList<BatchTrackableItem>()
+            for ((mapKey, info) in transfersMap) {
+                if (!info.isDownload) continue
+                val rawKey = info.remoteUniqueId.ifBlank { mapKey }
+                val state = when (info.status) {
+                    TransferRepository.Status.DOWNLOADING -> BatchItemState.ACTIVE_RUNNING
+                    TransferRepository.Status.QUEUED -> BatchItemState.ACTIVE_WAITING
+                    TransferRepository.Status.COMPLETED -> BatchItemState.COMPLETED
+                    else -> BatchItemState.TERMINAL_OTHER
+                }
+                items.add(
+                    BatchTrackableItem(
+                        key = rawKey,
+                        fileName = info.fileName,
+                        totalBytes = info.totalSize.coerceAtLeast(0L),
+                        doneBytes = info.downloadedSize.coerceAtLeast(0L),
+                        progress = info.progress.coerceIn(0f, 1f),
+                        state = state
+                    )
+                )
+            }
+            downloadBatchTracker.update(items, aliases)
+        }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>> = combine(
         transferRepository.backgroundOps,
@@ -368,6 +486,8 @@ class HomeViewModel @Inject constructor(
                     _currentFolderName.value = null
                     _searchQuery.value = ""
                     _filterType.value = FilterType.ALL
+                    uploadBatchTracker.reset()
+                    downloadBatchTracker.reset()
                     secureSessionManager.clearSession()
                     fetchItems()
                 }
@@ -423,6 +543,14 @@ class HomeViewModel @Inject constructor(
 
     fun cancelTransfer(remoteUniqueId: String) {
         transferRepository.cancelTransfer(remoteUniqueId)
+    }
+
+    fun cancelAllUploads() {
+        transferRepository.cancelAllUploads()
+    }
+
+    fun cancelAllDownloads() {
+        transferRepository.cancelAllDownloads()
     }
 
     fun createManualCloudBackup() {

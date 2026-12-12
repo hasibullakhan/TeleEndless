@@ -200,6 +200,7 @@ import com.awd.teledrive.data.model.TransferInfo
 import com.awd.teledrive.data.repository.HomeIncomingUpload
 import com.awd.teledrive.data.repository.PendingUploadSource
 import com.awd.teledrive.data.repository.TelegramUserProfile
+import com.awd.teledrive.data.repository.TransferBatchSummary
 import com.awd.teledrive.data.repository.TransferRepository
 import com.awd.teledrive.domain.model.DriveItem
 import com.awd.teledrive.domain.model.MoveCopyDestination
@@ -281,6 +282,8 @@ fun HomeScreen(
         incomingUploadsFlow = viewModel.folderIncomingUploads,
         allFolders = allFolders,
         activeTransfers = viewModel.activeTransfers,
+        uploadBatchSummary = viewModel.uploadBatchSummary,
+        downloadBatchSummary = viewModel.downloadBatchSummary,
         activeBackgroundOps = viewModel.activeBackgroundOps,
         totalStorageUsed = totalStorageUsed,
         userProfile = userProfile,
@@ -344,6 +347,8 @@ fun HomeScreen(
         onRenameItem = viewModel::renameItem,
         onSetFolderColor = viewModel::setFolderColor,
         onCancelTransfer = viewModel::cancelTransfer,
+        onCancelAllUploads = viewModel::cancelAllUploads,
+        onCancelAllDownloads = viewModel::cancelAllDownloads,
         onCancelBackgroundOp = viewModel::cancelBackgroundOp,
         onCreateCloudBackup = viewModel::createManualCloudBackup,
         onGetInviteLink = viewModel::getFolderInviteLink,
@@ -361,6 +366,8 @@ fun HomeContent(
     incomingUploadsFlow: StateFlow<List<HomeIncomingUpload>>? = null,
     allFolders: List<DriveItem.Folder> = emptyList(),
     activeTransfers: StateFlow<List<TransferInfo>>? = null,
+    uploadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
+    downloadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>>? = null,
     totalStorageUsed: Long,
     userProfile: TelegramUserProfile? = null,
@@ -431,6 +438,8 @@ fun HomeContent(
     onRenameItem: (DriveItem, String) -> Unit,
     onSetFolderColor: (DriveItem.Folder, String?) -> Unit = { _, _ -> },
     onCancelTransfer: (String) -> Unit = {},
+    onCancelAllUploads: () -> Unit = {},
+    onCancelAllDownloads: () -> Unit = {},
     onCancelBackgroundOp: (String) -> Unit = {},
     onCreateCloudBackup: () -> Unit = {},
     onGetInviteLink: (Long, (String?) -> Unit) -> Unit,
@@ -2629,7 +2638,13 @@ fun HomeContent(
                         }
                     }
 
-                    HomeTransferBanner(activeTransfers, onNavigateToTransfers, onCancelTransfer)
+                    HomeTransferBanner(
+                        uploadSummaryFlow = uploadBatchSummary,
+                        downloadSummaryFlow = downloadBatchSummary,
+                        onNavigateToTransfers = onNavigateToTransfers,
+                        onCancelAllUploads = onCancelAllUploads,
+                        onCancelAllDownloads = onCancelAllDownloads
+                    )
                     HomeBackgroundOpsBanner(activeBackgroundOps, onCancelBackgroundOp)
 
                     // Contextual Section Banner for Trash, Recent, or Offline
@@ -3105,109 +3120,223 @@ private fun HomeItemsBody(
 
 @Composable
 private fun HomeTransferBanner(
-    transfers: StateFlow<List<TransferInfo>>?,
+    uploadSummaryFlow: StateFlow<TransferBatchSummary?>?,
+    downloadSummaryFlow: StateFlow<TransferBatchSummary?>?,
     onNavigateToTransfers: () -> Unit,
-    onCancelTransfer: (String) -> Unit
+    onCancelAllUploads: () -> Unit,
+    onCancelAllDownloads: () -> Unit
 ) {
-    val activeTransfers = transfers?.collectAsState()?.value.orEmpty()
+    val uploadSummary = uploadSummaryFlow?.collectAsState()?.value
+    val downloadSummary = downloadSummaryFlow?.collectAsState()?.value
+
+    var confirmCancelUploads by remember { mutableStateOf(false) }
+    var confirmCancelDownloads by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uploadSummary == null) {
+        if (uploadSummary == null) confirmCancelUploads = false
+    }
+    LaunchedEffect(downloadSummary == null) {
+        if (downloadSummary == null) confirmCancelDownloads = false
+    }
+
     AnimatedVisibility(
-        visible = activeTransfers.isNotEmpty(),
+        visible = uploadSummary != null,
         enter = fadeIn() + slideInVertically(),
         exit = fadeOut() + slideOutVertically()
     ) {
-        val runningUploads = activeTransfers.filter { !it.isDownload && it.status != TransferRepository.Status.QUEUED }
-        val queuedUploads = activeTransfers.filter { !it.isDownload && it.status == TransferRepository.Status.QUEUED }
-        val primaryTransfer = runningUploads.firstOrNull()
-            ?: activeTransfers.firstOrNull { it.status != TransferRepository.Status.QUEUED }
-            ?: activeTransfers.firstOrNull()
-        if (primaryTransfer != null) {
-            val isMultiParallelUpload = runningUploads.size > 1
-            val combinedProgress = if (isMultiParallelUpload) {
-                val totalBytes = runningUploads.sumOf { it.totalSize.coerceAtLeast(0L) }
-                if (totalBytes > 0L) {
-                    val doneBytes = runningUploads.sumOf { (it.progress.coerceIn(0f, 1f) * it.totalSize.coerceAtLeast(0L)).toLong() }
-                    (doneBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    (runningUploads.sumOf { it.progress.coerceIn(0f, 1f).toDouble() } / runningUploads.size).toFloat().coerceIn(0f, 1f)
+        uploadSummary?.let { summary ->
+            HomeTransferBatchCard(
+                summary = summary,
+                bannerTestTag = "home_upload_banner",
+                cancelTestTag = "home_upload_cancel_all_button",
+                onOpen = onNavigateToTransfers,
+                onRequestCancel = { confirmCancelUploads = true }
+            )
+        }
+    }
+
+    AnimatedVisibility(
+        visible = downloadSummary != null,
+        enter = fadeIn() + slideInVertically(),
+        exit = fadeOut() + slideOutVertically()
+    ) {
+        downloadSummary?.let { summary ->
+            HomeTransferBatchCard(
+                summary = summary,
+                bannerTestTag = "home_download_banner",
+                cancelTestTag = "home_download_cancel_all_button",
+                onOpen = onNavigateToTransfers,
+                onRequestCancel = { confirmCancelDownloads = true }
+            )
+        }
+    }
+
+    if (confirmCancelUploads && uploadSummary != null) {
+        AlertDialog(
+            onDismissRequest = { confirmCancelUploads = false },
+            title = { Text(stringResource(R.string.cancel_all_uploads_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.cancel_all_uploads_message,
+                        uploadSummary.activeCount
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmCancelUploads = false
+                        onCancelAllUploads()
+                    },
+                    modifier = Modifier.testTag("confirm_cancel_all_uploads_button")
+                ) {
+                    Text(
+                        stringResource(R.string.cancel_all_uploads_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
-            } else {
-                primaryTransfer.progress.coerceIn(0f, 1f)
-            }
-            val pct = (combinedProgress * 100).toInt().coerceIn(0, 100)
-            val bannerTitle = when {
-                isMultiParallelUpload && queuedUploads.isNotEmpty() ->
-                    stringResource(R.string.uploading_parallel_queued_banner, runningUploads.size, queuedUploads.size)
-                isMultiParallelUpload ->
-                    stringResource(R.string.uploading_parallel_banner, runningUploads.size)
-                else -> buildString {
-                    append(if (primaryTransfer.isDownload) "Downloading " else "Uploading ")
-                    append(primaryTransfer.fileName)
-                    if (activeTransfers.size > 1) {
-                        append(" (+${activeTransfers.size - 1} more)")
-                    }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCancelUploads = false }) {
+                    Text(stringResource(R.string.transfer_keep_running))
                 }
             }
-            Surface(
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clickable { onNavigateToTransfers() }
+        )
+    }
+
+    if (confirmCancelDownloads && downloadSummary != null) {
+        AlertDialog(
+            onDismissRequest = { confirmCancelDownloads = false },
+            title = { Text(stringResource(R.string.cancel_all_downloads_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.cancel_all_downloads_message,
+                        downloadSummary.activeCount
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmCancelDownloads = false
+                        onCancelAllDownloads()
+                    },
+                    modifier = Modifier.testTag("confirm_cancel_all_downloads_button")
+                ) {
+                    Text(
+                        stringResource(R.string.cancel_all_downloads_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCancelDownloads = false }) {
+                    Text(stringResource(R.string.transfer_keep_running))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HomeTransferBatchCard(
+    summary: TransferBatchSummary,
+    bannerTestTag: String,
+    cancelTestTag: String,
+    onOpen: () -> Unit,
+    onRequestCancel: () -> Unit
+) {
+    val context = LocalContext.current
+    val title = if (summary.totalCount == 1 && !summary.singleFileName.isNullOrBlank()) {
+        stringResource(
+            if (summary.isDownload) R.string.transfer_banner_downloading_single else R.string.transfer_banner_uploading_single,
+            summary.singleFileName
+        )
+    } else {
+        stringResource(
+            if (summary.isDownload) R.string.transfer_banner_downloading_count else R.string.transfer_banner_uploading_count,
+            summary.completedCount,
+            summary.totalCount
+        )
+    }
+    val tapHint = stringResource(R.string.transfer_banner_tap_hint)
+    val subtitle = if (summary.totalBytes > 0L) {
+        val doneText = android.text.format.Formatter.formatShortFileSize(context, summary.transferredBytes)
+        val totalText = android.text.format.Formatter.formatShortFileSize(context, summary.totalBytes)
+        stringResource(R.string.transfer_banner_bytes_progress, doneText, totalText, summary.percentage, tapHint)
+    } else {
+        stringResource(R.string.transfer_banner_pct_progress, summary.percentage, tapHint)
+    }
+    val cancelCd = stringResource(
+        if (summary.isDownload) R.string.transfer_cancel_downloads_cd else R.string.transfer_cancel_uploads_cd
+    )
+
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.88f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onOpen)
+            .testTag(bannerTestTag)
+    ) {
+        Column(modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = if (primaryTransfer.isDownload && !isMultiParallelUpload) Icons.Default.Download else Icons.Default.CloudUpload,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = bannerTitle,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            Text(
-                                text = "$pct% • Tap to view all transfers",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f)
-                            )
-                        }
-                        if (!isMultiParallelUpload) {
-                            IconButton(
-                                onClick = { onCancelTransfer(primaryTransfer.remoteUniqueId) },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Cancel transfer",
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(
-                        progress = { combinedProgress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                Icon(
+                    imageVector = if (summary.isDownload) Icons.Default.Download else Icons.Default.CloudUpload,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
+                    )
+                }
+                IconButton(
+                    onClick = onRequestCancel,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag(cancelTestTag)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = cancelCd,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
+            Spacer(Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = { summary.progressFraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant
+            )
         }
     }
 }
@@ -3218,6 +3347,15 @@ private fun HomeBackgroundOpsBanner(
     onCancelOp: (String) -> Unit
 ) {
     val activeOps = opsFlow?.collectAsState()?.value.orEmpty()
+    var pendingCancelOp by remember { mutableStateOf<TransferRepository.BackgroundOpProgress?>(null) }
+
+    LaunchedEffect(activeOps) {
+        val target = pendingCancelOp
+        if (target != null && activeOps.none { it.opId == target.opId }) {
+            pendingCancelOp = null
+        }
+    }
+
     AnimatedVisibility(
         visible = activeOps.isNotEmpty(),
         enter = fadeIn() + slideInVertically(),
@@ -3280,7 +3418,7 @@ private fun HomeBackgroundOpsBanner(
                                 )
                             }
                             IconButton(
-                                onClick = { onCancelOp(op.opId) },
+                                onClick = { pendingCancelOp = op },
                                 modifier = Modifier
                                     .size(48.dp)
                                     .testTag("home_bg_op_cancel_button")
@@ -3308,6 +3446,44 @@ private fun HomeBackgroundOpsBanner(
                 }
             }
         }
+    }
+
+    pendingCancelOp?.let { op ->
+        val remaining = (op.total - op.completed).coerceAtLeast(1)
+        val isCopy = op.kind == TransferRepository.BackgroundOpKind.COPY
+        AlertDialog(
+            onDismissRequest = { pendingCancelOp = null },
+            title = {
+                Text(
+                    stringResource(
+                        if (isCopy) R.string.cancel_bg_op_copy_title else R.string.cancel_bg_op_move_title
+                    )
+                )
+            },
+            text = {
+                Text(stringResource(R.string.cancel_bg_op_message, remaining))
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = op.opId
+                        pendingCancelOp = null
+                        onCancelOp(id)
+                    },
+                    modifier = Modifier.testTag("confirm_cancel_bg_op_button")
+                ) {
+                    Text(
+                        stringResource(R.string.cancel_bg_op_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCancelOp = null }) {
+                    Text(stringResource(R.string.transfer_keep_running))
+                }
+            }
+        )
     }
 }
 

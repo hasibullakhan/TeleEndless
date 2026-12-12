@@ -88,6 +88,9 @@ class TransferRepository @Inject constructor(
     private val _cancelAllEvents = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val cancelAllEvents: kotlinx.coroutines.flow.SharedFlow<Unit> = _cancelAllEvents.asSharedFlow()
 
+    private val _cancelAllUploadsEvents = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val cancelAllUploadsEvents: kotlinx.coroutines.flow.SharedFlow<Unit> = _cancelAllUploadsEvents.asSharedFlow()
+
     private val _cancelTransferEvents = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 32)
     val cancelTransferEvents: kotlinx.coroutines.flow.SharedFlow<String> = _cancelTransferEvents.asSharedFlow()
 
@@ -157,8 +160,11 @@ class TransferRepository @Inject constructor(
         _backgroundOpCompletedEvents.tryEmit(completion)
     }
 
-    /** True when "cancel all" was pressed after [sinceMs]. */
-    fun cancelAllPressedSince(sinceMs: Long): Boolean = cancelAllAt >= sinceMs
+    /** True when "cancel all" (or "cancel all uploads") was pressed after [sinceMs]. */
+    fun cancelAllPressedSince(sinceMs: Long): Boolean = cancelAllAt >= sinceMs || cancelAllUploadsAt >= sinceMs
+
+    /** Snapshot of temporary-id -> canonical-id renames so UI batch summaries never double-count migrated transfers. */
+    fun migrationAliasesSnapshot(): Map<String, String> = synchronized(queueLock) { HashMap(idMigrationMap) }
 
     private data class LiveProgressTick(
         val progress: Float,
@@ -1306,13 +1312,14 @@ class TransferRepository @Inject constructor(
 
     private val cancelledKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     @Volatile private var cancelAllAt = 0L
+    @Volatile private var cancelAllUploadsAt = 0L
 
     /**
      * True when the user cancelled this upload (one transfer, or all of them) after [sinceMs]: a split
      * upload then stops for good, while a failed part only pauses it so it can be resumed.
      */
     fun wasCancelledByUser(key: String, sinceMs: Long): Boolean {
-        if (cancelAllAt >= sinceMs) return true
+        if (cancelAllAt >= sinceMs || cancelAllUploadsAt >= sinceMs) return true
         if (key in cancelledKeys) return true
         return synchronized(queueLock) { idChainLocked(key).any { it in cancelledKeys } }
     }
@@ -1447,6 +1454,155 @@ class TransferRepository @Inject constructor(
                     transferDao.clearAll()
                 } catch (e: Exception) {
                     Log.e("TransferRepo", "Error cancelling all transfers: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Cancels all active, queued, preparing, and split uploads without touching any running downloads
+     * or background Move/Copy jobs.
+     */
+    fun cancelAllUploads() {
+        cancelAllUploadsAt = System.currentTimeMillis()
+        _cancelAllUploadsEvents.tryEmit(Unit)
+
+        val activeUploadKeysSnapshot = transfers.value.values
+            .filter {
+                !it.isDownload && (
+                    it.status == Status.UPLOADING ||
+                        it.status == Status.QUEUED
+                    )
+            }
+            .map { it.remoteUniqueId }
+
+        val (dropped, waiters, sendsToStop) = synchronized(queueLock) {
+            val waitingCallbacks = pendingUploads.values.mapNotNull { it.onDropped }
+            val waitingGrants = laneWaiters.values.toList()
+            val uploadKeys = LinkedHashSet<String>().apply {
+                addAll(activeUploadKeysSnapshot)
+                addAll(pendingUploads.keys)
+                addAll(laneWaiters.keys)
+                addAll(activeLaneHolders)
+                addAll(activeSends.keys)
+                addAll(uploadScheduler.clear())
+            }
+            // Include any migrated aliases pointing to these upload keys
+            val expandedKeys = LinkedHashSet<String>(uploadKeys)
+            uploadKeys.forEach { k ->
+                expandedKeys.addAll(idChainLocked(k))
+                idMigrationMap.entries.filter { it.value == k }.forEach { expandedKeys.add(it.key) }
+            }
+            expandedKeys.forEach { k ->
+                cancelledKeys.add(k)
+                cancelSignals.getOrPut(k) { CompletableDeferred() }.complete(Unit)
+                completionDeferreds[k]?.complete(Unit)
+                uploadProgressListeners.remove(k)
+            }
+            pendingUploads.clear()
+            laneWaiters.clear()
+            activeLaneHolders.clear()
+            val sends = activeSends.values.toList()
+            activeSends.clear()
+            Triple(waitingCallbacks, waitingGrants, sends)
+        }
+        sendsToStop.forEach { stopSend(it) }
+        waiters.forEach { it.complete(false) }
+        dropped.forEach { runCatching { it() } }
+
+        scope.launch {
+            dbMutex.withLock {
+                try {
+                    val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                    val activeUploads = transfers.value.values.filter {
+                        !it.isDownload && (
+                            it.status == Status.UPLOADING ||
+                                it.status == Status.QUEUED
+                            )
+                    }
+                    activeUploads.forEach { item ->
+                        if (item.fileId != 0) {
+                            val targetSlot = transferSlots[item.remoteUniqueId] ?: activeSlot
+                            telegramClient.sendToSlot(
+                                targetSlot,
+                                org.drinkless.tdlib.TdApi.CancelPreliminaryUploadFile(item.fileId)
+                            )
+                        }
+                        transferDao.updateProgress(item.remoteUniqueId, item.progress, Status.CANCELLED, item.downloadedSize)
+                        transferSlots.remove(item.remoteUniqueId)
+                        removeTransferFromMemory(item.remoteUniqueId)
+                    }
+                } catch (e: Exception) {
+                    Log.e("TransferRepo", "Error cancelling all uploads: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Cancels all active and queued downloads without touching any running uploads or Move/Copy jobs.
+     */
+    fun cancelAllDownloads() {
+        val activeDownloadKeysSnapshot = transfers.value.values
+            .filter {
+                it.isDownload && (
+                    it.status == Status.DOWNLOADING ||
+                        it.status == Status.QUEUED
+                    )
+            }
+            .map { it.remoteUniqueId }
+
+        val (dropped, downloadsToStop) = synchronized(queueLock) {
+            val waitingCallbacks = downloadQueue.values.mapNotNull { it.onDropped }
+            val downloadKeys = LinkedHashSet<String>().apply {
+                addAll(activeDownloadKeysSnapshot)
+                addAll(downloadQueue.keys)
+                addAll(activeDownloads.keys)
+                activeDownloadId?.let { add(it) }
+            }
+            val expandedKeys = LinkedHashSet<String>(downloadKeys)
+            downloadKeys.forEach { k ->
+                expandedKeys.addAll(idChainLocked(k))
+                idMigrationMap.entries.filter { it.value == k }.forEach { expandedKeys.add(it.key) }
+            }
+            expandedKeys.forEach { k ->
+                cancelledKeys.add(k)
+                cancelSignals.getOrPut(k) { CompletableDeferred() }.complete(Unit)
+                completionDeferreds[k]?.complete(Unit)
+            }
+            downloadQueue.clear()
+            activeDownloadId = null
+            val dls = activeDownloads.values.toList()
+            activeDownloads.clear()
+            waitingCallbacks to dls
+        }
+        downloadsToStop.forEach { stopDownload(it) }
+        dropped.forEach { runCatching { it() } }
+
+        scope.launch {
+            dbMutex.withLock {
+                try {
+                    val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                    val activeDownloadsList = transfers.value.values.filter {
+                        it.isDownload && (
+                            it.status == Status.DOWNLOADING ||
+                                it.status == Status.QUEUED
+                            )
+                    }
+                    activeDownloadsList.forEach { item ->
+                        if (item.fileId != 0) {
+                            val targetSlot = transferSlots[item.remoteUniqueId] ?: activeSlot
+                            telegramClient.sendToSlot(
+                                targetSlot,
+                                org.drinkless.tdlib.TdApi.CancelDownloadFile(item.fileId, true)
+                            )
+                        }
+                        transferDao.updateProgress(item.remoteUniqueId, item.progress, Status.CANCELLED, item.downloadedSize)
+                        transferSlots.remove(item.remoteUniqueId)
+                        removeTransferFromMemory(item.remoteUniqueId)
+                    }
+                } catch (e: Exception) {
+                    Log.e("TransferRepo", "Error cancelling all downloads: ${e.message}")
                 }
             }
         }
