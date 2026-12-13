@@ -266,4 +266,49 @@ class MoveCopyJobsTest {
         assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS))
         assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS + 2))
     }
+
+    @Test
+    fun displayCompletedCount_countsOneByOneAcrossAwaitingDeleteAndHoldsBeforeFinalDelete() {
+        val total = 30
+        fun makeJob(done: Int, awaitingDelete: Int): MoveCopyJob {
+            val items = (1..total).map { i ->
+                val state = when {
+                    i <= done -> MoveCopyItemState.DONE
+                    i <= done + awaitingDelete -> MoveCopyItemState.COPIED_AWAITING_DELETE
+                    else -> MoveCopyItemState.PENDING
+                }
+                sampleItem(sourceChatId = 100L, sourceMessageId = i.toLong(), state = state)
+            }
+            return MoveCopyJob(
+                jobId = "mc_smooth",
+                slot = "default",
+                isCopy = false,
+                destChatId = 200L,
+                destVirtualId = "0",
+                destLabel = "Target",
+                createdAt = 1000L,
+                items = items
+            )
+        }
+
+        // Counts smoothly 1, 2, ..., 24 while awaiting batch delete of 25
+        assertEquals(0, makeJob(done = 0, awaitingDelete = 0).displayCompletedCount)
+        assertEquals(1, makeJob(done = 0, awaitingDelete = 1).displayCompletedCount)
+        assertEquals(2, makeJob(done = 0, awaitingDelete = 2).displayCompletedCount)
+        assertEquals(24, makeJob(done = 0, awaitingDelete = 24).displayCompletedCount)
+
+        // When batch delete of 25 finishes, count seamlessly stays at 25 (no jump!)
+        assertEquals(25, makeJob(done = 0, awaitingDelete = 25).displayCompletedCount)
+        assertEquals(25, makeJob(done = 25, awaitingDelete = 0).displayCompletedCount)
+        assertEquals(26, makeJob(done = 25, awaitingDelete = 1).displayCompletedCount)
+
+        // When all 30 are copied but final 5 deletes are still running, hold at 29 until final delete confirms
+        assertEquals(29, makeJob(done = 25, awaitingDelete = 5).displayCompletedCount)
+        assertFalse(makeJob(done = 25, awaitingDelete = 5).isComplete)
+
+        // Once all 30 are DONE, reaches 30 / 30
+        assertEquals(30, makeJob(done = 30, awaitingDelete = 0).displayCompletedCount)
+        assertTrue(makeJob(done = 30, awaitingDelete = 0).isComplete)
+    }
 }
+

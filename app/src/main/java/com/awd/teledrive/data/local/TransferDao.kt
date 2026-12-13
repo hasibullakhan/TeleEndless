@@ -23,6 +23,9 @@ interface TransferDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransfer(transfer: TransferEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransfers(transfers: List<TransferEntity>)
+
     @Query("DELETE FROM transfers WHERE remoteUniqueId = :uniqueId")
     suspend fun deleteTransfer(uniqueId: String)
 

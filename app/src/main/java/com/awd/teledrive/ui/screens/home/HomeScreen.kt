@@ -281,7 +281,7 @@ fun HomeScreen(
         items = items,
         incomingUploadsFlow = viewModel.folderIncomingUploads,
         allFolders = allFolders,
-        activeTransfers = viewModel.activeTransfers,
+        activeTransferCountFlow = viewModel.activeTransferCount,
         uploadBatchSummary = viewModel.uploadBatchSummary,
         downloadBatchSummary = viewModel.downloadBatchSummary,
         activeBackgroundOps = viewModel.activeBackgroundOps,
@@ -339,6 +339,7 @@ fun HomeScreen(
         onMoveOrCopyItems = viewModel::moveOrCopyItems,
         onMoveFolderContents = viewModel::moveFolderContentsAndDelete,
         onDownloadFile = viewModel::downloadFile,
+        onDownloadFiles = viewModel::downloadFiles,
         onDownloadFolderContents = viewModel::downloadFolderContents,
         onToggleStarred = viewModel::toggleStarred,
         onNavigateToFolder = { chatId, vId, name -> viewModel.navigateToFolder(chatId, vId, name) },
@@ -366,6 +367,7 @@ fun HomeContent(
     incomingUploadsFlow: StateFlow<List<HomeIncomingUpload>>? = null,
     allFolders: List<DriveItem.Folder> = emptyList(),
     activeTransfers: StateFlow<List<TransferInfo>>? = null,
+    activeTransferCountFlow: StateFlow<Int>? = null,
     uploadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     downloadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>>? = null,
@@ -430,6 +432,7 @@ fun HomeContent(
     onMoveOrCopyItems: (List<DriveItem>, MoveCopyDestination, Boolean, (Int) -> Unit) -> Unit = { _, _, _, cb -> cb(0) },
     onMoveFolderContents: (Long, Long) -> Unit,
     onDownloadFile: (Long, Long, String) -> Unit,
+    onDownloadFiles: (List<DriveItem.File>) -> Unit = { list -> list.forEach { onDownloadFile(it.id, it.parentChatId, it.name) } },
     onDownloadFolderContents: (DriveItem.Folder) -> Unit,
     onToggleStarred: (DriveItem) -> Unit,
     onNavigateToFolder: (Long?, String?, String?) -> Unit,
@@ -584,8 +587,6 @@ fun HomeContent(
     var inlineMasterPassword by remember { mutableStateOf("") }
     var preparationJob by remember { mutableStateOf<Job?>(null) }
     var preparationProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    val transferState = activeTransfers?.collectAsState()
-    val activeTransferCount by remember(transferState) { derivedStateOf { transferState?.value?.size ?: 0 } }
 
     // Reads lightweight URI metadata in a single ContentResolver query (bounded parallelism,
     // no byte copy / EXIF / video header decode) while immediately showing a Preparing progress
@@ -1826,14 +1827,15 @@ fun HomeContent(
                     // 5. Transfers Menu Item (Active & completed file transfers)
                     NavigationDrawerItem(
                         icon = {
+                            val badgeCount by (activeTransferCountFlow?.collectAsState() ?: remember { mutableStateOf(0) })
                             BadgedBox(
                                 badge = {
-                                    if (activeTransferCount > 0) {
+                                    if (badgeCount > 0) {
                                         Badge(
                                             containerColor = MaterialTheme.colorScheme.primary,
                                             contentColor = MaterialTheme.colorScheme.onPrimary
                                         ) {
-                                            Text(activeTransferCount.toString())
+                                            Text(badgeCount.toString())
                                         }
                                     }
                                 }
@@ -1845,6 +1847,7 @@ fun HomeContent(
                             }
                         },
                         label = {
+                            val badgeCount by (activeTransferCountFlow?.collectAsState() ?: remember { mutableStateOf(0) })
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1855,9 +1858,9 @@ fun HomeContent(
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium
                                 )
-                                if (activeTransferCount > 0) {
+                                if (badgeCount > 0) {
                                     Text(
-                                        text = "${activeTransferCount} active",
+                                        text = "$badgeCount active",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -2162,7 +2165,9 @@ fun HomeContent(
                                                     }
                                                     val selectedFiles = selectedList.filterIsInstance<DriveItem.File>()
                                                     val selectedFolders = selectedList.filterIsInstance<DriveItem.Folder>()
-                                                    selectedFiles.forEach { onDownloadFile(it.id, it.parentChatId, it.name) }
+                                                    if (selectedFiles.isNotEmpty()) {
+                                                        onDownloadFiles(selectedFiles)
+                                                    }
                                                     selectedFolders.forEach { onDownloadFolderContents(it) }
                                                     selectedItems = emptySet()
                                                     Toast.makeText(context, context.getString(R.string.starting_downloads, selectedFiles.size + selectedFolders.size), Toast.LENGTH_SHORT).show()

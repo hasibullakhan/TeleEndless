@@ -1,6 +1,12 @@
 package com.awd.teledrive.data.repository
 
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Pure, direction-scoped session tracker for in-app transfer banners (Home Uploads,
@@ -66,10 +72,12 @@ class TransferBatchSessionTracker(
     )
 
     private val sessionEntries = LinkedHashMap<String, SessionEntry>()
+    private val sessionAliases = HashMap<String, String>()
 
     @Synchronized
     fun reset() {
         sessionEntries.clear()
+        sessionAliases.clear()
     }
 
     @Synchronized
@@ -77,15 +85,28 @@ class TransferBatchSessionTracker(
         items: List<BatchTrackableItem>,
         keyAliases: Map<String, String> = emptyMap()
     ): TransferBatchSummary? {
+        // 0. Merge incoming aliases into session-sticky map so pruning in TransferRepository
+        // never breaks key folding while a batch is still running.
+        if (keyAliases.isNotEmpty()) {
+            for ((from, to) in keyAliases) {
+                if (from.isNotEmpty() && to.isNotEmpty() && from != to && !wouldCreateCycle(from, to)) {
+                    sessionAliases[from] = to
+                }
+            }
+        }
+
         // 1. Fold any migrated keys (e.g., incomingId -> tempTransferKey -> remoteUniqueId)
-        if (keyAliases.isNotEmpty() && sessionEntries.isNotEmpty()) {
+        if (sessionAliases.isNotEmpty() && sessionEntries.isNotEmpty()) {
             val existingKeys = sessionEntries.keys.toList()
             for (oldKey in existingKeys) {
-                val resolved = resolveAlias(oldKey, keyAliases)
+                val resolved = resolveAlias(oldKey, sessionAliases)
                 if (resolved != oldKey) {
                     val moved = sessionEntries.remove(oldKey) ?: continue
-                    if (!sessionEntries.containsKey(resolved)) {
-                        sessionEntries[resolved] = moved
+                    val existing = sessionEntries[resolved]
+                    sessionEntries[resolved] = if (existing == null) {
+                        moved
+                    } else {
+                        mergeFoldedEntries(existing, moved)
                     }
                 }
             }
@@ -94,7 +115,7 @@ class TransferBatchSessionTracker(
         // 2. Canonicalize incoming items by resolved key (prefer active over completed if both appear)
         val byKey = LinkedHashMap<String, BatchTrackableItem>(items.size)
         for (raw in items) {
-            val key = resolveAlias(raw.key, keyAliases)
+            val key = resolveAlias(raw.key, sessionAliases)
             val prev = byKey[key]
             if (prev == null || statePriority(raw.state) >= statePriority(prev.state)) {
                 byKey[key] = raw.copy(key = key)
@@ -106,6 +127,7 @@ class TransferBatchSessionTracker(
         }
         if (!hasActiveInput) {
             sessionEntries.clear()
+            sessionAliases.clear()
             return null
         }
 
@@ -140,12 +162,15 @@ class TransferBatchSessionTracker(
                 BatchItemState.ACTIVE_RUNNING, BatchItemState.ACTIVE_WAITING -> {
                     val prev = sessionEntries[key]
                     val mergedTotal = if (safeTotal > 0L) safeTotal else (prev?.totalBytes ?: 0L)
-                    val mergedDone = safeDone.coerceIn(0L, mergedTotal)
+                    val prevDone = if (prev != null && prev.state != BatchItemState.COMPLETED) prev.doneBytes else 0L
+                    val prevProgress = if (prev != null && prev.state != BatchItemState.COMPLETED) prev.progress else 0f
+                    val mergedDone = maxOf(safeDone, prevDone).coerceIn(0L, mergedTotal)
+                    val mergedProgress = maxOf(safeProgress, prevProgress).coerceIn(0f, 1f)
                     sessionEntries[key] = SessionEntry(
                         fileName = item.fileName.ifBlank { prev?.fileName.orEmpty() },
                         totalBytes = mergedTotal,
                         doneBytes = mergedDone,
-                        progress = safeProgress,
+                        progress = mergedProgress,
                         state = item.state
                     )
                 }
@@ -174,6 +199,7 @@ class TransferBatchSessionTracker(
         }
         if (activeCount == 0) {
             sessionEntries.clear()
+            sessionAliases.clear()
             return null
         }
 
@@ -216,6 +242,41 @@ class TransferBatchSessionTracker(
         )
     }
 
+    private fun mergeFoldedEntries(a: SessionEntry, b: SessionEntry): SessionEntry {
+        val mergedTotal = maxOf(a.totalBytes, b.totalBytes)
+        val mergedName = a.fileName.ifBlank { b.fileName }
+        if (a.state == BatchItemState.COMPLETED || b.state == BatchItemState.COMPLETED) {
+            return SessionEntry(
+                fileName = mergedName,
+                totalBytes = mergedTotal,
+                doneBytes = mergedTotal,
+                progress = 1f,
+                state = BatchItemState.COMPLETED
+            )
+        }
+        val state = if (statePriority(a.state) >= statePriority(b.state)) a.state else b.state
+        return SessionEntry(
+            fileName = mergedName,
+            totalBytes = mergedTotal,
+            doneBytes = maxOf(a.doneBytes, b.doneBytes).coerceIn(0L, mergedTotal),
+            progress = maxOf(a.progress, b.progress).coerceIn(0f, 1f),
+            state = state
+        )
+    }
+
+    private fun wouldCreateCycle(from: String, to: String): Boolean {
+        var cur = to
+        var hops = 0
+        while (hops < 16) {
+            if (cur == from) return true
+            val next = sessionAliases[cur] ?: return false
+            if (next == cur) return false
+            cur = next
+            hops++
+        }
+        return true
+    }
+
     private fun statePriority(state: BatchItemState): Int = when (state) {
         BatchItemState.ACTIVE_RUNNING -> 4
         BatchItemState.ACTIVE_WAITING -> 3
@@ -235,3 +296,135 @@ class TransferBatchSessionTracker(
         return cur
     }
 }
+
+/**
+ * Emits structural changes (appear/disappear, file counts, percentage, filename) immediately with
+ * zero delay, while pacing purely byte-only updates to at most once every [minIntervalMs] ms so
+ * high-frequency TDLib file packets never cause Compose UI lag.
+ */
+fun Flow<TransferBatchSummary?>.paceBatchSummary(
+    minIntervalMs: Long = 250L
+): Flow<TransferBatchSummary?> = channelFlow {
+    val emitMutex = Mutex()
+    var lastEmitted: TransferBatchSummary? = null
+    var hasEmitted = false
+    var lastEmitMs = 0L
+    var pendingSummary: TransferBatchSummary? = null
+    var trailingJob: kotlinx.coroutines.Job? = null
+
+    collect { next ->
+        val now = System.currentTimeMillis()
+        var scheduleWaitMs: Long? = null
+        emitMutex.withLock {
+            val prev = lastEmitted
+            val structuralChange = !hasEmitted ||
+                prev == null ||
+                next == null ||
+                next.completedCount != prev.completedCount ||
+                next.totalCount != prev.totalCount ||
+                next.activeCount != prev.activeCount ||
+                next.percentage != prev.percentage ||
+                next.singleFileName != prev.singleFileName
+
+            if (structuralChange || now - lastEmitMs >= minIntervalMs) {
+                trailingJob?.cancel()
+                trailingJob = null
+                pendingSummary = null
+                if (!hasEmitted || next != prev) {
+                    hasEmitted = true
+                    lastEmitted = next
+                    lastEmitMs = now
+                    send(next)
+                }
+            } else {
+                pendingSummary = next
+                if (trailingJob?.isActive != true) {
+                    scheduleWaitMs = (minIntervalMs - (now - lastEmitMs)).coerceAtLeast(16L)
+                }
+            }
+        }
+        val waitMs = scheduleWaitMs
+        if (waitMs != null) {
+            trailingJob = launch {
+                delay(waitMs)
+                emitMutex.withLock {
+                    val flush = pendingSummary
+                    pendingSummary = null
+                    if (flush != null && flush != lastEmitted) {
+                        hasEmitted = true
+                        lastEmitted = flush
+                        lastEmitMs = System.currentTimeMillis()
+                        send(flush)
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+/**
+ * Emits structural changes (appear/disappear, file counts, percentage, filename) immediately with
+ * zero delay, while pacing purely byte-only updates to at most once every [minIntervalMs] ms so
+ * high-frequency TDLib file packets never cause Compose UI lag.
+ */
+fun Flow<TransferBatchSummary?>.paceBatchSummary(
+    minIntervalMs: Long = 250L
+): Flow<TransferBatchSummary?> = channelFlow {
+    val emitMutex = Mutex()
+    var lastEmitted: TransferBatchSummary? = null
+    var hasEmitted = false
+    var lastEmitMs = 0L
+    var pendingSummary: TransferBatchSummary? = null
+    var trailingJob: kotlinx.coroutines.Job? = null
+
+    collect { next ->
+        val now = System.currentTimeMillis()
+        var scheduleWaitMs: Long? = null
+        emitMutex.withLock {
+            val prev = lastEmitted
+            val structuralChange = !hasEmitted ||
+                prev == null ||
+                next == null ||
+                next.completedCount != prev.completedCount ||
+                next.totalCount != prev.totalCount ||
+                next.activeCount != prev.activeCount ||
+                next.percentage != prev.percentage ||
+                next.singleFileName != prev.singleFileName
+
+            if (structuralChange || now - lastEmitMs >= minIntervalMs) {
+                trailingJob?.cancel()
+                trailingJob = null
+                pendingSummary = null
+                if (!hasEmitted || next != prev) {
+                    hasEmitted = true
+                    lastEmitted = next
+                    lastEmitMs = now
+                    send(next)
+                }
+            } else {
+                pendingSummary = next
+                if (trailingJob?.isActive != true) {
+                    scheduleWaitMs = (minIntervalMs - (now - lastEmitMs)).coerceAtLeast(16L)
+                }
+            }
+        }
+        val waitMs = scheduleWaitMs
+        if (waitMs != null) {
+            trailingJob = launch {
+                delay(waitMs)
+                emitMutex.withLock {
+                    val flush = pendingSummary
+                    pendingSummary = null
+                    if (flush != null && flush != lastEmitted) {
+                        hasEmitted = true
+                        lastEmitted = flush
+                        lastEmitMs = System.currentTimeMillis()
+                        send(flush)
+                    }
+                }
+            }
+        }
+    }
+}
+

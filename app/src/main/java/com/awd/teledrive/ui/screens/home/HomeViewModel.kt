@@ -18,6 +18,8 @@ import com.awd.teledrive.data.repository.TelegramUserProfile
 import com.awd.teledrive.data.repository.TransferBatchSessionTracker
 import com.awd.teledrive.data.repository.TransferBatchSummary
 import com.awd.teledrive.data.repository.TransferRepository
+import com.awd.teledrive.data.repository.paceBatchSummary
+import com.awd.teledrive.data.repository.paceBatchSummary
 import com.awd.teledrive.data.secure.MasterPasswordService
 import com.awd.teledrive.data.secure.SecureSessionManager
 import com.awd.teledrive.domain.model.DriveItem
@@ -221,8 +223,9 @@ class HomeViewModel @Inject constructor(
         uploadBatchTracker.update(items, aliases)
     }
         .distinctUntilChanged()
+        .paceBatchSummary(250L)
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val downloadBatchSummary: StateFlow<TransferBatchSummary?> = transferRepository.transfers
         .map { transfersMap ->
@@ -251,8 +254,19 @@ class HomeViewModel @Inject constructor(
             downloadBatchTracker.update(items, aliases)
         }
         .distinctUntilChanged()
+        .paceBatchSummary(250L)
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Lightweight active transfer count for the drawer badge — never triggers Home recomposition on byte ticks. */
+    val activeTransferCount: StateFlow<Int> = combine(
+        uploadBatchSummary,
+        downloadBatchSummary
+    ) { up, down ->
+        (up?.activeCount ?: 0) + (down?.activeCount ?: 0)
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>> = combine(
         transferRepository.backgroundOps,
@@ -778,6 +792,10 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             driveRepository.downloadFile(messageId, chatId, fileName)
         }
+    }
+
+    fun downloadFiles(files: List<DriveItem.File>) {
+        driveRepository.downloadFiles(files)
     }
 
     fun downloadFolderContents(folder: DriveItem.Folder) {

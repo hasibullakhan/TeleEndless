@@ -54,7 +54,23 @@ data class MoveCopyJob(
     val totalCount: Int get() = items.size
     val doneCount: Int get() = items.count { it.state == MoveCopyItemState.DONE }
     val skippedCount: Int get() = items.count { it.state == MoveCopyItemState.SKIPPED }
+    val awaitingDeleteCount: Int get() = items.count { it.state == MoveCopyItemState.COPIED_AWAITING_DELETE }
     val completedCount: Int get() = items.count { it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.SKIPPED }
+    /**
+     * Smooth 1-by-1 progress count for the UI banner/notification.
+     * For cross-chat Moves, each item counts immediately once Telegram confirms the destination
+     * copy ([MoveCopyItemState.COPIED_AWAITING_DELETE]), while clamping at `totalCount - 1` until
+     * final confirmed source deletion finishes so 100% is reached only when the job truly ends.
+     */
+    val displayCompletedCount: Int
+        get() {
+            val copiedOrDone = completedCount + awaitingDeleteCount
+            return if (awaitingDeleteCount > 0 && copiedOrDone >= totalCount) {
+                (totalCount - 1).coerceAtLeast(0)
+            } else {
+                copiedOrDone.coerceIn(0, totalCount)
+            }
+        }
     val remainingCount: Int get() = totalCount - completedCount
     val isComplete: Boolean get() = items.all { it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.SKIPPED }
     val isSameChatMove: Boolean get() = !isCopy && items.isNotEmpty() && items.all { it.sourceChatId == destChatId }

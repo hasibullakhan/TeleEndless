@@ -400,6 +400,12 @@ private class SwitchableTransferDao(
     override suspend fun insertTransfer(transfer: TransferEntity) =
         currentDao().insertTransfer(transfer)
 
+    override suspend fun insertTransfers(transfers: List<TransferEntity>) =
+        currentDao().insertTransfers(transfers)
+
+    override suspend fun insertTransfers(transfers: List<TransferEntity>) =
+        currentDao().insertTransfers(transfers)
+
     override suspend fun deleteTransfer(uniqueId: String) =
         currentDao().deleteTransfer(uniqueId)
 

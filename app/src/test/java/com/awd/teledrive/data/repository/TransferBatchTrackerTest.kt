@@ -252,4 +252,87 @@ class TransferBatchTrackerTest {
         assertEquals(1 * mb, s.transferredBytes)
         assertEquals(25, s.percentage)
     }
+
+    @Test
+    fun prunedRepositoryAliasesMidBatch_keepTotalAndCompletedStableWithoutPlusMinusOneBounce() {
+        val tracker = TransferBatchSessionTracker(isDownload = false)
+        val mb = 2_000_000L
+
+        // Frame 1: 3 incoming uploads start
+        val s1 = tracker.update(
+            listOf(
+                BatchTrackableItem("inc_1", "a.jpg", mb, 0L, 0f, BatchItemState.ACTIVE_RUNNING),
+                BatchTrackableItem("inc_2", "b.jpg", mb, 0L, 0f, BatchItemState.ACTIVE_WAITING),
+                BatchTrackableItem("inc_3", "c.jpg", mb, 0L, 0f, BatchItemState.ACTIVE_WAITING)
+            )
+        )!!
+        assertEquals(0, s1.completedCount)
+        assertEquals(3, s1.totalCount)
+
+        // Frame 2: inc_1 bound to up_1 -> remote_1 and finishes; aliases still contain up_1 -> remote_1
+        val s2 = tracker.update(
+            listOf(
+                BatchTrackableItem("remote_1", "a.jpg", mb, mb, 1f, BatchItemState.COMPLETED),
+                BatchTrackableItem("up_2", "b.jpg", mb, mb / 2, 0.5f, BatchItemState.ACTIVE_RUNNING),
+                BatchTrackableItem("inc_3", "c.jpg", mb, 0L, 0f, BatchItemState.ACTIVE_WAITING)
+            ),
+            keyAliases = mapOf("inc_1" to "up_1", "up_1" to "remote_1", "inc_2" to "up_2")
+        )!!
+        assertEquals(1, s2.completedCount)
+        assertEquals(3, s2.totalCount)
+        assertEquals(50, s2.percentage)
+
+        // Frame 3: Repository prunes up_1 -> remote_1 on completion, while inc_1 still lingers in handover grace
+        val s3 = tracker.update(
+            listOf(
+                BatchTrackableItem("remote_1", "a.jpg", mb, mb, 1f, BatchItemState.COMPLETED),
+                BatchTrackableItem("inc_1", "a.jpg", mb, mb, 1f, BatchItemState.COMPLETED),
+                BatchTrackableItem("up_2", "b.jpg", mb, mb / 2, 0.5f, BatchItemState.ACTIVE_RUNNING),
+                BatchTrackableItem("inc_3", "c.jpg", mb, 0L, 0f, BatchItemState.ACTIVE_WAITING)
+            ),
+            keyAliases = mapOf("inc_1" to "up_1", "inc_2" to "up_2")
+        )!!
+        // Session-sticky aliases MUST fold inc_1 -> up_1 -> remote_1 so total stays 3 (never 4 -> 3)!
+        assertEquals(1, s3.completedCount)
+        assertEquals(3, s3.totalCount)
+        assertEquals(50, s3.percentage)
+
+        // Frame 4: inc_1 disappears after handover grace — counts MUST stay rock solid at 1 / 3
+        val s4 = tracker.update(
+            listOf(
+                BatchTrackableItem("remote_1", "a.jpg", mb, mb, 1f, BatchItemState.COMPLETED),
+                BatchTrackableItem("up_2", "b.jpg", mb, mb * 3 / 4, 0.75f, BatchItemState.ACTIVE_RUNNING),
+                BatchTrackableItem("inc_3", "c.jpg", mb, 0L, 0f, BatchItemState.ACTIVE_WAITING)
+            ),
+            keyAliases = mapOf("inc_2" to "up_2")
+        )!!
+        assertEquals(1, s4.completedCount)
+        assertEquals(3, s4.totalCount)
+        assertTrue(s4.percentage >= s3.percentage)
+    }
+
+    @Test
+    fun laggingActiveItemSnapshot_neverTicksTransferredBytesBackwards() {
+        val tracker = TransferBatchSessionTracker(isDownload = true)
+        val mb = 10_000_000L
+
+        val s1 = tracker.update(
+            listOf(
+                BatchTrackableItem("dl_1", "big.zip", mb, 6_000_000L, 0.6f, BatchItemState.ACTIVE_RUNNING),
+                BatchTrackableItem("dl_2", "big2.zip", mb, 0L, 0f, BatchItemState.ACTIVE_WAITING)
+            )
+        )!!
+        assertEquals(30, s1.percentage)
+
+        // Suppose a lagging snapshot briefly reports 40% instead of 60% for dl_1
+        val s2 = tracker.update(
+            listOf(
+                BatchTrackableItem("dl_1", "big.zip", mb, 4_000_000L, 0.4f, BatchItemState.ACTIVE_RUNNING),
+                BatchTrackableItem("dl_2", "big2.zip", mb, 0L, 0f, BatchItemState.ACTIVE_WAITING)
+            )
+        )!!
+        assertEquals(6_000_000L, s2.transferredBytes)
+        assertEquals(30, s2.percentage)
+    }
 }
+

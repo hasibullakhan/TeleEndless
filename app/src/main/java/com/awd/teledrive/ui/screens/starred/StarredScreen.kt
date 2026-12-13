@@ -79,7 +79,9 @@ fun StarredScreen(
         onBulkDownload = {
             val selectedFiles = items.filter { it.uniqueKey in selectedItems }.filterIsInstance<DriveItem.File>()
             val selectedFolders = items.filter { it.uniqueKey in selectedItems }.filterIsInstance<DriveItem.Folder>()
-            selectedFiles.forEach { viewModel.downloadFile(it.id, it.parentChatId, it.name) }
+            if (selectedFiles.isNotEmpty()) {
+                viewModel.downloadFiles(selectedFiles)
+            }
             selectedFolders.forEach { viewModel.downloadFolderContents(it) }
             selectedItems = emptySet()
         },

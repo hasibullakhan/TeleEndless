@@ -75,6 +75,8 @@ class TransferRepository @Inject constructor(
     private var activeDownloadId: String? = null
     private val completionDeferreds = mutableMapOf<String, CompletableDeferred<Unit>>()
     private val idMigrationMap = mutableMapOf<String, String>()
+    /** Retains temporary->canonical key renames until all transfers go idle so batch UI never double-counts completed files during handover. */
+    private val sessionMigrationAliases = mutableMapOf<String, String>()
     private val lastUpdateMap = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val lastProgressMap = java.util.concurrent.ConcurrentHashMap<String, Float>()
     private val uploadProgressListeners = java.util.concurrent.ConcurrentHashMap<String, (Float) -> Unit>()
@@ -164,7 +166,12 @@ class TransferRepository @Inject constructor(
     fun cancelAllPressedSince(sinceMs: Long): Boolean = cancelAllAt >= sinceMs || cancelAllUploadsAt >= sinceMs
 
     /** Snapshot of temporary-id -> canonical-id renames so UI batch summaries never double-count migrated transfers. */
-    fun migrationAliasesSnapshot(): Map<String, String> = synchronized(queueLock) { HashMap(idMigrationMap) }
+    fun migrationAliasesSnapshot(): Map<String, String> = synchronized(queueLock) {
+        HashMap<String, String>(sessionMigrationAliases.size + idMigrationMap.size).apply {
+            putAll(sessionMigrationAliases)
+            putAll(idMigrationMap)
+        }
+    }
 
     private data class LiveProgressTick(
         val progress: Float,
@@ -591,6 +598,9 @@ class TransferRepository @Inject constructor(
             }
 
             idMigrationMap.entries.removeAll { (k, v) -> k in endedIds || v in endedIds }
+            if (uploadScheduler.isIdle() && activeDownloadId == null && downloadQueue.isEmpty()) {
+                sessionMigrationAliases.clear()
+            }
             endedIds.forEach {
                 transferSlots.remove(it)
                 uploadProgressListeners.remove(it)
@@ -635,6 +645,7 @@ class TransferRepository @Inject constructor(
         synchronized(queueLock) {
             if (oldId != newUniqueId) {
                 idMigrationMap[oldId] = newUniqueId
+                sessionMigrationAliases[oldId] = newUniqueId
                 transferSlots[oldId]?.let { transferSlots[newUniqueId] = it }
                 uploadProgressListeners[oldId]?.let { uploadProgressListeners[newUniqueId] = it }
                 uploadScheduler.rename(oldId, newUniqueId)
@@ -806,6 +817,123 @@ class TransferRepository @Inject constructor(
         }
     }
 
+    /**
+     * Binds a lazy-queued download slot to its real TDLib [newFileId] and [newUniqueId] when its
+     * turn starts in the sequential download queue, returning the effective transfer key.
+     */
+    suspend fun bindActiveDownload(oldKey: String, newUniqueId: String, newFileId: Int, totalSize: Long = 0L): String {
+        return dbMutex.withLock {
+            val resolvedOldId = synchronized(queueLock) { resolveIdLocked(oldKey) }
+            val targetId = newUniqueId.ifEmpty { resolvedOldId }
+            migrateUniqueIdLocked(resolvedOldId, targetId, newFileId, null)
+            if (totalSize > 0L) {
+                val existing = inMemoryTransfers[targetId]
+                if (existing != null && existing.totalSize <= 0L) {
+                    val updated = existing.copy(totalSize = totalSize)
+                    transferDao.insertTransfer(updated)
+                    val ownerSlot = transferSlots[targetId] ?: accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+                    indexTransferInMemory(updated, ownerSlot)
+                }
+            }
+            targetId
+        }
+    }
+
+    data class BatchDownloadEntry(
+        val key: String,
+        val fileName: String,
+        val totalSize: Long,
+        val block: suspend () -> Unit,
+        val onDropped: (() -> Unit)? = null
+    )
+
+    /**
+     * Inserts an entire multi-file download batch into Room and the sequential download queue in
+     * a single atomic lock so the in-app Download banner appears immediately with exact `0 / N`
+     * count and total size instead of trickling in across dozens of TDLib RPCs.
+     */
+    fun enqueueDownloadsBatch(entries: List<BatchDownloadEntry>) {
+        if (entries.isEmpty()) return
+        val enqueuedAt = System.currentTimeMillis()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val ownerSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            val droppedCallbacks = mutableListOf<() -> Unit>()
+            var enqueuedAny = false
+
+            dbMutex.withLock {
+                val accepted = mutableListOf<BatchDownloadEntry>()
+                val isStartingNewBatch = synchronized(queueLock) {
+                    if (cancelAllAt >= enqueuedAt || cancelAllDownloadsAt >= enqueuedAt) {
+                        entries.forEach { it.onDropped?.let(droppedCallbacks::add) }
+                        return@synchronized null
+                    }
+                    val startingNew = uploadScheduler.isIdle() && activeDownloadId == null && downloadQueue.isEmpty()
+                    val seenInBatch = HashSet<String>(entries.size)
+                    for (entry in entries) {
+                        val key = entry.key
+                        val isDuplicate = !seenInBatch.add(key) ||
+                            activeDownloadId == key ||
+                            downloadQueue.containsKey(key)
+                        if (isDuplicate) {
+                            entry.onDropped?.let(droppedCallbacks::add)
+                            continue
+                        }
+                        cancelledKeys.remove(key)
+                        cancelSignals.remove(key)
+                        transferSlots[key] = ownerSlot
+                        accepted.add(entry)
+                    }
+                    startingNew
+                }
+
+                if (isStartingNewBatch == null) {
+                    droppedCallbacks.forEach { runCatching { it() } }
+                    return@launch
+                }
+                if (accepted.isEmpty()) {
+                    droppedCallbacks.forEach { runCatching { it() } }
+                    return@launch
+                }
+                if (isStartingNewBatch) {
+                    transferDao.clearCompleted()
+                }
+
+                val entities = accepted.map { entry ->
+                    TransferEntity(
+                        remoteUniqueId = entry.key,
+                        fileId = 0,
+                        fileName = entry.fileName,
+                        progress = 0f,
+                        isDownload = true,
+                        status = Status.QUEUED,
+                        totalSize = entry.totalSize.coerceAtLeast(0L),
+                        downloadedSize = 0L,
+                        localPath = null
+                    )
+                }
+                transferDao.insertTransfers(entities)
+                entities.forEach { indexTransferInMemory(it, ownerSlot) }
+
+                synchronized(queueLock) {
+                    for (entry in accepted) {
+                        downloadQueue[entry.key] = PendingTransfer(
+                            remoteUniqueId = entry.key,
+                            isDownload = true,
+                            block = entry.block,
+                            onDropped = entry.onDropped
+                        )
+                    }
+                }
+                enqueuedAny = true
+            }
+
+            droppedCallbacks.forEach { runCatching { it() } }
+            if (enqueuedAny) {
+                processDownloadQueue()
+            }
+        }
+    }
+
     /** Registers an in-memory upload byte progress callback (0f..0.99f) for [key]. */
     fun registerUploadProgressListener(key: String, listener: (Float) -> Unit) {
         uploadProgressListeners[key] = listener
@@ -940,7 +1068,11 @@ class TransferRepository @Inject constructor(
 
             dbMutex.withLock {
                 val isStartingNewBatch = synchronized(queueLock) {
-                    if (cancelAllAt >= enqueuedAt || key in cancelledKeys) {
+                    if (cancelAllAt >= enqueuedAt ||
+                        (isDownload && cancelAllDownloadsAt >= enqueuedAt) ||
+                        (!isDownload && cancelAllUploadsAt >= enqueuedAt) ||
+                        key in cancelledKeys
+                    ) {
                         runCatching { onDropped?.invoke() }
                         return@launch
                     }
@@ -1313,6 +1445,7 @@ class TransferRepository @Inject constructor(
     private val cancelledKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     @Volatile private var cancelAllAt = 0L
     @Volatile private var cancelAllUploadsAt = 0L
+    @Volatile private var cancelAllDownloadsAt = 0L
 
     /**
      * True when the user cancelled this upload (one transfer, or all of them) after [sinceMs]: a split
@@ -1320,6 +1453,13 @@ class TransferRepository @Inject constructor(
      */
     fun wasCancelledByUser(key: String, sinceMs: Long): Boolean {
         if (cancelAllAt >= sinceMs || cancelAllUploadsAt >= sinceMs) return true
+        if (key in cancelledKeys) return true
+        return synchronized(queueLock) { idChainLocked(key).any { it in cancelledKeys } }
+    }
+
+    /** True when the user cancelled this download (one transfer, or all downloads) after [sinceMs]. */
+    fun wasDownloadCancelledByUser(key: String, sinceMs: Long): Boolean {
+        if (cancelAllAt >= sinceMs || cancelAllDownloadsAt >= sinceMs) return true
         if (key in cancelledKeys) return true
         return synchronized(queueLock) { idChainLocked(key).any { it in cancelledKeys } }
     }
@@ -1425,6 +1565,7 @@ class TransferRepository @Inject constructor(
             completionDeferreds.values.forEach { it.complete(Unit) }
             completionDeferreds.clear()
             idMigrationMap.clear()
+            sessionMigrationAliases.clear()
             uploadProgressListeners.clear()
             waitingCallbacks to waitingGrants
         }
@@ -1504,6 +1645,9 @@ class TransferRepository @Inject constructor(
             activeLaneHolders.clear()
             val sends = activeSends.values.toList()
             activeSends.clear()
+            if (activeDownloadId == null && downloadQueue.isEmpty()) {
+                sessionMigrationAliases.clear()
+            }
             Triple(waitingCallbacks, waitingGrants, sends)
         }
         sendsToStop.forEach { stopSend(it) }
@@ -1543,6 +1687,7 @@ class TransferRepository @Inject constructor(
      * Cancels all active and queued downloads without touching any running uploads or Move/Copy jobs.
      */
     fun cancelAllDownloads() {
+        cancelAllDownloadsAt = System.currentTimeMillis()
         val activeDownloadKeysSnapshot = transfers.value.values
             .filter {
                 it.isDownload && (
@@ -1574,6 +1719,9 @@ class TransferRepository @Inject constructor(
             activeDownloadId = null
             val dls = activeDownloads.values.toList()
             activeDownloads.clear()
+            if (uploadScheduler.isIdle()) {
+                sessionMigrationAliases.clear()
+            }
             waitingCallbacks to dls
         }
         downloadsToStop.forEach { stopDownload(it) }

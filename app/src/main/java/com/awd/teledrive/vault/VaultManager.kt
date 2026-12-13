@@ -26,8 +26,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import com.awd.teledrive.data.repository.paceBatchSummary
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -323,29 +326,35 @@ class VaultManager @Inject constructor(
             }
         }
         scope.launch(Dispatchers.Default) {
-            _transfers.collect { list ->
-                val items = list.map { t ->
-                    val state = when (t.phase) {
-                        TransferPhase.ENCRYPTING,
-                        TransferPhase.UPLOADING -> com.awd.teledrive.data.repository.BatchItemState.ACTIVE_RUNNING
-                        TransferPhase.QUEUED -> com.awd.teledrive.data.repository.BatchItemState.ACTIVE_WAITING
-                        TransferPhase.DONE -> com.awd.teledrive.data.repository.BatchItemState.COMPLETED
-                        TransferPhase.FAILED,
-                        TransferPhase.CANCELLED -> com.awd.teledrive.data.repository.BatchItemState.TERMINAL_OTHER
+            _transfers
+                .map { list ->
+                    val items = list.map { t ->
+                        val state = when (t.phase) {
+                            TransferPhase.ENCRYPTING,
+                            TransferPhase.UPLOADING -> com.awd.teledrive.data.repository.BatchItemState.ACTIVE_RUNNING
+                            TransferPhase.QUEUED -> com.awd.teledrive.data.repository.BatchItemState.ACTIVE_WAITING
+                            TransferPhase.DONE -> com.awd.teledrive.data.repository.BatchItemState.COMPLETED
+                            TransferPhase.FAILED,
+                            TransferPhase.CANCELLED -> com.awd.teledrive.data.repository.BatchItemState.TERMINAL_OTHER
+                        }
+                        val total = t.totalBytes.coerceAtLeast(0L)
+                        val prog = t.progress.coerceIn(0f, 1f)
+                        com.awd.teledrive.data.repository.BatchTrackableItem(
+                            key = t.id,
+                            fileName = t.name,
+                            totalBytes = total,
+                            doneBytes = (prog * total).toLong().coerceIn(0L, total),
+                            progress = prog,
+                            state = state
+                        )
                     }
-                    val total = t.totalBytes.coerceAtLeast(0L)
-                    val prog = t.progress.coerceIn(0f, 1f)
-                    com.awd.teledrive.data.repository.BatchTrackableItem(
-                        key = t.id,
-                        fileName = t.name,
-                        totalBytes = total,
-                        doneBytes = (prog * total).toLong().coerceIn(0L, total),
-                        progress = prog,
-                        state = state
-                    )
+                    uploadBatchTracker.update(items)
                 }
-                _uploadBatchSummary.value = uploadBatchTracker.update(items)
-            }
+                .distinctUntilChanged()
+                .paceBatchSummary(250L)
+                .collect { summary ->
+                    _uploadBatchSummary.value = summary
+                }
         }
         scope.launch {
             connectivityObserver.status.collect { status ->
@@ -1088,22 +1097,38 @@ class VaultManager @Inject constructor(
 
         fun isCancelled(): Boolean = jobId in cancelledVaultMoveJobIds
 
+        var journalDirty = false
+        var debouncedSaveJob: Job? = null
+        var lastPublishedOp: com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress? = null
+
         fun publishProgress(job: VaultMoveJob, waitingNet: Boolean = false, floodSec: Int = 0) {
             if (isCancelled()) return
             // Privacy rule: Vault notifications and banners NEVER carry file or folder names.
-            transferRepository.updateBackgroundOp(
-                com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress(
-                    opId = job.jobId,
-                    slot = slot,
-                    kind = com.awd.teledrive.data.repository.TransferRepository.BackgroundOpKind.VAULT_MOVE,
-                    destLabel = "",
-                    completed = job.completedCount,
-                    total = job.totalCount,
-                    waitingForNetwork = waitingNet,
-                    waitingFloodSec = floodSec,
-                    startedAtMs = job.createdAt
-                )
+            val next = com.awd.teledrive.data.repository.TransferRepository.BackgroundOpProgress(
+                opId = job.jobId,
+                slot = slot,
+                kind = com.awd.teledrive.data.repository.TransferRepository.BackgroundOpKind.VAULT_MOVE,
+                destLabel = "",
+                completed = job.completedCount,
+                total = job.totalCount,
+                waitingForNetwork = waitingNet,
+                waitingFloodSec = floodSec,
+                startedAtMs = job.createdAt
             )
+            if (next == lastPublishedOp) return
+            lastPublishedOp = next
+            transferRepository.updateBackgroundOp(next)
+        }
+
+        suspend fun flushJournalNow() {
+            jobMutex.withLock {
+                debouncedSaveJob?.cancel()
+                debouncedSaveJob = null
+                if (journalDirty && !isCancelled()) {
+                    runCatching { jobStore.save(currentJob) }
+                    journalDirty = false
+                }
+            }
         }
 
         suspend fun updateItemAt(index: Int, transform: (VaultMoveJobItem) -> VaultMoveJobItem): VaultMoveJob {
@@ -1112,7 +1137,13 @@ class VaultManager @Inject constructor(
                 nextItems[index] = transform(nextItems[index])
                 val updated = currentJob.copy(items = nextItems)
                 currentJob = updated
-                runCatching { jobStore.save(updated) }
+                journalDirty = true
+                if (debouncedSaveJob?.isActive != true) {
+                    debouncedSaveJob = scope.launch {
+                        delay(450L)
+                        flushJournalNow()
+                    }
+                }
                 publishProgress(updated)
                 updated
             }
@@ -1145,53 +1176,63 @@ class VaultManager @Inject constructor(
         val pendingIndices = currentJob.items.indices.filter {
             currentJob.items[it].state == VaultMoveItemState.PENDING
         }
-        if (pendingIndices.isNotEmpty()) {
-            val editGate = Semaphore(5)
-            coroutineScope {
-                pendingIndices.map { idx ->
-                    async {
-                        editGate.withPermit {
-                            var attempt = currentJob.items[idx].attempts
+        try {
+            if (pendingIndices.isNotEmpty()) {
+                val cursor = AtomicInteger(0)
+                val workerCount = minOf(5, pendingIndices.size)
+                coroutineScope {
+                    (0 until workerCount).map {
+                        async {
                             while (true) {
-                                awaitNetworkAndFloodGate()
-                                val item = currentJob.items[idx]
-                                if (item.state != VaultMoveItemState.PENDING) break
-                                if (item.entryId in supersededMoveEntries[jobId].orEmpty()) {
-                                    updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED) }
-                                    break
-                                }
-                                if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
-                                    updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED, attempts = attempt) }
-                                    break
-                                }
-
-                                when (val res = cloud.editCaptionDetailed(slot, currentJob.chatId, item.messageId, item.sealedCaption)) {
-                                    is VaultCloud.EditCaptionResult.Ok -> {
-                                        updateItemAt(idx) { it.copy(state = VaultMoveItemState.DONE) }
-                                        break
-                                    }
-                                    is VaultCloud.EditCaptionResult.FloodWait -> {
-                                        recordVaultMoveFloodWait(slot, res.retryAfterSec)
-                                        continue
-                                    }
-                                    is VaultCloud.EditCaptionResult.TerminalError -> {
+                                val pos = cursor.getAndIncrement()
+                                if (pos >= pendingIndices.size) break
+                                val idx = pendingIndices[pos]
+                                var attempt = currentJob.items[idx].attempts
+                                while (true) {
+                                    awaitNetworkAndFloodGate()
+                                    val item = currentJob.items[idx]
+                                    if (item.state != VaultMoveItemState.PENDING) break
+                                    if (item.entryId in supersededMoveEntries[jobId].orEmpty()) {
                                         updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED) }
                                         break
                                     }
-                                    is VaultCloud.EditCaptionResult.TransientError -> {
-                                        attempt++
-                                        updateItemAt(idx) { it.copy(attempts = attempt) }
-                                        if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
-                                            updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED, attempts = attempt) }
+                                    if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                        updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED, attempts = attempt) }
+                                        break
+                                    }
+
+                                    when (val res = cloud.editCaptionDetailed(slot, currentJob.chatId, item.messageId, item.sealedCaption)) {
+                                        is VaultCloud.EditCaptionResult.Ok -> {
+                                            updateItemAt(idx) { it.copy(state = VaultMoveItemState.DONE) }
                                             break
                                         }
-                                        delay(com.awd.teledrive.data.repository.MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                        is VaultCloud.EditCaptionResult.FloodWait -> {
+                                            recordVaultMoveFloodWait(slot, res.retryAfterSec)
+                                            continue
+                                        }
+                                        is VaultCloud.EditCaptionResult.TerminalError -> {
+                                            updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED) }
+                                            break
+                                        }
+                                        is VaultCloud.EditCaptionResult.TransientError -> {
+                                            attempt++
+                                            updateItemAt(idx) { it.copy(attempts = attempt) }
+                                            if (com.awd.teledrive.data.repository.MoveCopyQueuePlanner.hasReachedAttemptCap(attempt)) {
+                                                updateItemAt(idx) { it.copy(state = VaultMoveItemState.SKIPPED, attempts = attempt) }
+                                                break
+                                            }
+                                            delay(com.awd.teledrive.data.repository.MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
+            }
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                flushJournalNow()
             }
         }
 
