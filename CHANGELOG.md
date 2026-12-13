@@ -11,14 +11,6 @@ Versions ending in `-beta` were test releases; their changes are included in the
 - **Instant multi-file Download banner with accurate totals:** Multi-file downloads from Home, Starred, and folder downloads now enqueue all selected files in a single atomic database batch (`enqueueDownloadsBatch`) instead of waiting on dozens of sequential `GetMessage` RPCs, so the Download banner appears immediately with exact `0 / N` and total size.
 - **Much faster Move & Copy with smooth 1-by-1 Move counting:** Replaced per-item synchronous 250 KB journal writes with debounced writes (while still flushing before any confirmed source deletion), replaced `N`-coroutine fan-out with fixed worker pools (Home & Vault), eliminated duplicate database/manifest work in `UpdateMessageSendSucceeded` for caller-handled Move/Copy sends, deduplicated progress emissions, and updated cross-chat Move progress to count smoothly `1, 2, 3...` as Telegram confirms each destination copy while still batch-deleting sources safely in chunks of 25.
 
-## 3.17.3-beta (2026-12-12)
-
-**Major performance, Move/Copy speed, instant Download banner, and progress accuracy fixes (test version)**
-- **Eliminated Home UI lag during transfers:** Fixed a top-level `HomeContent` collector that was recomposing the entire Home screen on every transfer byte update, and added lightweight 250 ms pacing for byte-only banner ticks (while still updating file counts, percentages, and banner appear/disappear immediately) across Home and Vault.
-- **Rock-solid Upload & Download progress counters (no more `+1/-1` bounce):** Retained key migration aliases for the full active transfer session in both `TransferRepository` and `TransferBatchSessionTracker` and enforced monotonic per-file progress so completed counts, total file counts, and percentages never jump up and down during handover.
-- **Instant multi-file Download banner with accurate totals:** Multi-file downloads from Home, Starred, and folder downloads now enqueue all selected files in a single atomic database batch (`enqueueDownloadsBatch`) instead of waiting on dozens of sequential `GetMessage` RPCs, so the Download banner appears immediately with exact `0 / N` and total size.
-- **Much faster Move & Copy with smooth 1-by-1 Move counting:** Replaced per-item synchronous 250 KB journal writes with debounced writes (while still flushing before any confirmed source deletion), replaced `N`-coroutine fan-out with fixed worker pools (Home & Vault), eliminated duplicate database/manifest work in `UpdateMessageSendSucceeded` for caller-handled Move/Copy sends, deduplicated progress emissions, and updated cross-chat Move progress to count smoothly `1, 2, 3...` as Telegram confirms each destination copy while still batch-deleting sources safely in chunks of 25.
-
 ## 3.17.2 (2026-12-12)
 
 **Whole-batch transfer banners & in-app Cancel (`X`) buttons (Home & Vault)**

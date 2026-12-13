@@ -69,10 +69,6 @@ class StarredViewModel @Inject constructor(
         driveRepository.downloadFiles(files)
     }
 
-    fun downloadFiles(files: List<DriveItem.File>) {
-        driveRepository.downloadFiles(files)
-    }
-
     fun downloadFolderContents(folder: DriveItem.Folder) {
         viewModelScope.launch {
             driveRepository.downloadFolderContents(folder)

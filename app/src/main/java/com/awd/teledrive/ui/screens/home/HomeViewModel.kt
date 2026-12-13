@@ -19,7 +19,6 @@ import com.awd.teledrive.data.repository.TransferBatchSessionTracker
 import com.awd.teledrive.data.repository.TransferBatchSummary
 import com.awd.teledrive.data.repository.TransferRepository
 import com.awd.teledrive.data.repository.paceBatchSummary
-import com.awd.teledrive.data.repository.paceBatchSummary
 import com.awd.teledrive.data.secure.MasterPasswordService
 import com.awd.teledrive.data.secure.SecureSessionManager
 import com.awd.teledrive.domain.model.DriveItem
