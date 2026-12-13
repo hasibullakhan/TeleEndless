@@ -3,6 +3,15 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.4 (2026-12-13)
+
+**Smoother Move & Copy into channel folders, stars kept on Move**
+- **Move & Copy into a channel folder no longer floods Telegram:** files going into a channel folder (from Saved Messages or another channel) are now sent one after another instead of four at once. Telegram limits how fast a channel may receive messages; the parallel sends piled up, made the app slow and could send a file twice. Moves and copies inside Saved Messages keep their full speed.
+- **Starred files stay starred after a Move to another chat:** moving a starred file between Saved Messages and a channel folder (or between two channel folders) now keeps its star.
+- **No more repeated full refreshes during a big Move/Copy:** when Telegram's answer for a sent file is missed, the folder is read again at most once a minute instead of once per file.
+- **Crash reports in feedback:** if the app ever closes unexpectedly, the technical crash details are kept on the phone and sent along with your next in-app feedback, so the problem can be found and fixed.
+- Includes everything from 3.17.3-beta: much less lag on Home and Vault during transfers, steady upload/download counters, an instant download banner for many files, and faster Move & Copy.
+
 ## 3.17.3-beta (2026-12-12)
 
 **Major performance, Move/Copy speed, instant Download banner, and progress accuracy fixes (test version)**

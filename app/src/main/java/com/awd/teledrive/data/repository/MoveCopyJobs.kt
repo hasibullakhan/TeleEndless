@@ -36,7 +36,9 @@ data class MoveCopyJobItem(
     val destMessageId: Long? = null,
     val attempts: Int = 0,
     val sentAtMs: Long = 0L,
-    val isSplit: Boolean = false
+    val isSplit: Boolean = false,
+    /** The source was starred: a cross-chat Move gives the new message the same star. */
+    val isStarred: Boolean = false
 )
 
 @Serializable

@@ -81,8 +81,14 @@ class FeedbackRepository @Inject constructor(
                 }
             }
 
+            // The last crash of this phone (if any) goes with the feedback, after the user's own text.
+            val crash = com.awd.teledrive.core.CrashLog.read(context)
+            val fullMessage = if (crash == null) message.take(5000) else {
+                val own = message.take(2000)
+                (own + "\n\n--- Last crash ---\n" + crash).take(5000)
+            }
             val body = buildJsonObject {
-                put("message", message.take(5000))
+                put("message", fullMessage)
                 contact?.trim()?.takeIf { it.isNotEmpty() }?.let { put("contact", it.take(200)) }
                 put("app_version", VersionUtils.getVersionName(context).take(40))
                 put("device", "${Build.MANUFACTURER} ${Build.MODEL}".take(200))
@@ -91,7 +97,10 @@ class FeedbackRepository @Inject constructor(
             }.toString().toByteArray(Charsets.UTF_8)
 
             val code = post("$BASE_URL/rest/v1/feedback", "application/json", body, prefer = "return=minimal")
-            if (code in 200..299) Result.Sent else Result.Failed("Server answered $code")
+            if (code in 200..299) {
+                if (crash != null) com.awd.teledrive.core.CrashLog.clear(context)
+                Result.Sent
+            } else Result.Failed("Server answered $code")
         } catch (e: Exception) {
             Result.Failed(e.message ?: "No internet connection")
         }
