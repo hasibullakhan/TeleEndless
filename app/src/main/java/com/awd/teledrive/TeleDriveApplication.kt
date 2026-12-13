@@ -17,6 +17,7 @@ class TeleDriveApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        com.awd.teledrive.core.CrashLog.install(this)
     }
 
     /**

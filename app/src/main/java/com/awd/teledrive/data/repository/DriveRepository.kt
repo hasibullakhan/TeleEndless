@@ -169,6 +169,8 @@ class DriveRepository @Inject constructor(
     /** Keyed by (chatId, messageId) so message IDs that repeat across chats never collide (B4). */
     private val pendingSendMetaMap = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, PendingSendMeta>()
     private val recentlyCreatedMessageIds = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, Long>()
+    /** Last forced folder read after a missed send result, per chat (see [awaitSendOutcome]). */
+    private val missedSendRefreshAtMs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     private val pendingOfflineDownloads = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>() // remoteUniqueId -> (messageId, chatId)
     private val completedFilePathCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val pendingPathUpdates = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -4699,7 +4701,14 @@ class DriveRepository @Inject constructor(
                     completedMessageSends.remove(temporaryId)?.let { return SendOutcome.Sent(it) }
                     if (failedMessageSends.remove(temporaryId) == true) return SendOutcome.Failed(failedSendErrors.remove(temporaryId))
                     Log.w("DriveRepo", "Send result of $temporaryId was missed; the folder is read again")
-                    fetchFiles(if (chatId == savedMessagesChatId) null else chatId, forceRefresh = true)
+                    // Many sends (a Move/Copy batch) can miss their result at once: read the folder again
+                    // at most once a minute, not once per file (each read also scans every chat).
+                    val nowRefresh = System.currentTimeMillis()
+                    val lastRefresh = missedSendRefreshAtMs[chatId] ?: 0L
+                    if (nowRefresh - lastRefresh >= 60_000L) {
+                        missedSendRefreshAtMs[chatId] = nowRefresh
+                        fetchFiles(if (chatId == savedMessagesChatId) null else chatId, forceRefresh = true)
+                    }
                     return SendOutcome.Failed(null)
                 }
                 else -> Unit
@@ -7355,7 +7364,8 @@ class DriveRepository @Inject constructor(
                         localPath = file.localPath,
                         remoteUniqueId = file.remoteUniqueId,
                         state = MoveCopyItemState.PENDING,
-                        isSplit = file.splitGroupId != null || file.totalParts > 1
+                        isSplit = file.splitGroupId != null || file.totalParts > 1,
+                        isStarred = file.isStarred
                     )
                 )
             }
@@ -7853,7 +7863,14 @@ class DriveRepository @Inject constructor(
         }
         if (copyOrMoveIndices.isNotEmpty()) {
             val copyCursor = java.util.concurrent.atomic.AtomicInteger(0)
-            val workerCount = minOf(4, copyOrMoveIndices.size)
+            // Telegram limits how fast messages may be posted into a channel. Four parallel sends there
+            // piled up waiting messages (slow, timeouts, sent twice); one after another keeps it smooth.
+            // Saved Messages (a private chat) keeps the four parallel workers.
+            val destIsChannel = currentJob.destChatId != savedMessagesChatId && run {
+                val chat = withTimeoutOrNull(15_000L) { sendForAccount(slot, TdApi.GetChat(currentJob.destChatId)) } as? TdApi.Chat
+                chat == null || chat.type !is TdApi.ChatTypePrivate
+            }
+            val workerCount = minOf(if (destIsChannel) 1 else 4, copyOrMoveIndices.size)
             coroutineScope {
                 (0 until workerCount).map {
                     async {
@@ -8262,8 +8279,23 @@ class DriveRepository @Inject constructor(
                                     thumbnailPath = item.thumbnailPath,
                                     localPath = item.localPath
                                 )
+                                // A Move keeps the star: the moved file is a new message in another chat,
+                                // so its star mark (keyed by chat + message) is written for the new key.
+                                val keepStar = !currentJob.isCopy && (
+                                    item.isStarred ||
+                                        ItemMarksLogic.isStarred(currentItems()[fileMarkKey(item.sourceChatId, item.sourceMessageId)])
+                                    )
+                                if (keepStar && isSameAccount()) {
+                                    val starredAt = System.currentTimeMillis()
+                                    updateItemMarks { m ->
+                                        val key = fileMarkKey(currentJob.destChatId, finalMsg.id)
+                                        m[key] = ItemMarksLogic.starred(m[key], true, starredAt)
+                                    }
+                                }
                                 if (finalEntity != null) {
-                                    slotDao.insertItemsPreservingStarred(listOf(finalEntity))
+                                    slotDao.insertItemsPreservingStarred(
+                                        listOf(if (keepStar) finalEntity.copy(isStarred = true) else finalEntity)
+                                    )
                                 }
 
                                 val nextState = MoveCopyQueuePlanner.nextStateAfterCopyConfirmed(currentJob.isCopy)

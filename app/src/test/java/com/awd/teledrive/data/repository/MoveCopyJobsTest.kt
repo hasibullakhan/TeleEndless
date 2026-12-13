@@ -310,5 +310,27 @@ class MoveCopyJobsTest {
         assertEquals(30, makeJob(done = 30, awaitingDelete = 0).displayCompletedCount)
         assertTrue(makeJob(done = 30, awaitingDelete = 0).isComplete)
     }
-}
 
+    @Test
+    fun `journal written before isStarred existed still loads, unstarred`() {
+        val dir = createTempDirectory("mcjobs_star").toFile()
+        try {
+            val store = MoveCopyJobStore(dir)
+            val jobDir = File(dir, "mc_old").apply { mkdirs() }
+            File(jobDir, "job.json").writeText(
+                """{"jobId":"mc_old","slot":"default","isCopy":false,"destChatId":5,"destVirtualId":"0",""" +
+                    """"destLabel":"X","createdAt":1,"items":[{"sourceChatId":1,"sourceMessageId":2,""" +
+                    """"fileName":"a.txt","size":3,"mimeType":"text/plain"}]}"""
+            )
+            val loaded = store.load("mc_old")
+            assertNotNull(loaded)
+            assertFalse(loaded!!.items.single().isStarred)
+
+            val starred = loaded.copy(items = loaded.items.map { it.copy(isStarred = true) })
+            store.save(starred)
+            assertTrue(store.load("mc_old")!!.items.single().isStarred)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
