@@ -51,13 +51,17 @@ data class MoveCopyJob(
     val destLabel: String,
     val createdAt: Long,
     val sameChatBatchedLocally: Boolean = false,
-    val items: List<MoveCopyJobItem>
+    val items: List<MoveCopyJobItem>,
+    val resumeLaunchCount: Int = 0,
+    val lastLaunchProgressCount: Int = -1,
+    val pausedDueToCrash: Boolean = false
 ) {
     val totalCount: Int get() = items.size
     val doneCount: Int get() = items.count { it.state == MoveCopyItemState.DONE }
     val skippedCount: Int get() = items.count { it.state == MoveCopyItemState.SKIPPED }
     val awaitingDeleteCount: Int get() = items.count { it.state == MoveCopyItemState.COPIED_AWAITING_DELETE }
     val completedCount: Int get() = items.count { it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.SKIPPED }
+    val progressUnits: Int get() = completedCount + awaitingDeleteCount
     /**
      * Smooth 1-by-1 progress count for the UI banner/notification.
      * For cross-chat Moves, each item counts immediately once Telegram confirms the destination
@@ -89,14 +93,18 @@ class MoveCopyJobStore(private val dir: File) {
 
     @Synchronized
     fun save(job: MoveCopyJob) {
-        val d = jobDir(job.jobId).apply { mkdirs() }
+        val d = jobDir(job.jobId)
+        if (!d.exists()) {
+            d.mkdirs()
+        }
+        val payload = json.encodeToString(job)
         val tmp = File(d, "job.json.tmp")
-        tmp.writeText(json.encodeToString(job))
         val target = File(d, "job.json")
+        tmp.writeText(payload)
         if (!tmp.renameTo(target)) {
             target.delete()
             if (!tmp.renameTo(target)) {
-                target.writeText(tmp.readText())
+                target.writeText(payload)
                 tmp.delete()
             }
         }
@@ -160,6 +168,60 @@ object MoveCopyQueuePlanner {
     const val MAX_FLOOD_WAIT_SEC: Int = 15 * 60
     const val DEDUP_WINDOW_SLACK_SEC: Long = 120L
     const val MAX_NON_FLOOD_ATTEMPTS: Int = 8
+    const val MAX_CONSECUTIVE_CRASH_RESUMES: Int = 2
+
+    sealed class ResumeLaunchDecision {
+        data class Launch(val updatedJob: MoveCopyJob) : ResumeLaunchDecision()
+        data class AbortCrashLoop(val updatedJob: MoveCopyJob) : ResumeLaunchDecision()
+    }
+
+    /**
+     * Crash-loop circuit breaker evaluated right before auto-resuming an unfinished [MoveCopyJob].
+     * - If progress advanced since the last launch, the crash counter resets to 1.
+     * - If the app died repeatedly without advancing even 1 item past [MAX_CONSECUTIVE_CRASH_RESUMES],
+     *   auto-resume aborts safely so the user is never trapped in an infinite reopen crash loop.
+     */
+    fun evaluateResumeLaunch(job: MoveCopyJob): ResumeLaunchDecision {
+        if (job.pausedDueToCrash) {
+            return ResumeLaunchDecision.AbortCrashLoop(job)
+        }
+        val currentProgress = job.progressUnits
+        if (job.lastLaunchProgressCount < 0 || currentProgress > job.lastLaunchProgressCount) {
+            return ResumeLaunchDecision.Launch(
+                job.copy(
+                    resumeLaunchCount = 1,
+                    lastLaunchProgressCount = currentProgress,
+                    pausedDueToCrash = false
+                )
+            )
+        }
+        val nextCount = job.resumeLaunchCount + 1
+        return if (nextCount > MAX_CONSECUTIVE_CRASH_RESUMES) {
+            ResumeLaunchDecision.AbortCrashLoop(
+                job.copy(
+                    resumeLaunchCount = nextCount,
+                    pausedDueToCrash = true
+                )
+            )
+        } else {
+            ResumeLaunchDecision.Launch(
+                job.copy(
+                    resumeLaunchCount = nextCount,
+                    lastLaunchProgressCount = currentProgress,
+                    pausedDueToCrash = false
+                )
+            )
+        }
+    }
+
+    /**
+     * Limits cross-chat sends into a Telegram channel folder to 1 worker at a time to avoid
+     * Telegram's strict channel rate-limits/duplicates while keeping Saved Messages parallel.
+     */
+    fun crossChatWorkerCount(itemCount: Int, destIsChannel: Boolean): Int {
+        if (itemCount <= 0) return 0
+        return if (destIsChannel) 1 else minOf(4, itemCount)
+    }
 
     enum class CandidateSendState {
         SENT,

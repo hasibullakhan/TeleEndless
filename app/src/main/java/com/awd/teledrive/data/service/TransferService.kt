@@ -9,11 +9,14 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.awd.teledrive.MainActivity
 import com.awd.teledrive.R
 import com.awd.teledrive.data.repository.TransferRepository
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,7 +35,10 @@ class TransferService : Service() {
 
     // Confine all mutable service lifecycle/notification state to Main thread (B16) so
     // onStartCommand, collectors, and stopSelfResult(latestStartId) never race.
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("TransferService", "Uncaught coroutine failure in TransferService: ${throwable.message}", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + serviceExceptionHandler)
     private val NOTIFICATION_ID = 1001
     private val COMPLETED_NOTIFICATION_ID = 1003
     private val CHANNEL_ID = "transfer_channel"
@@ -126,10 +132,22 @@ class TransferService : Service() {
         lastForegroundNotification = notification
     }
 
+    private fun safeNotify(
+        notificationManager: NotificationManager,
+        id: Int,
+        notification: android.app.Notification
+    ) {
+        try {
+            notificationManager.notify(id, notification)
+        } catch (t: Throwable) {
+            Log.w("TransferService", "Notification update skipped ($id): ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
     private fun shutDown() {
         isStopping = true
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID) }
         val stopId = latestStartId
         if (stopId > 0) {
             stopSelfResult(stopId)
@@ -160,24 +178,37 @@ class TransferService : Service() {
         notificationManager.cancel(COMPLETED_NOTIFICATION_ID)
 
         val notification = createNotification(getString(R.string.preparing), 0f, true)
-        startForegroundCompat(notification)
+        try {
+            startForegroundCompat(notification)
+        } catch (t: Throwable) {
+            Log.w("TransferService", "startForeground in onCreate rejected: ${t.javaClass.simpleName}: ${t.message}")
+            isStopping = true
+            stopSelf()
+            return
+        }
 
         serviceScope.launch {
             transferRepository.backgroundOpCompletedEvents.collect { done ->
-                if (done.completed <= 0) return@collect
-                val summaryText = when (done.kind) {
-                    TransferRepository.BackgroundOpKind.MOVE ->
-                        if (done.completed == 1) getString(R.string.bg_op_move_completed_single)
-                        else getString(R.string.bg_op_move_completed_count, done.completed)
-                    TransferRepository.BackgroundOpKind.COPY ->
-                        if (done.completed == 1) getString(R.string.bg_op_copy_completed_single)
-                        else getString(R.string.bg_op_copy_completed_count, done.completed)
-                    TransferRepository.BackgroundOpKind.VAULT_MOVE ->
-                        if (done.completed == 1) getString(R.string.bg_op_vault_move_completed_single)
-                        else getString(R.string.bg_op_vault_move_completed_count, done.completed)
+                try {
+                    if (done.completed <= 0) return@collect
+                    val summaryText = when (done.kind) {
+                        TransferRepository.BackgroundOpKind.MOVE ->
+                            if (done.completed == 1) getString(R.string.bg_op_move_completed_single)
+                            else getString(R.string.bg_op_move_completed_count, done.completed)
+                        TransferRepository.BackgroundOpKind.COPY ->
+                            if (done.completed == 1) getString(R.string.bg_op_copy_completed_single)
+                            else getString(R.string.bg_op_copy_completed_count, done.completed)
+                        TransferRepository.BackgroundOpKind.VAULT_MOVE ->
+                            if (done.completed == 1) getString(R.string.bg_op_vault_move_completed_single)
+                            else getString(R.string.bg_op_vault_move_completed_count, done.completed)
+                    }
+                    safeNotify(notificationManager, COMPLETED_NOTIFICATION_ID, createCompletedSummaryNotification(summaryText))
+                    summaryShown = true
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.e("TransferService", "Failed posting background op summary: ${t.message}", t)
                 }
-                notificationManager.notify(COMPLETED_NOTIFICATION_ID, createCompletedSummaryNotification(summaryText))
-                summaryShown = true
             }
         }
 
@@ -189,6 +220,7 @@ class TransferService : Service() {
                 transferRepository.backgroundOps
             ) { t, k, bg -> Triple(t, k, bg) }
                 .collectLatest { (transfers, holds, bgOps) ->
+                try {
                 if (isStopping) return@collectLatest
                 val allValues = transfers.values.toList()
                 val transferring = allValues.filter {
@@ -254,7 +286,7 @@ class TransferService : Service() {
                         lastForegroundNotification = bgNotif
                         lastNotifKey = notifKey
                         lastNotifPostedAtMs = System.currentTimeMillis()
-                        notificationManager.notify(NOTIFICATION_ID, bgNotif)
+                        safeNotify(notificationManager, NOTIFICATION_ID, bgNotif)
                     }
                     return@collectLatest
                 }
@@ -269,7 +301,7 @@ class TransferService : Service() {
                         lastForegroundNotification = held
                         lastNotifKey = notifKey
                         lastNotifPostedAtMs = System.currentTimeMillis()
-                        notificationManager.notify(NOTIFICATION_ID, held)
+                        safeNotify(notificationManager, NOTIFICATION_ID, held)
                     }
                     return@collectLatest
                 }
@@ -299,7 +331,7 @@ class TransferService : Service() {
 
                         // Post the summary with a separate ID so removing the progress notification never removes it
                         val completedNotification = createCompletedSummaryNotification(summaryText)
-                        notificationManager.notify(COMPLETED_NOTIFICATION_ID, completedNotification)
+                        safeNotify(notificationManager, COMPLETED_NOTIFICATION_ID, completedNotification)
                         summaryShown = true
                     }
                     val capturedStartId = latestStartId
@@ -406,8 +438,13 @@ class TransferService : Service() {
                         lastForegroundNotification = notification
                         lastNotifKey = notifKey
                         lastNotifPostedAtMs = System.currentTimeMillis()
-                        notificationManager.notify(NOTIFICATION_ID, notification)
+                        safeNotify(notificationManager, NOTIFICATION_ID, notification)
                     }
+                }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.e("TransferService", "Transfer notification loop error: ${t.message}", t)
                 }
             }
         }
@@ -420,14 +457,14 @@ class TransferService : Service() {
             // running for the new batch.
             if (stopSelfResult(stopTargetId)) {
                 isStopping = true
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                notificationManager.cancel(NOTIFICATION_ID)
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { notificationManager.cancel(NOTIFICATION_ID) }
                 return
             }
             stopTargetId = latestStartId
             val waiting = createNotification(getString(R.string.preparing), 0f, true)
             lastForegroundNotification = waiting
-            notificationManager.notify(NOTIFICATION_ID, waiting)
+            safeNotify(notificationManager, NOTIFICATION_ID, waiting)
             delay(START_GRACE_MS)
         }
     }

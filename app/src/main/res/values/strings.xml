@@ -733,4 +733,7 @@
     <string name="cancel_bg_op_confirm">Stop operation</string>
     <string name="cancel_vault_uploads_title">Cancel all Vault uploads?</string>
     <string name="cancel_vault_uploads_message">Stop all %1$d remaining Vault uploads? Files already finished will stay in your Vault.</string>
+
+    <!-- Cross-chat Move/Copy crash-loop protection (3.17.4-beta) -->
+    <string name="bg_op_stopped_crash_loop">A previous Move/Copy stopped after repeated interruptions. Files already moved and remaining originals are safe.</string>
 </resources>

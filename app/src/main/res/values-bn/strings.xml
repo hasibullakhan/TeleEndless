@@ -730,4 +730,7 @@
     <string name="cancel_bg_op_confirm">বন্ধ করুন</string>
     <string name="cancel_vault_uploads_title">ভল্টের সব আপলোড বাতিল করবেন?</string>
     <string name="cancel_vault_uploads_message">ভল্টের বাকি %1$dটি আপলোড বন্ধ করবেন? যে ফাইলগুলো ইতিমধ্যে আপলোড হয়েছে সেগুলো ভল্টে থাকবে।</string>
+
+    <!-- Cross-chat Move/Copy crash-loop protection (3.17.4-beta) -->
+    <string name="bg_op_stopped_crash_loop">বারবার বন্ধ হয়ে যাওয়ায় আগের Move/Copy নিরাপদে থামানো হয়েছে। ইতিমধ্যে যাওয়া ফাইল এবং বাকি মূল ফাইল সব নিরাপদ আছে।</string>
 </resources>
