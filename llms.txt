@@ -1,16 +1,20 @@
 # TeleEndless
 
-> TeleEndless turns your own Telegram account into a private cloud drive, a photo and video backup, and an encrypted vault. Free, open source, no middleman server.
+> TeleEndless is a free, open-source Android app that turns your own Telegram account into a private cloud drive, a photo backup, and an encrypted vault. It is not an email forwarding service; contact@teleendless.com is only the project's contact address.
 
 ## What it is
 
 - Android app that stores your files in your own Telegram account (Telegram cloud storage)
 - Gallery backup, encrypted vault, Drive-style file manager
 - Free and open source (MIT), no ads, no tracking, no TeleEndless server
+- Latest stable release: v3.17.4
 
 ## Pages
 
 - [TeleEndless — home](https://teleendless.com/): download the Android APK, features, FAQ, security details
+- [What is TeleEndless?](https://teleendless.com/about.html): official definition, disambiguation and official profiles
+- [Telegram cloud storage](https://teleendless.com/telegram-cloud-storage.html): using Telegram as cloud storage with TeleEndless
+- [Changelog](https://teleendless.com/changelog.html): release history
 - [Tutorial](https://tutorial.teleendless.com/): step-by-step setup guide, 10 steps with pictures, in 11 languages
 - [Privacy Policy](https://teleendless.com/privacy-policy.html): what data the app and site collect and your GDPR rights
 
@@ -20,13 +24,21 @@
 - [All releases](https://github.com/hasibullakhan/TeleEndless/releases)
 - Source code: https://github.com/hasibullakhan/TeleEndless
 
+## Official profiles
+
+- https://github.com/teleendless
+- https://github.com/hasibullakhan/TeleEndless
+- https://www.youtube.com/@teleendless
+- https://www.instagram.com/teleendless
+- https://www.reddit.com/user/teleendless
+- https://bsky.app/profile/teleendless.bsky.social
+- https://mastodon.social/@teleendless
+- https://medium.com/@teleendless
+- https://sourceforge.net/projects/teleendless
+- https://linktr.ee/teleendless
+- https://t.me/teleendless
+
 ## Contact
 
 - Email: contact@teleendless.com
 - Website: https://teleendless.com/
-
-
-
-
-
-
