@@ -169,6 +169,64 @@ object MoveCopyQueuePlanner {
     const val DEDUP_WINDOW_SLACK_SEC: Long = 120L
     const val MAX_NON_FLOOD_ATTEMPTS: Int = 8
     const val MAX_CONSECUTIVE_CRASH_RESUMES: Int = 2
+    const val SAME_CHAT_CAPTION_WORKERS: Int = 2
+    const val MAX_FORWARD_BATCH_SIZE: Int = 10
+
+    data class CrossChatBatchCandidate(
+        val index: Int,
+        val sourceChatId: Long,
+        val canBatchForward: Boolean,
+        val hasPendingSentAt: Boolean = false
+    )
+
+    sealed class CrossChatWorkUnit {
+        data class BatchForward(val sourceChatId: Long, val indices: List<Int>) : CrossChatWorkUnit()
+        data class SingleItem(val index: Int) : CrossChatWorkUnit()
+    }
+
+    /**
+     * Groups consecutive cross-chat items that share [CrossChatBatchCandidate.sourceChatId],
+     * have unchanged captions ([CrossChatBatchCandidate.canBatchForward]), and do not require
+     * interrupted-send dedup ([CrossChatBatchCandidate.hasPendingSentAt]) into chunks of up to
+     * [maxBatchSize] for fast `ForwardMessages(sendCopy = true, removeCaption = false)` execution.
+     */
+    fun planCrossChatBatches(
+        candidates: List<CrossChatBatchCandidate>,
+        maxBatchSize: Int = MAX_FORWARD_BATCH_SIZE
+    ): List<CrossChatWorkUnit> {
+        val cap = maxBatchSize.coerceAtLeast(1)
+        val result = ArrayList<CrossChatWorkUnit>(candidates.size)
+        val buffer = ArrayList<Int>(cap)
+        var bufferChatId = 0L
+
+        fun flushBuffer() {
+            if (buffer.isEmpty()) return
+            if (buffer.size >= 2) {
+                result.add(CrossChatWorkUnit.BatchForward(bufferChatId, buffer.toList()))
+            } else {
+                result.add(CrossChatWorkUnit.SingleItem(buffer.first()))
+            }
+            buffer.clear()
+            bufferChatId = 0L
+        }
+
+        for (candidate in candidates) {
+            if (!candidate.canBatchForward || candidate.hasPendingSentAt || cap < 2) {
+                flushBuffer()
+                result.add(CrossChatWorkUnit.SingleItem(candidate.index))
+                continue
+            }
+            if (buffer.isNotEmpty() && (bufferChatId != candidate.sourceChatId || buffer.size >= cap)) {
+                flushBuffer()
+            }
+            if (buffer.isEmpty()) {
+                bufferChatId = candidate.sourceChatId
+            }
+            buffer.add(candidate.index)
+        }
+        flushBuffer()
+        return result
+    }
 
     sealed class ResumeLaunchDecision {
         data class Launch(val updatedJob: MoveCopyJob) : ResumeLaunchDecision()
@@ -221,6 +279,72 @@ object MoveCopyQueuePlanner {
     fun crossChatWorkerCount(itemCount: Int, destIsChannel: Boolean): Int {
         if (itemCount <= 0) return 0
         return if (destIsChannel) 1 else minOf(4, itemCount)
+    }
+
+    enum class PacingProfile(
+        val burstAllowance: Int,
+        val baseIntervalMs: Long,
+        val minIntervalMs: Long,
+        val maxIntervalMs: Long
+    ) {
+        SAME_CHAT_CAPTION_EDIT(burstAllowance = 15, baseIntervalMs = 350L, minIntervalMs = 200L, maxIntervalMs = 2_000L),
+        SAVED_MESSAGES_SEND(burstAllowance = 15, baseIntervalMs = 220L, minIntervalMs = 120L, maxIntervalMs = 1_800L),
+        CHANNEL_SEND(burstAllowance = 8, baseIntervalMs = 750L, minIntervalMs = 450L, maxIntervalMs = 2_500L),
+        BATCH_FORWARD_CHUNK(burstAllowance = 2, baseIntervalMs = 1_100L, minIntervalMs = 600L, maxIntervalMs = 3_000L)
+    }
+
+    /**
+     * Thread-safe adaptive rate pacer for large Move & Copy batches.
+     * Small batches run at full speed (0 ms delay during [PacingProfile.burstAllowance]),
+     * while large batches space sends just under Telegram's anti-flood ceiling so TDLib
+     * does not lock up for multi-minute silent flood waits.
+     */
+    class AdaptiveRatePacer(private val profile: PacingProfile) {
+        private var dispatchedCount: Int = 0
+        private var nextAllowedAtMs: Long = 0L
+        private var intervalMs: Long = profile.baseIntervalMs
+        private var fastStreak: Int = 0
+
+        @Synchronized
+        fun reserveDelayMs(nowMs: Long): Long {
+            dispatchedCount++
+            if (dispatchedCount <= profile.burstAllowance) {
+                nextAllowedAtMs = maxOf(nextAllowedAtMs, nowMs)
+                return 0L
+            }
+            val scheduledAt = maxOf(nowMs, nextAllowedAtMs)
+            nextAllowedAtMs = scheduledAt + intervalMs
+            return (scheduledAt - nowMs).coerceAtLeast(0L)
+        }
+
+        @Synchronized
+        fun recordSuccess(latencyMs: Long) {
+            when {
+                latencyMs >= 3_500L -> {
+                    fastStreak = 0
+                    intervalMs = ((intervalMs * 135L) / 100L).coerceIn(profile.minIntervalMs, profile.maxIntervalMs)
+                }
+                latencyMs <= 1_500L -> {
+                    fastStreak++
+                    if (fastStreak >= 8) {
+                        fastStreak = 0
+                        intervalMs = ((intervalMs * 88L) / 100L).coerceIn(profile.minIntervalMs, profile.maxIntervalMs)
+                    }
+                }
+                else -> {
+                    fastStreak = 0
+                }
+            }
+        }
+
+        @Synchronized
+        fun recordFloodWait() {
+            fastStreak = 0
+            intervalMs = ((intervalMs * 150L) / 100L).coerceIn(profile.minIntervalMs, profile.maxIntervalMs)
+        }
+
+        @Synchronized
+        fun currentIntervalMs(): Long = intervalMs
     }
 
     enum class CandidateSendState {

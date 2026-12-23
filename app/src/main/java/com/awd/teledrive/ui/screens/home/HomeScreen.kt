@@ -3378,6 +3378,7 @@ private fun HomeBackgroundOpsBanner(
                 val subtitle = when {
                     op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
                     op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
+                    op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
                     op.destLabel.isNotBlank() -> stringResource(R.string.bg_op_to_folder_subtitle, op.destLabel)
                     else -> stringResource(R.string.bg_op_background_subtitle)
                 }

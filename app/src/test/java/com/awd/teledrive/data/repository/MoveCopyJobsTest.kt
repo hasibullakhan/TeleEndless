@@ -1,5 +1,6 @@
 package com.awd.teledrive.data.repository
 
+import com.awd.teledrive.core.TdErrors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -418,5 +419,84 @@ class MoveCopyJobsTest {
         assertEquals(1, MoveCopyQueuePlanner.crossChatWorkerCount(1, destIsChannel = false))
         assertEquals(3, MoveCopyQueuePlanner.crossChatWorkerCount(3, destIsChannel = false))
         assertEquals(4, MoveCopyQueuePlanner.crossChatWorkerCount(50, destIsChannel = false))
+    }
+
+    @Test
+    fun adaptiveRatePacerAllowsInitialBurstSlowsOnLatencyOrFloodAndRecovers() {
+        val profile = MoveCopyQueuePlanner.PacingProfile.SAVED_MESSAGES_SEND
+        val pacer = MoveCopyQueuePlanner.AdaptiveRatePacer(profile)
+
+        // Small batches within burstAllowance dispatch with zero delay
+        repeat(profile.burstAllowance) {
+            assertEquals(0L, pacer.reserveDelayMs(10_000L))
+        }
+
+        // After burstAllowance, subsequent dispatches space out by currentIntervalMs
+        assertEquals(0L, pacer.reserveDelayMs(10_000L))
+        assertEquals(profile.baseIntervalMs, pacer.reserveDelayMs(10_000L))
+        assertEquals(profile.baseIntervalMs * 2L, pacer.reserveDelayMs(10_000L))
+
+        // Slow Telegram confirmation (>= 3.5s) proactively slows down
+        val beforeSlow = pacer.currentIntervalMs()
+        pacer.recordSuccess(latencyMs = 4_000L)
+        val afterSlow = pacer.currentIntervalMs()
+        assertTrue(afterSlow > beforeSlow)
+
+        // Explicit flood wait slows down further
+        pacer.recordFloodWait()
+        val afterFlood = pacer.currentIntervalMs()
+        assertTrue(afterFlood > afterSlow)
+
+        // 7 fast confirmations do not speed up yet; 8th speeds back up smoothly
+        repeat(7) { pacer.recordSuccess(latencyMs = 400L) }
+        assertEquals(afterFlood, pacer.currentIntervalMs())
+        pacer.recordSuccess(latencyMs = 400L)
+        assertTrue(pacer.currentIntervalMs() < afterFlood)
+
+        // Clamped within [minIntervalMs, maxIntervalMs]
+        repeat(20) { pacer.recordFloodWait() }
+        assertEquals(profile.maxIntervalMs, pacer.currentIntervalMs())
+        repeat(250) { pacer.recordSuccess(latencyMs = 200L) }
+        assertEquals(profile.minIntervalMs, pacer.currentIntervalMs())
+    }
+
+    @Test
+    fun planCrossChatBatchesGroupsSameChatMatchingCaptionsAndSplitsMixedItems() {
+        val candidates = buildList {
+            // 12 consecutive eligible items from chat 10 -> chunk of 10 + chunk of 2
+            for (i in 0 until 12) {
+                add(MoveCopyQueuePlanner.CrossChatBatchCandidate(index = i, sourceChatId = 10L, canBatchForward = true))
+            }
+            // Different chat (single eligible before an ineligible item) -> both SingleItem
+            add(MoveCopyQueuePlanner.CrossChatBatchCandidate(index = 12, sourceChatId = 20L, canBatchForward = true))
+            add(MoveCopyQueuePlanner.CrossChatBatchCandidate(index = 13, sourceChatId = 20L, canBatchForward = false))
+            // Item with pending sentAtMs must stay single (for crash-dedup), leaving next single item unbatched
+            add(MoveCopyQueuePlanner.CrossChatBatchCandidate(index = 14, sourceChatId = 30L, canBatchForward = true, hasPendingSentAt = true))
+            add(MoveCopyQueuePlanner.CrossChatBatchCandidate(index = 15, sourceChatId = 30L, canBatchForward = true))
+            // Two consecutive eligible items in chat 30 after a break -> batched together
+            add(MoveCopyQueuePlanner.CrossChatBatchCandidate(index = 16, sourceChatId = 30L, canBatchForward = true))
+        }
+
+        val plan = MoveCopyQueuePlanner.planCrossChatBatches(candidates)
+        assertEquals(
+            listOf(
+                MoveCopyQueuePlanner.CrossChatWorkUnit.BatchForward(10L, (0..9).toList()),
+                MoveCopyQueuePlanner.CrossChatWorkUnit.BatchForward(10L, listOf(10, 11)),
+                MoveCopyQueuePlanner.CrossChatWorkUnit.SingleItem(12),
+                MoveCopyQueuePlanner.CrossChatWorkUnit.SingleItem(13),
+                MoveCopyQueuePlanner.CrossChatWorkUnit.SingleItem(14),
+                MoveCopyQueuePlanner.CrossChatWorkUnit.BatchForward(30L, listOf(15, 16))
+            ),
+            plan
+        )
+    }
+
+    @Test
+    fun tdErrorsRetryAfterHonoursNumericRetryAfterDouble() {
+        assertEquals(13, TdErrors.retryAfterSec(400, "Send failed", retryAfterSecDouble = 12.2))
+        assertEquals(15, TdErrors.retryAfterSec(429, "Too Many Requests: retry after 8", retryAfterSecDouble = 15.0))
+        assertEquals(20, TdErrors.retryAfterSec(429, "Too Many Requests: retry after 20", retryAfterSecDouble = 5.0))
+        assertEquals(5, TdErrors.retryAfterSec(429, "Too Many Requests", retryAfterSecDouble = 0.0))
+        assertNull(TdErrors.retryAfterSec(400, "BAD_REQUEST", retryAfterSecDouble = 0.0))
     }
 }

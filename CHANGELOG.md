@@ -3,6 +3,13 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.6 (2026-12-23)
+
+**Large-batch Move & Copy stall fix (500–1,000+ files) & faster transfers**
+- **No more stalling at 10, 50, or 80 files during large Move/Copy batches:** Added adaptive pacing (`AdaptiveRatePacer`) for both same-chat folder moves and cross-chat Move/Copy across Saved Messages and Channel folders, raised TDLib RPC wait windows to 75 seconds so internal Telegram rate-limit waits no longer time out and pile up duplicate retries, and fixed send confirmation polling so already-sent messages finish immediately instead of waiting 3 minutes.
+- **Much faster large batches with fewer Telegram requests:** Prefetches source messages in 100-item chunks (`GetMessages`) instead of one request per file, uses fast 10-item `ForwardMessages` batches whenever captions stay unchanged (with automatic safe single-item fallback), keeps `ConnectionStateUpdating` treated as online, and retries flood-limited source deletions cleanly.
+- **Clear live status when Telegram asks to slow down:** Both the in-app Move/Copy banner and the background notification now clearly show `"Waiting for Telegram…"` whenever Telegram briefly slows a large batch, so you know the transfer is still running safely.
+
 ## 3.17.5 (2026-12-23)
 
 **Cross-chat Move/Copy crash hardening & crash-loop protection**

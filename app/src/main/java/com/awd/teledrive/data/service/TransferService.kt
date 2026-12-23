@@ -247,6 +247,7 @@ class TransferService : Service() {
                     val pct = (progress * 100f).roundToInt().coerceIn(0, 100)
                     val waitingNet = opsList.any { it.waitingForNetwork }
                     val floodSec = opsList.maxOfOrNull { it.waitingFloodSec } ?: 0
+                    val waitingPacing = opsList.any { it.waitingTelegramPacing }
 
                     // Privacy rule: Vault notifications NEVER expose file or folder names.
                     val baseText = when (primary.kind) {
@@ -260,6 +261,7 @@ class TransferService : Service() {
                     val notifContent = when {
                         waitingNet -> "$baseText · ${getString(R.string.bg_op_waiting_network)}"
                         floodSec > 0 -> "$baseText · ${getString(R.string.bg_op_waiting_flood, floodSec)}"
+                        waitingPacing -> "$baseText · ${getString(R.string.bg_op_waiting_telegram)}"
                         else -> baseText
                     }
                     val cancelOpId = if (opsList.size == 1) primary.opId else null

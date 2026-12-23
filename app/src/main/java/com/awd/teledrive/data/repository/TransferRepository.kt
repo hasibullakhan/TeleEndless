@@ -122,6 +122,7 @@ class TransferRepository @Inject constructor(
         val total: Int,
         val waitingForNetwork: Boolean = false,
         val waitingFloodSec: Int = 0,
+        val waitingTelegramPacing: Boolean = false,
         val startedAtMs: Long = System.currentTimeMillis()
     ) {
         val progressFraction: Float
