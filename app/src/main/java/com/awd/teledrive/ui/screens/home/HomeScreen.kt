@@ -1620,12 +1620,13 @@ fun HomeContent(
                 val selectedFolders = targetFiles.filterIsInstance<DriveItem.Folder>()
                 val selectedFileObjects = targetFiles.filterIsInstance<DriveItem.File>()
                 if (selectedFileObjects.isNotEmpty()) {
+                    val appContext = context.applicationContext
                     onMoveOrCopyItems(selectedFileObjects, destination, isCopyOperation) { count ->
                         if (count > 0) {
                             val msgRes = if (isCopyOperation) R.string.copied_items_toast else R.string.moved_items_toast
                             Toast.makeText(
-                                context,
-                                context.getString(msgRes, count, destination.label),
+                                appContext,
+                                appContext.getString(msgRes, count, destination.label),
                                 Toast.LENGTH_SHORT
                             ).show()
                         }

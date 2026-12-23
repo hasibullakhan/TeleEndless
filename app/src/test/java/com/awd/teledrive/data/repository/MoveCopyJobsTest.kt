@@ -499,4 +499,72 @@ class MoveCopyJobsTest {
         assertEquals(5, TdErrors.retryAfterSec(429, "Too Many Requests", retryAfterSecDouble = 0.0))
         assertNull(TdErrors.retryAfterSec(400, "BAD_REQUEST", retryAfterSecDouble = 0.0))
     }
+
+    @Test
+    fun prepareForwardChunkSortsAscendingAndDivertsDuplicateMessageIds() {
+        val messageIds = mapOf(
+            0 to 500L,
+            1 to 200L,
+            2 to 400L,
+            3 to 200L, // duplicate ID must be diverted to overflow
+            4 to 100L
+        )
+        val plan = MoveCopyQueuePlanner.prepareForwardChunk(listOf(0, 1, 2, 3, 4)) { messageIds.getValue(it) }
+        assertEquals(listOf(4, 1, 2, 0), plan.sortedIndices)
+        assertEquals(listOf(100L, 200L, 400L, 500L), plan.sortedMessageIds.toList())
+        assertEquals(listOf(3), plan.overflowSingleIndices)
+    }
+
+    @Test
+    fun canFastBatchForwardCaptionAllowsMatchingNameAndEncryptionAcrossVirtualFolderChanges() {
+        // Moving from a Saved Messages virtual folder to a Channel root (different [VF:...]) stays eligible
+        assertTrue(
+            MoveCopyQueuePlanner.canFastBatchForwardCaption(
+                existingCaption = "vacation.mp4\n[VF:vf_saved_1]\n[OTIME:1700000000000]",
+                fileName = "vacation.mp4",
+                isEncrypted = false
+            )
+        )
+        // Encrypted file with matching [ENC] tag is eligible
+        assertTrue(
+            MoveCopyQueuePlanner.canFastBatchForwardCaption(
+                existingCaption = "secret.pdf\n[ENC]\n[VF:vf_old]",
+                fileName = "secret.pdf",
+                isEncrypted = true
+            )
+        )
+        // Empty caption cannot be batch-forwarded (needs caption set via SendMessage)
+        assertFalse(
+            MoveCopyQueuePlanner.canFastBatchForwardCaption(
+                existingCaption = "",
+                fileName = "photo.jpg",
+                isEncrypted = false
+            )
+        )
+        // Mismatched encryption flag or renamed filename falls back to single-item SendMessage
+        assertFalse(
+            MoveCopyQueuePlanner.canFastBatchForwardCaption(
+                existingCaption = "secret.pdf\n[VF:vf_old]",
+                fileName = "secret.pdf",
+                isEncrypted = true
+            )
+        )
+        assertFalse(
+            MoveCopyQueuePlanner.canFastBatchForwardCaption(
+                existingCaption = "old_name.jpg\n[VF:vf_old]",
+                fileName = "renamed.jpg",
+                isEncrypted = false
+            )
+        )
+    }
+
+    @Test
+    fun forwardBatchSizeAndSameChatCaptionSkipThresholdMatchLimits() {
+        assertEquals(MoveCopyQueuePlanner.CHANNEL_FORWARD_BATCH_SIZE, MoveCopyQueuePlanner.forwardBatchSize(destIsChannel = true))
+        assertEquals(MoveCopyQueuePlanner.SAVED_MESSAGES_FORWARD_BATCH_SIZE, MoveCopyQueuePlanner.forwardBatchSize(destIsChannel = false))
+        assertFalse(MoveCopyQueuePlanner.shouldSkipBlockingSameChatCaptionSync(1))
+        assertFalse(MoveCopyQueuePlanner.shouldSkipBlockingSameChatCaptionSync(MoveCopyQueuePlanner.SAME_CHAT_INLINE_CAPTION_LIMIT))
+        assertTrue(MoveCopyQueuePlanner.shouldSkipBlockingSameChatCaptionSync(MoveCopyQueuePlanner.SAME_CHAT_INLINE_CAPTION_LIMIT + 1))
+        assertTrue(MoveCopyQueuePlanner.shouldSkipBlockingSameChatCaptionSync(1000))
+    }
 }

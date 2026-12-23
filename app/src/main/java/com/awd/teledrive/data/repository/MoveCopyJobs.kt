@@ -170,7 +170,84 @@ object MoveCopyQueuePlanner {
     const val MAX_NON_FLOOD_ATTEMPTS: Int = 8
     const val MAX_CONSECUTIVE_CRASH_RESUMES: Int = 2
     const val SAME_CHAT_CAPTION_WORKERS: Int = 2
+    const val SAME_CHAT_INLINE_CAPTION_LIMIT: Int = 15
     const val MAX_FORWARD_BATCH_SIZE: Int = 10
+    const val CHANNEL_FORWARD_BATCH_SIZE: Int = 25
+    const val SAVED_MESSAGES_FORWARD_BATCH_SIZE: Int = 50
+    const val PREFETCH_WINDOW_SIZE: Int = 50
+
+    fun forwardBatchSize(destIsChannel: Boolean): Int =
+        if (destIsChannel) CHANNEL_FORWARD_BATCH_SIZE else SAVED_MESSAGES_FORWARD_BATCH_SIZE
+
+    /**
+     * Same-chat Moves already commit folder placement atomically to Room + local prefs +
+     * Telegram Cloud Manifest (`ItemMarks` + `fileMappings`) in a single RPC. For large batches,
+     * running hundreds of `EditMessageCaption` RPCs hits Telegram's strict `editMessage` flood
+     * ceiling after ~4–5 items and stalls an otherwise instant move.
+     */
+    fun shouldSkipBlockingSameChatCaptionSync(itemCount: Int): Boolean =
+        itemCount > SAME_CHAT_INLINE_CAPTION_LIMIT
+
+    /**
+     * True when a source message can be copied via server-side `ForwardMessages(sendCopy = true,
+     * removeCaption = false)` while `ItemMarks` + Cloud Manifest records the destination virtual
+     * folder. Requires non-empty app caption, matching encryption marker, and unchanged display name.
+     */
+    fun canFastBatchForwardCaption(
+        existingCaption: String,
+        fileName: String,
+        isEncrypted: Boolean
+    ): Boolean {
+        val trimmed = existingCaption.trim()
+        if (trimmed.isEmpty()) return false
+        val hasEncTag = trimmed.contains("[ENC]")
+        if (hasEncTag != isEncrypted) return false
+        val cleanExistingName = SplitCaption.stripMetadataTags(trimmed)
+        if (cleanExistingName.isBlank()) return false
+        val cleanTargetName = fileName.trim()
+        if (cleanTargetName.isNotEmpty() && cleanExistingName != cleanTargetName) return false
+        return true
+    }
+
+    data class ForwardChunkPlan(
+        val sortedIndices: List<Int>,
+        val sortedMessageIds: LongArray,
+        val overflowSingleIndices: List<Int>
+    )
+
+    /**
+     * TDLib `ForwardMessages` requires `messageIds` to be strictly increasing and unique.
+     * Sorts [indices] ascending by source message ID and diverts any duplicate message IDs
+     * to [ForwardChunkPlan.overflowSingleIndices] so the forward RPC can never fail with 400.
+     */
+    fun prepareForwardChunk(
+        indices: List<Int>,
+        messageIdOf: (Int) -> Long
+    ): ForwardChunkPlan {
+        if (indices.isEmpty()) {
+            return ForwardChunkPlan(emptyList(), LongArray(0), emptyList())
+        }
+        val ordered = indices.sortedBy { messageIdOf(it) }
+        val uniqueIndices = ArrayList<Int>(ordered.size)
+        val uniqueIds = ArrayList<Long>(ordered.size)
+        val overflow = ArrayList<Int>()
+        var lastId = Long.MIN_VALUE
+        for (idx in ordered) {
+            val id = messageIdOf(idx)
+            if (uniqueIds.isEmpty() || id > lastId) {
+                uniqueIndices.add(idx)
+                uniqueIds.add(id)
+                lastId = id
+            } else {
+                overflow.add(idx)
+            }
+        }
+        return ForwardChunkPlan(
+            sortedIndices = uniqueIndices,
+            sortedMessageIds = uniqueIds.toLongArray(),
+            overflowSingleIndices = overflow
+        )
+    }
 
     data class CrossChatBatchCandidate(
         val index: Int,
@@ -186,9 +263,9 @@ object MoveCopyQueuePlanner {
 
     /**
      * Groups consecutive cross-chat items that share [CrossChatBatchCandidate.sourceChatId],
-     * have unchanged captions ([CrossChatBatchCandidate.canBatchForward]), and do not require
-     * interrupted-send dedup ([CrossChatBatchCandidate.hasPendingSentAt]) into chunks of up to
-     * [maxBatchSize] for fast `ForwardMessages(sendCopy = true, removeCaption = false)` execution.
+     * are eligible for fast forwarding ([CrossChatBatchCandidate.canBatchForward]), and do not
+     * require interrupted-send dedup ([CrossChatBatchCandidate.hasPendingSentAt]) into chunks of up
+     * to [maxBatchSize] for fast `ForwardMessages(sendCopy = true, removeCaption = false)` execution.
      */
     fun planCrossChatBatches(
         candidates: List<CrossChatBatchCandidate>,
@@ -287,10 +364,10 @@ object MoveCopyQueuePlanner {
         val minIntervalMs: Long,
         val maxIntervalMs: Long
     ) {
-        SAME_CHAT_CAPTION_EDIT(burstAllowance = 15, baseIntervalMs = 350L, minIntervalMs = 200L, maxIntervalMs = 2_000L),
-        SAVED_MESSAGES_SEND(burstAllowance = 15, baseIntervalMs = 220L, minIntervalMs = 120L, maxIntervalMs = 1_800L),
-        CHANNEL_SEND(burstAllowance = 8, baseIntervalMs = 750L, minIntervalMs = 450L, maxIntervalMs = 2_500L),
-        BATCH_FORWARD_CHUNK(burstAllowance = 2, baseIntervalMs = 1_100L, minIntervalMs = 600L, maxIntervalMs = 3_000L)
+        SAME_CHAT_CAPTION_EDIT(burstAllowance = 15, baseIntervalMs = 180L, minIntervalMs = 80L, maxIntervalMs = 1_500L),
+        SAVED_MESSAGES_SEND(burstAllowance = 20, baseIntervalMs = 100L, minIntervalMs = 50L, maxIntervalMs = 1_500L),
+        CHANNEL_SEND(burstAllowance = 12, baseIntervalMs = 250L, minIntervalMs = 100L, maxIntervalMs = 2_000L),
+        BATCH_FORWARD_CHUNK(burstAllowance = 4, baseIntervalMs = 300L, minIntervalMs = 100L, maxIntervalMs = 2_500L)
     }
 
     /**

@@ -29,7 +29,10 @@ data class SlotTdUpdate(
 
 @Singleton
 class TelegramClient @Inject constructor() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val clientExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+        Log.e("TelegramClient", "Unhandled TelegramClient coroutine error: ${throwable.message}", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + clientExceptionHandler)
     private val clients = ConcurrentHashMap<String, Client>()
     private val recreatingSlots = ConcurrentHashMap.newKeySet<String>()
     /** Slots whose old TDLib client is still closing: never spawn a competing client on the same td.binlog. */
@@ -109,12 +112,15 @@ class TelegramClient @Inject constructor() {
             return null
         }
         return try {
+            val tdExceptionHandler = Client.ExceptionHandler { t ->
+                Log.e("TelegramClient", "Unhandled TDLib callback exception on slot $cleanSlot: ${t?.message}", t)
+            }
             val newClient = Client.create(
                 { update ->
                     inbox.trySend(Queued(cleanSlot, update, _activeSlotId.value == cleanSlot))
                 },
-                null,
-                null
+                tdExceptionHandler,
+                tdExceptionHandler
             )
             clients[cleanSlot] = newClient
             newClient
@@ -214,7 +220,12 @@ class TelegramClient @Inject constructor() {
     ) {
         val currentClient = getOrCreateClient(slotId)
         if (currentClient != null) {
-            currentClient.send(function, resultHandler)
+            try {
+                currentClient.send(function, resultHandler)
+            } catch (t: Throwable) {
+                Log.e("TelegramClient", "TDLib send failed for slot $slotId: ${t.message}", t)
+                resultHandler.onResult(TdApi.Error(500, t.message ?: "TDLib send failed"))
+            }
         } else {
             Log.e("TelegramClient", "Cannot send request: client is null for slot $slotId")
             resultHandler.onResult(TdApi.Error(500, "TDLib client not initialized"))

@@ -3,6 +3,15 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.7 (2026-12-23)
+
+**Fast, crash-free Move & Copy across Saved Messages and Channel folders**
+- **Fixed crash when moving large batches from Saved Messages to Channel folders:** Batched Room database updates, SharedPreferences writes, and manifest/item-mark updates per chunk instead of per file, processed large selections in low-memory rolling 50-item windows, added TDLib `Client.ExceptionHandler` and atomic coroutine resume guards, and fixed a completion Toast lifecycle leak.
+- **Fixed stalls at 0 or 4–5 files across all folder combinations (Saved Messages ↔ Saved Messages, Saved Messages ↔ Channel, Channel ↔ Channel):**
+  - **Sorted high-speed batch forwarding:** `ForwardMessages` chunks are now sorted strictly ascending by source message ID (fixing the 400 error that stalled batches at 0) and send 25 files per request into channels or 50 files per request into Saved Messages, with live 1-by-1 progress ticks.
+  - **Instant large same-chat folder moves:** Moving more than 15 files inside the same chat (e.g., between two Saved Messages virtual folders) commits atomically to Room, local storage, `ItemMarks`, and the Telegram Cloud Manifest in one step instead of stalling after 4–5 `EditMessageCaption` rate limits.
+  - **Reliable single-item fallback & send confirmation:** Fixed null-safety in `UpdateMessageSendFailed`, preserved numeric `retryAfter` wait times, preferred TDLib `InputFileId` so expired file references auto-refresh, switched failed `SendMessage` items directly to `ForwardMessages` fallback, and added a self-healing connection check.
+
 ## 3.17.6 (2026-12-23)
 
 **Large-batch Move & Copy stall fix (500–1,000+ files) & faster transfers**
