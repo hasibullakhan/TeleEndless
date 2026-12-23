@@ -14,9 +14,8 @@ android {
     applicationId = "com.awd.teledrive"
     minSdk = 24
     targetSdk = 36
-    // Trigger Build & Release APK workflow for 3.17.3-beta after fixing duplicate code
-    versionCode = 91
-    versionName = "3.17.4"
+    versionCode = 92
+    versionName = "3.17.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {

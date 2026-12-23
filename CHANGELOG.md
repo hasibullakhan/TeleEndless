@@ -3,6 +3,15 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.5 (2026-12-23)
+
+**Cross-chat Move/Copy crash hardening & crash-loop protection**
+- **Safer mixed-media cross-chat Move & Copy (Channel ↔ Saved Messages):** Added null-safe TDLib message parsing across documents, photos, videos, audio, animations, voice notes, and video notes; sent animations directly as `InputMessageAnimation` with `disableContentTypeDetection = true` on documents; and isolated per-item failures so one problematic file cannot crash the whole transfer batch.
+- **No more fast-send race or journal self-cancellation:** Registered `PendingSendMeta` synchronously inside TDLib's send callback before resuming coroutines, fixed debounced journal flush self-cancellation, and wrapped journal/manifest writes and Move/Copy launch paths with safe error handling.
+- **Crash-loop circuit breaker on app reopen:** If an unfinished Move/Copy batch gets interrupted repeatedly without making progress, auto-resume now pauses safely and shows a clear notice instead of reopening into a crash loop. Already-moved files and remaining originals stay safe.
+- **Foreground service & exception safety:** Added `CoroutineExceptionHandler` guards and safe notification/foreground startup handling in `TransferService` and `DriveRepository`.
+- **Includes everything from 3.17.4:** 1-worker channel send limit, starred-file preservation on cross-chat Move, 60-second missed-send refresh throttle, and automatic crash report attachment in feedback.
+
 ## 3.17.4 (2026-12-13)
 
 **Smoother Move & Copy into channel folders, stars kept on Move**

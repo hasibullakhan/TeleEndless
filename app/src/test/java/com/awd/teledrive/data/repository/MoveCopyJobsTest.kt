@@ -333,4 +333,90 @@ class MoveCopyJobsTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun crashLoopCircuitBreakerResetsOnProgressAndAbortsRepeatedStalls() {
+        val baseJob = MoveCopyJob(
+            jobId = "mc_crash",
+            slot = "default",
+            isCopy = false,
+            destChatId = 200L,
+            destVirtualId = "0",
+            destLabel = "Saved",
+            createdAt = 1000L,
+            items = listOf(
+                sampleItem(sourceMessageId = 1L, state = MoveCopyItemState.PENDING),
+                sampleItem(sourceMessageId = 2L, state = MoveCopyItemState.PENDING)
+            )
+        )
+
+        // Initial launch from persisted legacy/fresh state sets count=1, progress=0
+        val launch1 = MoveCopyQueuePlanner.evaluateResumeLaunch(baseJob)
+        assertTrue(launch1 is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch)
+        val after1 = (launch1 as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
+        assertEquals(1, after1.resumeLaunchCount)
+        assertEquals(0, after1.lastLaunchProgressCount)
+        assertFalse(after1.pausedDueToCrash)
+
+        // Second launch with no progress still allowed (count = MAX_CONSECUTIVE_CRASH_RESUMES)
+        val launch2 = MoveCopyQueuePlanner.evaluateResumeLaunch(after1)
+        assertTrue(launch2 is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch)
+        val after2 = (launch2 as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
+        assertEquals(MoveCopyQueuePlanner.MAX_CONSECUTIVE_CRASH_RESUMES, after2.resumeLaunchCount)
+        assertFalse(after2.pausedDueToCrash)
+
+        // Progress advances -> counter resets cleanly to 1
+        val progressed = after2.copy(
+            items = listOf(
+                sampleItem(sourceMessageId = 1L, state = MoveCopyItemState.COPIED_AWAITING_DELETE),
+                sampleItem(sourceMessageId = 2L, state = MoveCopyItemState.PENDING)
+            )
+        )
+        val resetLaunch = MoveCopyQueuePlanner.evaluateResumeLaunch(progressed)
+        assertTrue(resetLaunch is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch)
+        val afterReset = (resetLaunch as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
+        assertEquals(1, afterReset.resumeLaunchCount)
+        assertEquals(1, afterReset.lastLaunchProgressCount)
+
+        // Repeated stalls with no further progress abort auto-resume safely
+        val stall2 = (MoveCopyQueuePlanner.evaluateResumeLaunch(afterReset) as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
+        val abort = MoveCopyQueuePlanner.evaluateResumeLaunch(stall2)
+        assertTrue(abort is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop)
+        assertTrue((abort as MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop).updatedJob.pausedDueToCrash)
+
+        // Already paused jobs remain aborted
+        assertTrue(MoveCopyQueuePlanner.evaluateResumeLaunch(abort.updatedJob) is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop)
+    }
+
+    @Test
+    fun legacyMoveCopyJobJsonWithoutCrashFieldsLoadsCleanly() {
+        val dir = createTempDirectory("mcjobs_legacy_crash").toFile()
+        try {
+            val store = MoveCopyJobStore(dir)
+            val jobDir = File(dir, "mc_legacy").apply { mkdirs() }
+            File(jobDir, "job.json").writeText(
+                """{"jobId":"mc_legacy","slot":"default","isCopy":true,"destChatId":9,"destVirtualId":"0",""" +
+                    """"destLabel":"Dest","createdAt":42,"items":[{"sourceChatId":1,"sourceMessageId":2,""" +
+                    """"fileName":"b.pdf","size":128,"mimeType":"application/pdf"}]}"""
+            )
+            val loaded = store.load("mc_legacy")
+            assertNotNull(loaded)
+            assertEquals(0, loaded!!.resumeLaunchCount)
+            assertEquals(-1, loaded.lastLaunchProgressCount)
+            assertFalse(loaded.pausedDueToCrash)
+            assertFalse(loaded.items.single().isStarred)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun crossChatWorkerCountSerializesChannelDestinationsAndKeepsSavedMessagesParallel() {
+        assertEquals(0, MoveCopyQueuePlanner.crossChatWorkerCount(0, destIsChannel = false))
+        assertEquals(0, MoveCopyQueuePlanner.crossChatWorkerCount(0, destIsChannel = true))
+        assertEquals(1, MoveCopyQueuePlanner.crossChatWorkerCount(50, destIsChannel = true))
+        assertEquals(1, MoveCopyQueuePlanner.crossChatWorkerCount(1, destIsChannel = false))
+        assertEquals(3, MoveCopyQueuePlanner.crossChatWorkerCount(3, destIsChannel = false))
+        assertEquals(4, MoveCopyQueuePlanner.crossChatWorkerCount(50, destIsChannel = false))
+    }
 }
