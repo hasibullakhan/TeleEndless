@@ -23,11 +23,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -260,7 +262,9 @@ class TransferRepository @Inject constructor(
                 }
             }
 
-            telegramClient.allSlotFileUpdates.collect { (rawSlot, update) ->
+            telegramClient.allSlotFileUpdates
+                .buffer(capacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                .collect { (rawSlot, update) ->
                 val slot = rawSlot.ifBlank { "default" }
                 val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
                 val file = update.file

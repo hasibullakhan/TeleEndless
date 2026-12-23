@@ -149,11 +149,16 @@ class AuthRepository @Inject constructor(
                     is TdApi.UpdateFile -> {
                         val file = update.file
                         val trackedId = trackedAvatarBySlot[slot] ?: 0
-                        if (trackedId != 0 && file.id == trackedId && !file.local.path.isNullOrEmpty() && File(file.local.path).exists()) {
-                            val persistedPath = persistAvatarFile(slot, file.local.path)
-                            updateSavedAccountAvatar(slot, persistedPath)
-                            if (slot == _activeSlotId.value) {
-                                _userProfile.value = _userProfile.value?.copy(avatarPath = persistedPath)
+                        val avatarPath = file.local.path
+                        if (trackedId != 0 && file.id == trackedId && !avatarPath.isNullOrEmpty()) {
+                            scope.launch {
+                                if (File(avatarPath).exists()) {
+                                    val persistedPath = persistAvatarFile(slot, avatarPath)
+                                    updateSavedAccountAvatar(slot, persistedPath)
+                                    if (slot == _activeSlotId.value) {
+                                        _userProfile.value = _userProfile.value?.copy(avatarPath = persistedPath)
+                                    }
+                                }
                             }
                         }
                     }

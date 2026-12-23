@@ -22,8 +22,8 @@ class VaultCloud @Inject constructor(
 ) {
     suspend fun isReady(slot: String): Boolean = telegram.isAuthorized(slot)
 
-    /** The chat id of Saved Messages is the account's own user id. */
-    suspend fun savedChatId(slot: String): Long? = (telegram.send(slot, TdApi.GetMe()) as? TdApi.User)?.id
+    /** The chat id of Saved Messages is the account's own user id (ensures TDLib knows the chat). */
+    suspend fun savedChatId(slot: String): Long? = telegram.savedMessagesChatId(slot)
 
     private fun captionOf(message: TdApi.Message): String? = (message.content as? TdApi.MessageDocument)?.caption?.text
 

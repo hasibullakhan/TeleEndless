@@ -53,6 +53,7 @@ data class MoveCopyJob(
     val sameChatBatchedLocally: Boolean = false,
     val items: List<MoveCopyJobItem>,
     val resumeLaunchCount: Int = 0,
+    val totalResumeCount: Int = 0,
     val lastLaunchProgressCount: Int = -1,
     val pausedDueToCrash: Boolean = false
 ) {
@@ -167,14 +168,15 @@ object MoveCopyQueuePlanner {
 
     const val MAX_FLOOD_WAIT_SEC: Int = 15 * 60
     const val DEDUP_WINDOW_SLACK_SEC: Long = 120L
-    const val MAX_NON_FLOOD_ATTEMPTS: Int = 8
+    const val MAX_NON_FLOOD_ATTEMPTS: Int = 3
     const val MAX_CONSECUTIVE_CRASH_RESUMES: Int = 2
+    const val MAX_TOTAL_AUTO_RESUMES: Int = 3
     const val SAME_CHAT_CAPTION_WORKERS: Int = 2
     const val SAME_CHAT_INLINE_CAPTION_LIMIT: Int = 15
     const val MAX_FORWARD_BATCH_SIZE: Int = 10
-    const val CHANNEL_FORWARD_BATCH_SIZE: Int = 25
-    const val SAVED_MESSAGES_FORWARD_BATCH_SIZE: Int = 50
-    const val PREFETCH_WINDOW_SIZE: Int = 50
+    const val CHANNEL_FORWARD_BATCH_SIZE: Int = 15
+    const val SAVED_MESSAGES_FORWARD_BATCH_SIZE: Int = 20
+    const val PREFETCH_WINDOW_SIZE: Int = 25
 
     fun forwardBatchSize(destIsChannel: Boolean): Int =
         if (destIsChannel) CHANNEL_FORWARD_BATCH_SIZE else SAVED_MESSAGES_FORWARD_BATCH_SIZE
@@ -312,19 +314,29 @@ object MoveCopyQueuePlanner {
 
     /**
      * Crash-loop circuit breaker evaluated right before auto-resuming an unfinished [MoveCopyJob].
-     * - If progress advanced since the last launch, the crash counter resets to 1.
-     * - If the app died repeatedly without advancing even 1 item past [MAX_CONSECUTIVE_CRASH_RESUMES],
-     *   auto-resume aborts safely so the user is never trapped in an infinite reopen crash loop.
+     * - Caps total automatic resumes at [MAX_TOTAL_AUTO_RESUMES] even when partial progress was
+     *   made before each crash, preventing infinite reopen-transfer-crash loops.
+     * - Also aborts earlier after [MAX_CONSECUTIVE_CRASH_RESUMES] launches with zero progress.
      */
     fun evaluateResumeLaunch(job: MoveCopyJob): ResumeLaunchDecision {
         if (job.pausedDueToCrash) {
             return ResumeLaunchDecision.AbortCrashLoop(job)
+        }
+        val nextTotalResumes = job.totalResumeCount + 1
+        if (nextTotalResumes > MAX_TOTAL_AUTO_RESUMES) {
+            return ResumeLaunchDecision.AbortCrashLoop(
+                job.copy(
+                    totalResumeCount = nextTotalResumes,
+                    pausedDueToCrash = true
+                )
+            )
         }
         val currentProgress = job.progressUnits
         if (job.lastLaunchProgressCount < 0 || currentProgress > job.lastLaunchProgressCount) {
             return ResumeLaunchDecision.Launch(
                 job.copy(
                     resumeLaunchCount = 1,
+                    totalResumeCount = nextTotalResumes,
                     lastLaunchProgressCount = currentProgress,
                     pausedDueToCrash = false
                 )
@@ -335,6 +347,7 @@ object MoveCopyQueuePlanner {
             ResumeLaunchDecision.AbortCrashLoop(
                 job.copy(
                     resumeLaunchCount = nextCount,
+                    totalResumeCount = nextTotalResumes,
                     pausedDueToCrash = true
                 )
             )
@@ -342,6 +355,7 @@ object MoveCopyQueuePlanner {
             ResumeLaunchDecision.Launch(
                 job.copy(
                     resumeLaunchCount = nextCount,
+                    totalResumeCount = nextTotalResumes,
                     lastLaunchProgressCount = currentProgress,
                     pausedDueToCrash = false
                 )
@@ -486,7 +500,7 @@ object MoveCopyQueuePlanner {
         ) {
             return false
         }
-        if (code == 404) return true
+        if (code == 403 || code == 404) return true
         if (code == 400) {
             return norm.contains("MESSAGE ID INVALID") ||
                 norm.contains("NOT FOUND") ||
@@ -494,7 +508,17 @@ object MoveCopyQueuePlanner {
                 norm.contains("CHAT ID INVALID") ||
                 norm.contains("CAN'T BE EDITED") ||
                 norm.contains("CANT BE EDITED") ||
-                norm.contains("CANNOT BE EDITED")
+                norm.contains("CANNOT BE EDITED") ||
+                norm.contains("CHAT WRITE FORBIDDEN") ||
+                norm.contains("CHAT FORWARDS RESTRICTED") ||
+                norm.contains("MESSAGE COPY FORBIDDEN") ||
+                norm.contains("HAVE NO RIGHT") ||
+                norm.contains("USER BANNED IN CHANNEL") ||
+                norm.contains("CHANNEL PRIVATE") ||
+                norm.contains("PEER ID INVALID") ||
+                norm.contains("MEDIA EMPTY") ||
+                norm.contains("FILE ID INVALID") ||
+                norm.contains("PROTECTED CONTENT")
         }
         return false
     }

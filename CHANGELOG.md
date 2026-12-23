@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.8 (2026-12-23)
+
+**Reliable uploads everywhere (Gallery, Home folders & Vault) + Move/Copy crash-loop fix**
+- **Unblocked TDLib update delivery across all uploads:** Separated high-volume `UpdateFile` progress traffic onto a dedicated non-blocking buffer and offloaded slow disk/DB collectors in `TransferRepository`, `DriveRepository`, `AuthRepository`, and `VaultManager`, so busy transfers can no longer stall `UpdateMessageSendSucceeded` or freeze Gallery, Home, and Vault uploads at `0%` or `99%`.
+- **Fixed Gallery Backup 99% freeze & repeated `!` upload failures:** `GalleryTelegram.uploadDocument` now recognizes completed sends (`sendingState == null`) on its 5-second poll instead of hanging at `99%`, preserves real Telegram error codes and FloodWait `retryAfter` delays instead of discarding them as generic `"Send failed"`, tracks polled uploaded bytes as a fallback, and ignores transient `GetMessage` blips.
+- **Fixed Vault & Home folder uploads:** `VaultCloud.savedChatId` now initializes Saved Messages via `CreatePrivateChat` before sending (fixing silent Vault upload failures on fresh sessions), `VaultManager` requests persistable read permissions when supported, and Home/Channel uploads bind TDLib file IDs synchronously before waiting with faster 10-second polling and a 3-minute stall timeout.
+- **Eliminated Channel ↔ Saved Messages Move/Copy crashes and infinite crash-loops:** Added a total auto-resume cap (`MAX_TOTAL_AUTO_RESUMES = 3`) so even partial-progress crashes stop cleanly instead of looping forever; cut cross-chat batch sizes (15 channel / 20 Saved Messages, 25-item windows) and capped concurrent confirmation polls to 4; eliminated redundant SharedPreferences XML writes during large cross-chat batches; bounded in-memory send/progress caches; synchronized and throttled progress notifications; used safe zero-arg `MessageSendOptions()`; and expanded terminal Telegram error handling.
+
 ## 3.17.7 (2026-12-23)
 
 **Fast, crash-free Move & Copy across Saved Messages and Channel folders**

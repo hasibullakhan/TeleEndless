@@ -5,12 +5,16 @@ import com.awd.teledrive.data.remote.TelegramClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.TdApi
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -23,6 +27,18 @@ import kotlin.coroutines.resume
 class GalleryTelegram @Inject constructor(
     private val telegramClient: TelegramClient
 ) {
+    data class EffectiveSendError(
+        val code: Int,
+        val message: String,
+        val retryAfterSec: Int?
+    )
+
+    enum class PollMessageDecision {
+        SENT,
+        FAILED,
+        PENDING
+    }
+
     companion object {
         private const val TAG = "GalleryTelegram"
         const val CHANNEL_TITLE = "TeleEndless Gallery"
@@ -38,6 +54,51 @@ class GalleryTelegram @Inject constructor(
         private const val REQUEST_TIMEOUT_MS = 60_000L
         /** No upload progress for this long means the transfer is stuck. */
         private const val STALL_TIMEOUT_MS = 180_000L
+
+        /**
+         * Combines TDLib's error code/message with `MessageSendingStateFailed.retryAfter` so
+         * FloodWait backoffs are never discarded as generic "Send failed" failures.
+         */
+        internal fun resolveSendError(
+            errorCode: Int,
+            errorMessage: String?,
+            retryAfterSecDouble: Double = 0.0
+        ): EffectiveSendError {
+            val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(
+                code = errorCode,
+                message = errorMessage,
+                retryAfterSecDouble = retryAfterSecDouble
+            )
+            val alreadyInMessage = com.awd.teledrive.core.TdErrors.retryAfterSec(errorCode, errorMessage) != null
+            return if (retrySec != null && !alreadyInMessage) {
+                EffectiveSendError(
+                    code = 429,
+                    message = "Too Many Requests: retry after $retrySec",
+                    retryAfterSec = retrySec
+                )
+            } else {
+                EffectiveSendError(
+                    code = if (errorCode != 0) errorCode else 400,
+                    message = errorMessage?.takeIf { it.isNotBlank() } ?: "Send failed",
+                    retryAfterSec = retrySec
+                )
+            }
+        }
+
+        /** True only when `GetMessage` indicates the temporary message is actually gone. */
+        internal fun isMessageDisappearedError(code: Int, message: String?): Boolean {
+            if (code == 404) return true
+            val msg = message.orEmpty()
+            return msg.contains("not found", ignoreCase = true) ||
+                msg.contains("MESSAGE_ID_INVALID", ignoreCase = true)
+        }
+
+        /** Classifies a polled `TdApi.Message`'s `sendingState`. */
+        internal fun classifySendingState(hasSendingState: Boolean, isFailedState: Boolean): PollMessageDecision = when {
+            !hasSendingState -> PollMessageDecision.SENT
+            isFailedState -> PollMessageDecision.FAILED
+            else -> PollMessageDecision.PENDING
+        }
     }
 
     class UploadAborted(val reason: String) : Exception(reason)
@@ -62,11 +123,28 @@ class GalleryTelegram @Inject constructor(
             telegramClient.slotUpdates.collect { slotUpdate ->
                 when (val u = slotUpdate.update) {
                     is TdApi.UpdateMessageSendSucceeded -> recordResult(slotUpdate.slotId, u.oldMessageId, u.message)
-                    is TdApi.UpdateMessageSendFailed -> recordResult(slotUpdate.slotId, u.oldMessageId, u.error ?: TdApi.Error(400, "Send failed"))
-                    is TdApi.UpdateFile -> if (watchedFileIds.containsKey(slotUpdate.slotId to u.file.id)) uploadBytes[slotUpdate.slotId to u.file.id] = u.file.remote.uploadedSize
+                    is TdApi.UpdateMessageSendFailed -> {
+                        val failedState = u.message?.sendingState as? TdApi.MessageSendingStateFailed
+                        val resolved = resolveSendError(
+                            errorCode = u.error?.code ?: 0,
+                            errorMessage = u.error?.message,
+                            retryAfterSecDouble = failedState?.retryAfter ?: 0.0
+                        )
+                        recordResult(slotUpdate.slotId, u.oldMessageId, TdApi.Error(resolved.code, resolved.message))
+                    }
                     else -> Unit
                 }
             }
+        }
+        scope.launch {
+            telegramClient.allSlotFileUpdates
+                .buffer(capacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                .collect { (slot, fileUpdate) ->
+                    val file = fileUpdate.file
+                    if (watchedFileIds.containsKey(slot to file.id)) {
+                        uploadBytes[slot to file.id] = file.remote.uploadedSize
+                    }
+                }
         }
     }
 
@@ -81,8 +159,11 @@ class GalleryTelegram @Inject constructor(
     suspend fun send(slot: String, function: TdApi.Function<out TdApi.Object>, timeoutMs: Long = REQUEST_TIMEOUT_MS): TdApi.Object? =
         withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
+                val resumed = AtomicBoolean(false)
                 telegramClient.sendToSlot(slot, function) { result ->
-                    if (cont.isActive) cont.resume(result)
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        runCatching { cont.resume(result) }
+                    }
                 }
             }
         }
@@ -309,6 +390,7 @@ class GalleryTelegram @Inject constructor(
 
         val tempId = sent.id
         val fileId = (sent.content as? TdApi.MessageDocument)?.document?.document?.id ?: 0
+        val expectedFileSize = runCatching { File(filePath).length() }.getOrDefault(0L)
         if (fileId != 0) watchedFileIds[slot to fileId] = true
         try {
             var lastBytes = -1L
@@ -333,7 +415,13 @@ class GalleryTelegram @Inject constructor(
                     onProgress(bytes)
                 }
                 val now = System.currentTimeMillis()
-                if (now - lastChange > STALL_TIMEOUT_MS) {
+                val stallLimitMs = if (expectedFileSize > 0L && lastBytes >= expectedFileSize) {
+                    STALL_TIMEOUT_MS * 2
+                } else {
+                    STALL_TIMEOUT_MS
+                }
+                if (now - lastChange > stallLimitMs) {
+                    Log.w(TAG, "Upload stalled (chat=$chatId, tempId=$tempId, bytes=$lastBytes/$expectedFileSize)")
                     cancelSend(slot, chatId, tempId, fileId)
                     throw TelegramError(0, "Upload stalled")
                 }
@@ -341,23 +429,47 @@ class GalleryTelegram @Inject constructor(
                 if (now - lastPoll > 5_000L) {
                     lastPoll = now
                     when (val check = send(slot, TdApi.GetMessage(chatId, tempId), 15_000L)) {
-                        is TdApi.Message -> if (check.sendingState is TdApi.MessageSendingStateFailed) {
-                            takeResult(slot, tempId)?.let { if (it is TdApi.Message) return it }
-                            throw TelegramError(0, "Send failed")
+                        is TdApi.Message -> {
+                            when (classifySendingState(check.sendingState != null, check.sendingState is TdApi.MessageSendingStateFailed)) {
+                                PollMessageDecision.SENT -> return check
+                                PollMessageDecision.FAILED -> {
+                                    takeResult(slot, tempId)?.let { if (it is TdApi.Message) return it }
+                                    val failedState = check.sendingState as? TdApi.MessageSendingStateFailed
+                                    val resolved = resolveSendError(
+                                        errorCode = failedState?.error?.code ?: 0,
+                                        errorMessage = failedState?.error?.message,
+                                        retryAfterSecDouble = failedState?.retryAfter ?: 0.0
+                                    )
+                                    Log.w(TAG, "Upload failed on poll (chat=$chatId, tempId=$tempId): ${resolved.code} ${resolved.message}")
+                                    throw TelegramError(resolved.code, resolved.message)
+                                }
+                                PollMessageDecision.PENDING -> {
+                                    val polledBytes = (check.content as? TdApi.MessageDocument)?.document?.document?.remote?.uploadedSize ?: 0L
+                                    if (polledBytes > lastBytes) {
+                                        lastBytes = polledBytes
+                                        lastChange = System.currentTimeMillis()
+                                        onProgress(polledBytes)
+                                    }
+                                }
+                            }
                         }
                         is TdApi.Error -> {
-                            // The temporary message is gone: either it was sent (update on its way) or removed.
-                            repeat(20) {
-                                takeResult(slot, tempId)?.let { result ->
-                                    if (result is TdApi.Message) return result
-                                    if (result is TdApi.Error) throw TelegramError(result.code, result.message)
+                            if (!isMessageDisappearedError(check.code, check.message)) {
+                                Log.w(TAG, "Transient GetMessage error during upload poll (chat=$chatId, tempId=$tempId): ${check.code} ${check.message}")
+                            } else {
+                                // The temporary message is gone: either it was sent (update on its way) or removed.
+                                repeat(20) {
+                                    takeResult(slot, tempId)?.let { result ->
+                                        if (result is TdApi.Message) return result
+                                        if (result is TdApi.Error) throw TelegramError(result.code, result.message)
+                                    }
+                                    delay(500L)
                                 }
-                                delay(500L)
+                                // The success update may have been missed: look for the sent message itself.
+                                findSentMessage(slot, chatId, caption)?.let { return it }
+                                // Unknown outcome: the caller checks the channel before trying again.
+                                throw TelegramError(0, "Message disappeared while sending")
                             }
-                            // The success update may have been missed: look for the sent message itself.
-                            findSentMessage(slot, chatId, caption)?.let { return it }
-                            // Unknown outcome: the caller checks the channel before trying again.
-                            throw TelegramError(0, "Message disappeared while sending")
                         }
                         else -> Unit
                     }

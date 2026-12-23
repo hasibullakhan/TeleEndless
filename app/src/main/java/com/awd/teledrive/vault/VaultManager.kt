@@ -369,7 +369,7 @@ class VaultManager @Inject constructor(
             telegramClient.slotUpdates.collect { slotUpdate ->
                 val auth = (slotUpdate.update as? TdApi.UpdateAuthorizationState)?.authorizationState
                 if (auth is TdApi.AuthorizationStateReady) {
-                    resumeVaultMoveJobs(slotUpdate.slotId)
+                    scope.launch { resumeVaultMoveJobs(slotUpdate.slotId) }
                 }
             }
         }
@@ -1569,7 +1569,16 @@ class VaultManager @Inject constructor(
         if (uris.isEmpty()) return
         val baseKeys = session.currentKeys()?.let { VaultKeys(it.vaultKey.copyOf()) } ?: return
         val slot = slot()
-        val batch = PendingUploadBatch(uris.toList(), folderId, slot, baseKeys)
+        val picked = uris.toList()
+        picked.forEach { uri ->
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        val batch = PendingUploadBatch(picked, folderId, slot, baseKeys)
         synchronized(uploadBatchLock) {
             pendingUploadBatches.addLast(batch)
             if (prepareUploadJob?.isActive == true) return
@@ -1886,7 +1895,10 @@ class VaultManager @Inject constructor(
         } catch (e: CancellationException) {
             setTransfer(id) { it.copy(phase = TransferPhase.CANCELLED) }
         } catch (e: Exception) {
-            Log.w(TAG, "upload failed: ${e.message}")
+            val detail = (e as? GalleryTelegram.TelegramError)
+                ?.let { "code=${it.code} msg=${it.message}" }
+                ?: "${e.javaClass.simpleName}: ${e.message}"
+            Log.w(TAG, "upload failed (${info.name}): $detail", e)
             setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
         } finally {
             job.keys?.wipe()

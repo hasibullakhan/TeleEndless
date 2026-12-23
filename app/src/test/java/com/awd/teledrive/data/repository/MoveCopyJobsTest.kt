@@ -254,15 +254,22 @@ class MoveCopyJobsTest {
 
     @Test
     fun terminalErrorsAndAttemptCapPreventInfiniteRetryLoops() {
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(403, "Forbidden"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(404, "Not Found"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "Message not found"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "Message can't be edited"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_NOT_FOUND"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "MESSAGE_ID_INVALID"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_WRITE_FORBIDDEN"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_FORWARDS_RESTRICTED"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "MESSAGE_COPY_FORBIDDEN"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "MEDIA_EMPTY"))
+        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "PROTECTED_CONTENT"))
         assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(400, "FILE_REFERENCE_EXPIRED"))
         assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(429, "Too Many Requests: retry after 10"))
         assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(502, "Bad Gateway"))
 
+        assertEquals(3, MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS)
         assertFalse(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS - 1))
         assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS))
         assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS + 2))
@@ -351,42 +358,75 @@ class MoveCopyJobsTest {
             )
         )
 
-        // Initial launch from persisted legacy/fresh state sets count=1, progress=0
+        // Initial resume from persisted legacy/fresh state sets count=1, total=1, progress=0
         val launch1 = MoveCopyQueuePlanner.evaluateResumeLaunch(baseJob)
         assertTrue(launch1 is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch)
         val after1 = (launch1 as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
         assertEquals(1, after1.resumeLaunchCount)
+        assertEquals(1, after1.totalResumeCount)
         assertEquals(0, after1.lastLaunchProgressCount)
         assertFalse(after1.pausedDueToCrash)
 
-        // Second launch with no progress still allowed (count = MAX_CONSECUTIVE_CRASH_RESUMES)
+        // Second resume with no progress still allowed (count = MAX_CONSECUTIVE_CRASH_RESUMES)
         val launch2 = MoveCopyQueuePlanner.evaluateResumeLaunch(after1)
         assertTrue(launch2 is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch)
         val after2 = (launch2 as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
         assertEquals(MoveCopyQueuePlanner.MAX_CONSECUTIVE_CRASH_RESUMES, after2.resumeLaunchCount)
+        assertEquals(2, after2.totalResumeCount)
         assertFalse(after2.pausedDueToCrash)
 
-        // Progress advances -> counter resets cleanly to 1
-        val progressed = after2.copy(
-            items = listOf(
-                sampleItem(sourceMessageId = 1L, state = MoveCopyItemState.COPIED_AWAITING_DELETE),
-                sampleItem(sourceMessageId = 2L, state = MoveCopyItemState.PENDING)
-            )
-        )
-        val resetLaunch = MoveCopyQueuePlanner.evaluateResumeLaunch(progressed)
-        assertTrue(resetLaunch is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch)
-        val afterReset = (resetLaunch as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
-        assertEquals(1, afterReset.resumeLaunchCount)
-        assertEquals(1, afterReset.lastLaunchProgressCount)
-
-        // Repeated stalls with no further progress abort auto-resume safely
-        val stall2 = (MoveCopyQueuePlanner.evaluateResumeLaunch(afterReset) as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
-        val abort = MoveCopyQueuePlanner.evaluateResumeLaunch(stall2)
-        assertTrue(abort is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop)
-        assertTrue((abort as MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop).updatedJob.pausedDueToCrash)
+        // Third consecutive launch with zero progress aborts immediately
+        val abortZeroProgress = MoveCopyQueuePlanner.evaluateResumeLaunch(after2)
+        assertTrue(abortZeroProgress is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop)
+        assertTrue((abortZeroProgress as MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop).updatedJob.pausedDueToCrash)
 
         // Already paused jobs remain aborted
-        assertTrue(MoveCopyQueuePlanner.evaluateResumeLaunch(abort.updatedJob) is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop)
+        assertTrue(MoveCopyQueuePlanner.evaluateResumeLaunch(abortZeroProgress.updatedJob) is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop)
+    }
+
+    @Test
+    fun crashLoopCircuitBreakerAbortsRepeatedPartialProgressCrashes() {
+        fun jobWithDone(doneCount: Int, base: MoveCopyJob): MoveCopyJob = base.copy(
+            items = (1..10).map { i ->
+                sampleItem(
+                    sourceMessageId = i.toLong(),
+                    state = if (i <= doneCount) MoveCopyItemState.DONE else MoveCopyItemState.PENDING
+                )
+            }
+        )
+
+        var job = MoveCopyJob(
+            jobId = "mc_partial_loop",
+            slot = "default",
+            isCopy = false,
+            destChatId = 200L,
+            destVirtualId = "0",
+            destLabel = "Channel",
+            createdAt = 1000L,
+            items = (1..10).map { sampleItem(sourceMessageId = it.toLong(), state = MoveCopyItemState.PENDING) },
+            resumeLaunchCount = 1,
+            totalResumeCount = 0,
+            lastLaunchProgressCount = 0
+        )
+
+        // Even if every reopen transfers a few files before crashing, auto-resume MUST cap at MAX_TOTAL_AUTO_RESUMES
+        for (resumeIdx in 1..MoveCopyQueuePlanner.MAX_TOTAL_AUTO_RESUMES) {
+            job = jobWithDone(resumeIdx * 2, job)
+            val decision = MoveCopyQueuePlanner.evaluateResumeLaunch(job)
+            assertTrue("Resume #$resumeIdx should launch", decision is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch)
+            job = (decision as MoveCopyQueuePlanner.ResumeLaunchDecision.Launch).updatedJob
+            assertEquals(resumeIdx, job.totalResumeCount)
+            assertEquals(1, job.resumeLaunchCount)
+            assertFalse(job.pausedDueToCrash)
+        }
+
+        // Next crash recovery after partial progress MUST pause cleanly instead of looping forever
+        job = jobWithDone(8, job)
+        val aborted = MoveCopyQueuePlanner.evaluateResumeLaunch(job)
+        assertTrue(aborted is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop)
+        val paused = (aborted as MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop).updatedJob
+        assertTrue(paused.pausedDueToCrash)
+        assertEquals(MoveCopyQueuePlanner.MAX_TOTAL_AUTO_RESUMES + 1, paused.totalResumeCount)
     }
 
     @Test
@@ -403,6 +443,7 @@ class MoveCopyJobsTest {
             val loaded = store.load("mc_legacy")
             assertNotNull(loaded)
             assertEquals(0, loaded!!.resumeLaunchCount)
+            assertEquals(0, loaded.totalResumeCount)
             assertEquals(-1, loaded.lastLaunchProgressCount)
             assertFalse(loaded.pausedDueToCrash)
             assertFalse(loaded.items.single().isStarred)

@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -49,19 +50,21 @@ class TelegramClient @Inject constructor() {
     private val _slotUpdates = MutableSharedFlow<SlotTdUpdate>(extraBufferCapacity = 2000)
     val slotUpdates = _slotUpdates.asSharedFlow()
 
+    private val _slotFileUpdates = MutableSharedFlow<Pair<String, TdApi.UpdateFile>>(
+        extraBufferCapacity = 4096,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
     val fileUpdates = updates.filterIsInstance<TdApi.UpdateFile>()
-    /** File progress/completion updates from ALL live account slots (never dropped on account switch). */
-    val allSlotFileUpdates: kotlinx.coroutines.flow.Flow<Pair<String, TdApi.UpdateFile>> = kotlinx.coroutines.flow.flow {
-        slotUpdates.collect { slotUpdate ->
-            val fileUpdate = slotUpdate.update as? TdApi.UpdateFile
-            if (fileUpdate != null) emit(slotUpdate.slotId to fileUpdate)
-        }
-    }
+    /** File progress/completion updates from ALL live account slots (never suspends the shared update pump). */
+    val allSlotFileUpdates: kotlinx.coroutines.flow.Flow<Pair<String, TdApi.UpdateFile>> =
+        _slotFileUpdates.asSharedFlow()
 
     /**
-     * TDLib's callback only queues an update here; one pump delivers them in order. A slow collector
-     * now delays updates instead of losing them (tryEmit on a full buffer used to drop them, e.g. a
-     * "send succeeded", and the upload then looked stuck).
+     * TDLib's callback only queues an update here; one pump delivers them in order. Critical
+     * non-file updates (send succeeded/failed, auth, connection) suspend rather than drop, while
+     * high-volume [TdApi.UpdateFile] progress packets use non-blocking dispatch so a slow transfer
+     * collector can never deadlock the pump and starve Gallery/Vault/Drive uploads.
      */
     private class Queued(val slot: String, val update: TdApi.Object, val active: Boolean)
     private val inbox = Channel<Queued>(Channel.UNLIMITED)
@@ -73,8 +76,14 @@ class TelegramClient @Inject constructor() {
         scope.launch {
             for (item in inbox) {
                 try {
-                    _slotUpdates.emit(SlotTdUpdate(item.slot, item.update))
-                    if (item.active) _updates.emit(item.update)
+                    if (item.update is TdApi.UpdateFile) {
+                        _slotFileUpdates.tryEmit(item.slot to item.update)
+                        _slotUpdates.tryEmit(SlotTdUpdate(item.slot, item.update))
+                        if (item.active) _updates.tryEmit(item.update)
+                    } else {
+                        _slotUpdates.emit(SlotTdUpdate(item.slot, item.update))
+                        if (item.active) _updates.emit(item.update)
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
