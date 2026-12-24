@@ -670,17 +670,17 @@ class AuthRepository @Inject constructor(
         } catch (_: Exception) {}
     }
 
-    fun removeAccount(slotId: String) {
+    fun removeAccount(slotId: String, onFinished: (() -> Unit)? = null) {
         val clean = slotId.ifBlank { "default" }
-        if (!removingSlots.add(clean)) return // already being removed
+        if (!removingSlots.add(clean)) {
+            onFinished?.let { cb -> scope.launch(Dispatchers.Main) { cb() } }
+            return // already being removed
+        }
         val remaining = _savedAccounts.value.filter { it.slotId != clean }
         saveAccountsToPrefs(remaining)
 
         val wasActive = _activeSlotId.value == clean
         val nextAccount = if (wasActive) remaining.firstOrNull() else null
-        // Removing the last account on "default" reuses that same slot for the next sign-in. Its new
-        // client may only start once the old one has logged out and its files are gone (before, the
-        // late logout answer deleted the new sign-in's session and settings).
         val reuseSameSlot = wasActive && nextAccount == null && clean == "default"
 
         if (wasActive) {
@@ -692,27 +692,16 @@ class AuthRepository @Inject constructor(
         }
 
         scope.launch {
-            // 1. Log out on Telegram's side (ends the session there). Never wait for ever: offline,
-            //    the local data is removed all the same.
-            val closed = kotlinx.coroutines.CompletableDeferred<Unit>()
-            val watcher = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                telegramClient.slotUpdates.collect { u ->
-                    if (u.slotId == clean && (u.update as? TdApi.UpdateAuthorizationState)?.authorizationState is TdApi.AuthorizationStateClosed) {
-                        closed.complete(Unit)
-                    }
-                }
-            }
-            val loggedOut = kotlinx.coroutines.CompletableDeferred<Unit>()
-            telegramClient.sendToSlot(clean, TdApi.LogOut()) { loggedOut.complete(Unit) }
-            kotlinx.coroutines.withTimeoutOrNull(LOGOUT_WAIT_MS) {
-                loggedOut.await()
-                closed.await()
-            }
-            watcher.cancel()
-
-            // 2. Delete this account's data exactly once, with no client allowed on the slot meanwhile.
+            // 1. Log out on Telegram's side and await AuthorizationStateClosed under the per-slot
+            //    Mutex so native teardown finishes before storage cleanup or Activity restart (F-01).
             telegramClient.blockSlot(clean)
             try {
+                telegramClient.closeSlotAndAwaitClosed(
+                    slotId = clean,
+                    sendLogOut = true,
+                    timeoutMs = LOGOUT_WAIT_MS
+                )
+                // 2. Delete this account's data exactly once, with no client allowed on the slot meanwhile.
                 cleanupSlotStorage(clean)
             } finally {
                 telegramClient.unblockSlot(clean)
@@ -722,6 +711,9 @@ class AuthRepository @Inject constructor(
             // 3. Only now may the next sign-in start on the same slot.
             if (reuseSameSlot && _activeSlotId.value == "default" && _savedAccounts.value.none { it.slotId == "default" }) {
                 kotlinx.coroutines.withContext(Dispatchers.Main) { startEmptyDefaultClient() }
+            }
+            if (onFinished != null) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) { onFinished() }
             }
         }
     }
@@ -984,8 +976,8 @@ class AuthRepository @Inject constructor(
         _authError.value = if (message.isNullOrEmpty()) null else message
     }
 
-    fun logout() {
+    fun logout(onFinished: (() -> Unit)? = null) {
         _authError.value = null
-        removeAccount(_activeSlotId.value)
+        removeAccount(_activeSlotId.value, onFinished)
     }
 }

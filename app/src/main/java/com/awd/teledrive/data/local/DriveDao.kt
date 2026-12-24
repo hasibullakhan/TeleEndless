@@ -163,10 +163,10 @@ interface DriveDao {
     @Query("UPDATE drive_items SET isStarred = :isStarred WHERE id = :id AND parentChatId = :parentChatId")
     suspend fun updateStarred(id: Long, parentChatId: Long, isStarred: Boolean)
 
-    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE id = :id AND (parentChatId = :parentChatId OR parentChatId = 0)")
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE id = :id AND (parentChatId = :parentChatId OR (:parentChatId >= 0 AND parentChatId = 0))")
     suspend fun updateTrashState(id: Long, parentChatId: Long, isTrashed: Boolean, trashedAt: Long?)
 
-    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE splitGroupId = :splitGroupId AND (parentChatId = :parentChatId OR parentChatId = 0)")
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE splitGroupId = :splitGroupId AND (parentChatId = :parentChatId OR (:parentChatId >= 0 AND parentChatId = 0))")
     suspend fun updateTrashStateBySplitGroup(splitGroupId: String, parentChatId: Long, isTrashed: Boolean, trashedAt: Long?)
 
     @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE virtualId = :virtualId")
@@ -178,10 +178,10 @@ interface DriveDao {
     @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE parentChatId = :chatId AND id != :chatId")
     suspend fun updateTrashStateByChat(chatId: Long, isTrashed: Boolean, trashedAt: Long?)
 
-    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE id IN (:ids) AND (parentChatId = :chatId OR parentChatId = 0)")
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE id IN (:ids) AND (parentChatId = :chatId OR (:chatId >= 0 AND parentChatId = 0))")
     suspend fun updateTrashStateByIdsInChat(chatId: Long, ids: List<Long>, isTrashed: Boolean, trashedAt: Long?)
 
-    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE splitGroupId IN (:splitGroups) AND (parentChatId = :chatId OR parentChatId = 0)")
+    @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE splitGroupId IN (:splitGroups) AND (parentChatId = :chatId OR (:chatId >= 0 AND parentChatId = 0))")
     suspend fun updateTrashStateBySplitGroupsInChat(chatId: Long, splitGroups: List<String>, isTrashed: Boolean, trashedAt: Long?)
 
     @Query("UPDATE drive_items SET isTrashed = :isTrashed, trashedAt = :trashedAt WHERE virtualId IN (:virtualIds)")
@@ -331,6 +331,21 @@ interface DriveDao {
 
     @Query("SELECT * FROM drive_items WHERE isFolder = 1 AND isVirtual = 1")
     suspend fun getAllVirtualFoldersSync(): List<DriveItemEntity>
+
+    @Query("SELECT * FROM drive_items WHERE isFolder = 1")
+    suspend fun getAllFoldersIncludingTrashedSync(): List<DriveItemEntity>
+
+    @Query("SELECT * FROM drive_items WHERE isFolder = 0 AND parentChatId = :chatId")
+    suspend fun getFilesByChatSync(chatId: Long): List<DriveItemEntity>
+
+    @Query("SELECT * FROM drive_items WHERE isFolder = 0 AND virtualParentId IN (:virtualParentIds)")
+    suspend fun getFilesByVirtualParentsSync(virtualParentIds: List<String>): List<DriveItemEntity>
+
+    @Query("SELECT * FROM drive_items WHERE isFolder = 0 AND splitGroupId IN (:splitGroupIds) AND parentChatId = :chatId")
+    suspend fun getSplitPartsByGroupsInChatSync(chatId: Long, splitGroupIds: List<String>): List<DriveItemEntity>
+
+    @Query("UPDATE drive_items SET virtualParentId = :newParentId WHERE virtualId = :virtualId AND isFolder = 1")
+    suspend fun updateVirtualFolderParent(virtualId: String, newParentId: String)
 
     @Query("DELETE FROM drive_items WHERE isFolder = 1 AND isVirtual = 1")
     suspend fun deleteAllVirtualFolders()

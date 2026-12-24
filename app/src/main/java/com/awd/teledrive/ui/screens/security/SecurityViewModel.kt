@@ -18,7 +18,8 @@ import javax.inject.Inject
 class SecurityViewModel @Inject constructor(
     private val masterPasswordService: MasterPasswordService,
     private val secureSettings: SecureSettings,
-    private val secureSessionManager: SecureSessionManager
+    private val secureSessionManager: SecureSessionManager,
+    private val sharpPreviewManager: com.awd.teledrive.data.repository.SharpPreviewManager
 ) : ViewModel() {
 
     private val _isAppLockEnabled = MutableStateFlow(secureSettings.isAppLockEnabled())
@@ -77,6 +78,7 @@ class SecurityViewModel @Inject constructor(
         if (_isAppLockEnabled.value && now - since >= _lockDelayMs.value) {
             _isLocked.value = true
             secureSessionManager.clearSession()
+            sharpPreviewManager.purgeEncryptedPreviews()
         }
     }
 
@@ -87,6 +89,7 @@ class SecurityViewModel @Inject constructor(
 
     fun lockSecureMode() {
         secureSessionManager.clearSession()
+        sharpPreviewManager.purgeEncryptedPreviews()
     }
 
 }

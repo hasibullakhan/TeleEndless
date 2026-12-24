@@ -503,6 +503,12 @@ class MainActivity : AppCompatActivity() {
         try { workerManager.cancelRemovedFolderSyncWork() } catch (_: Exception) {}
         // Keeps the cache inside its limit by itself (oldest go first, no popup).
         try { cacheJanitor.start() } catch (_: Exception) {}
+        // E-01: Purge any leftover decrypted preview temp files (prev_dec_*) or legacy plaintext .e.jpg on cold start.
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                com.awd.teledrive.data.repository.PreviewImages.purgeEncryptedArtifacts(applicationContext)
+            }
+        }
 
         lifecycle.addObserver(
             LifecycleEventObserver { _, event ->

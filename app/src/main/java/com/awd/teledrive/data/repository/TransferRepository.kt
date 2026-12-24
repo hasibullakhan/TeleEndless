@@ -125,7 +125,11 @@ class TransferRepository @Inject constructor(
         val waitingForNetwork: Boolean = false,
         val waitingFloodSec: Int = 0,
         val waitingTelegramPacing: Boolean = false,
-        val startedAtMs: Long = System.currentTimeMillis()
+        val startedAtMs: Long = System.currentTimeMillis(),
+        val currentFileName: String = "",
+        val skippedCount: Int = 0,
+        val itemsPerSec: Float = 0f,
+        val etaSeconds: Int = -1
     ) {
         val progressFraction: Float
             get() = if (total > 0) (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
@@ -135,7 +139,9 @@ class TransferRepository @Inject constructor(
         val opId: String,
         val kind: BackgroundOpKind,
         val completed: Int,
-        val skipped: Int = 0
+        val skipped: Int = 0,
+        val destLabel: String = "",
+        val skipReasons: Map<String, Int> = emptyMap()
     )
 
     private val _backgroundOps = MutableStateFlow<Map<String, BackgroundOpProgress>>(emptyMap())

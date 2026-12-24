@@ -173,8 +173,12 @@ class SettingsViewModel @Inject constructor(
         _currentLanguage.value = languageCode
     }
 
-    fun logout() {
-        authRepository.logout()
+    fun logout(onFinished: (() -> Unit)? = null) {
+        authRepository.logout(onFinished)
+    }
+
+    fun exportDiagnosticsFile(): java.io.File {
+        return com.awd.teledrive.core.CrashLog.exportDiagnosticsFile(context)
     }
 
     fun saveApiCredentials(apiId: Int, apiHash: String) {

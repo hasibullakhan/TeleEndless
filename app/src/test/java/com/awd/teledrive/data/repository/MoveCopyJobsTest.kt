@@ -453,10 +453,11 @@ class MoveCopyJobsTest {
     }
 
     @Test
-    fun crossChatWorkerCountSerializesChannelDestinationsAndKeepsSavedMessagesParallel() {
+    fun crossChatWorkerCountBoundsChannelDestinationsAndKeepsSavedMessagesParallel() {
         assertEquals(0, MoveCopyQueuePlanner.crossChatWorkerCount(0, destIsChannel = false))
         assertEquals(0, MoveCopyQueuePlanner.crossChatWorkerCount(0, destIsChannel = true))
-        assertEquals(1, MoveCopyQueuePlanner.crossChatWorkerCount(50, destIsChannel = true))
+        assertEquals(1, MoveCopyQueuePlanner.crossChatWorkerCount(1, destIsChannel = true))
+        assertEquals(2, MoveCopyQueuePlanner.crossChatWorkerCount(50, destIsChannel = true))
         assertEquals(1, MoveCopyQueuePlanner.crossChatWorkerCount(1, destIsChannel = false))
         assertEquals(3, MoveCopyQueuePlanner.crossChatWorkerCount(3, destIsChannel = false))
         assertEquals(4, MoveCopyQueuePlanner.crossChatWorkerCount(50, destIsChannel = false))

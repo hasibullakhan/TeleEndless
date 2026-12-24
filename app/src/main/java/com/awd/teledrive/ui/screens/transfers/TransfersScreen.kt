@@ -14,18 +14,22 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,13 +53,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.awd.teledrive.R
 import com.awd.teledrive.data.model.TransferInfo
+import com.awd.teledrive.data.repository.MoveCopyJob
 import com.awd.teledrive.data.repository.TransferRepository
 import com.awd.teledrive.ui.theme.TeledriveTheme
 import kotlin.math.log10
@@ -67,13 +75,21 @@ fun TransfersScreen(
     viewModel: TransfersViewModel = hiltViewModel()
 ) {
     val transfers by viewModel.transfers.collectAsState()
+    val pausedMoves by viewModel.pausedMoves.collectAsState()
+    val activeBackgroundOps by viewModel.activeBackgroundOps.collectAsState()
 
     TransfersContent(
         transfers = transfers.values.toList(),
+        pausedMoves = pausedMoves,
+        activeBackgroundOps = activeBackgroundOps,
         onBack = onBack,
         onCancelTransfer = viewModel::cancelTransfer,
         onRemoveTransfer = viewModel::removeTransfer,
-        onClearCompleted = viewModel::clearCompleted
+        onClearCompleted = viewModel::clearCompleted,
+        onResumePausedJob = viewModel::resumePausedJob,
+        onDiscardPausedJob = viewModel::discardPausedJob,
+        onDismissPausedJob = viewModel::dismissPausedJob,
+        onCancelBackgroundOp = viewModel::cancelBackgroundOp
     )
 }
 
@@ -81,10 +97,16 @@ fun TransfersScreen(
 @Composable
 fun TransfersContent(
     transfers: List<TransferInfo>,
+    pausedMoves: List<MoveCopyJob> = emptyList(),
+    activeBackgroundOps: List<TransferRepository.BackgroundOpProgress> = emptyList(),
     onBack: () -> Unit,
     onCancelTransfer: (String) -> Unit,
     onRemoveTransfer: (String) -> Unit,
-    onClearCompleted: () -> Unit
+    onClearCompleted: () -> Unit,
+    onResumePausedJob: (String) -> Unit = {},
+    onDiscardPausedJob: (String) -> Unit = {},
+    onDismissPausedJob: (String) -> Unit = {},
+    onCancelBackgroundOp: (String) -> Unit = {}
 ) {
     var filter by rememberSaveable { mutableStateOf(TransferFilter.ALL) }
     val visibleTransfers = remember(transfers, filter) {
@@ -95,18 +117,23 @@ fun TransfersContent(
         }
     }
     val hasFinished = remember(transfers) { transfers.any { it.isFinished() } }
+    val showJobCards = filter == TransferFilter.ALL && (pausedMoves.isNotEmpty() || activeBackgroundOps.isNotEmpty())
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.transfers), style = MaterialTheme.typography.headlineSmall) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("transfers_back_button")) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.transfer_go_back))
                     }
                 },
                 actions = {
-                    IconButton(onClick = onClearCompleted, enabled = hasFinished) {
+                    IconButton(
+                        onClick = onClearCompleted,
+                        enabled = hasFinished,
+                        modifier = Modifier.testTag("transfers_clear_finished_button")
+                    ) {
                         Icon(Icons.Default.DeleteSweep, contentDescription = stringResource(R.string.transfer_clear_finished))
                     }
                 }
@@ -127,7 +154,7 @@ fun TransfersContent(
                 }
             }
 
-            if (visibleTransfers.isEmpty()) {
+            if (visibleTransfers.isEmpty() && !showJobCards) {
                 Column(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -153,6 +180,24 @@ fun TransfersContent(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (showJobCards) {
+                        items(pausedMoves, key = { "paused_${it.jobId}" }, contentType = { "paused_job" }) { job ->
+                            PausedMoveCopyRecoveryCard(
+                                job = job,
+                                onResume = { onResumePausedJob(job.jobId) },
+                                onDiscard = { onDiscardPausedJob(job.jobId) },
+                                onDismiss = { onDismissPausedJob(job.jobId) },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
+                        items(activeBackgroundOps, key = { "bg_${it.opId}" }, contentType = { "bg_op" }) { op ->
+                            ActiveMoveCopyJobCard(
+                                op = op,
+                                onCancel = { onCancelBackgroundOp(op.opId) },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
+                    }
                     items(visibleTransfers, key = { it.remoteUniqueId }, contentType = { "transfer" }) { transfer ->
                         TransferCard(
                             transfer = transfer,
@@ -162,6 +207,195 @@ fun TransfersContent(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PausedMoveCopyRecoveryCard(
+    job: MoveCopyJob,
+    onResume: () -> Unit,
+    onDiscard: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val verb = if (job.isCopy) "Copy paused" else "Move paused"
+    val progress = if (job.totalCount > 0) {
+        (job.completedCount.toFloat() / job.totalCount.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val reasonText = job.pauseReason.ifBlank {
+        "Interrupted before completion. Already-copied files are safe at the destination."
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("paused_job_card_${job.jobId}"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.PauseCircleOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiary
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "$verb · ${job.destLabel}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                    Text(
+                        text = "${job.doneCount} done · ${job.remainingCount} remaining" +
+                            if (job.skippedCount > 0) " · ${job.skippedCount} skipped" else "",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("paused_job_dismiss_${job.jobId}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Dismiss paused job card",
+                        tint = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = reasonText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.9f)
+            )
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, bottom = 12.dp)
+                    .clip(RoundedCornerShape(50))
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                OutlinedButton(
+                    onClick = onDiscard,
+                    modifier = Modifier.testTag("paused_job_discard_${job.jobId}")
+                ) {
+                    Text("Discard")
+                }
+                Button(
+                    onClick = onResume,
+                    modifier = Modifier.testTag("paused_job_resume_${job.jobId}")
+                ) {
+                    Text("Resume")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveMoveCopyJobCard(
+    op: TransferRepository.BackgroundOpProgress,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isCopy = op.kind == TransferRepository.BackgroundOpKind.COPY
+    val pct = (op.progressFraction * 100f).toInt().coerceIn(0, 100)
+    val statusLine = buildString {
+        append(if (isCopy) "Copying" else "Moving")
+        append(" ${op.completed}/${op.total} ($pct%)")
+        if (op.itemsPerSec >= 0.05f) {
+            append(String.format(java.util.Locale.US, " · %.1f/s", op.itemsPerSec))
+        }
+        if (op.etaSeconds > 0) {
+            val m = op.etaSeconds / 60
+            val s = op.etaSeconds % 60
+            append(if (m > 0) " · ETA ${m}m ${s}s" else " · ETA ${s}s")
+        }
+        if (op.skippedCount > 0) {
+            append(" · ${op.skippedCount} skipped")
+        }
+    }
+    val detailLine = when {
+        op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
+        op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
+        op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
+        op.currentFileName.isNotBlank() -> op.currentFileName
+        op.destLabel.isNotBlank() -> "To ${op.destLabel}"
+        else -> stringResource(R.string.bg_op_background_subtitle)
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("active_move_copy_card_${op.opId}"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f))
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(44.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isCopy) Icons.Default.ContentCopy else Icons.AutoMirrored.Filled.DriveFileMove,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = statusLine,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = detailLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                LinearProgressIndicator(
+                    progress = { op.progressFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .clip(RoundedCornerShape(50))
+                )
+            }
+            IconButton(
+                onClick = onCancel,
+                modifier = Modifier.testTag("active_move_copy_cancel_${op.opId}")
+            ) {
+                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel))
             }
         }
     }
@@ -267,7 +501,6 @@ private fun TransferCard(
                     Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel))
                 }
             } else {
-                // Allow individual removal for finished/failed tasks
                 IconButton(onClick = { onRemove(transfer.remoteUniqueId) }) {
                     Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.delete), tint = MaterialTheme.colorScheme.outline)
                 }
@@ -298,4 +531,3 @@ private fun formatSize(size: Long): String {
     val digitGroups = (log10(size.toDouble()) / log10(1000.0)).toInt().coerceIn(0, units.lastIndex)
     return String.format(java.util.Locale.getDefault(), "%.1f %s", size / 1000.0.pow(digitGroups.toDouble()), units[digitGroups])
 }
-

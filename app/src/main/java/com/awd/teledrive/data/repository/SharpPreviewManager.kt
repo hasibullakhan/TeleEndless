@@ -1,15 +1,17 @@
 package com.awd.teledrive.data.repository
 
 import android.content.Context
+import android.util.Base64
+import android.util.LruCache
 import com.awd.teledrive.core.utils.VideoPreviewRanges
 import com.awd.teledrive.data.remote.TelegramClient
+import com.awd.teledrive.data.secure.SecureSettings
 import com.awd.teledrive.domain.model.DriveItem
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -17,6 +19,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -27,16 +30,13 @@ import kotlin.coroutines.resume
 /**
  * Sharp grid previews for photos, videos and PDF files.
  *
- * Telegram keeps only a tiny thumbnail (at most 320 px, often 90 px) for files, so grids looked
- * blurry. For a file that is on screen (and the next ones in the open folder), this fetches what is
- * needed from Telegram, makes one small sharp picture (about 50-100 KB) in the app's cache folder
- * and deletes the download again:
- * - photos and PDF files: the file itself (PDF: the first page is drawn);
- * - videos: only the few MB that hold the first picture ([VideoPreviewRanges]), never the whole video;
- * - encrypted files: downloaded and decrypted once inside the app; the preview never leaves TeleNest.
- *
- * Several previews are made at the same time. A preview that failed (no network ...) is tried
- * again later. Files the user downloaded, opened or keeps offline are never deleted here.
+ * Security & multi-account guarantees (E-01):
+ * - Plaintext files cache `.jpg` previews under `cache/sharp_previews/`.
+ * - Encrypted `[ENC]` files NEVER write plaintext JPEG bytes to disk: previews are stored either
+ *   in a bounded RAM `LruCache` or encrypted on disk via AES-256-GCM (`*.eprev`), and purged on
+ *   startup, app lock, and permanent delete.
+ * - All TDLib requests (`GetMessage`, `GetFile`, `DownloadFile`, `CancelDownloadFile`, `DeleteFile`)
+ *   are routed strictly through the captured `downloadSlot` via `sendToSlot`.
  */
 @Singleton
 class SharpPreviewManager @Inject constructor(
@@ -46,6 +46,7 @@ class SharpPreviewManager @Inject constructor(
     private val driveKeyRing: com.awd.teledrive.data.secure.DriveKeyRing,
     private val secureSessionManager: com.awd.teledrive.data.secure.SecureSessionManager,
     private val masterPasswordService: com.awd.teledrive.data.secure.MasterPasswordService,
+    private val secureSettings: SecureSettings,
     private val settingsRepository: SettingsRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -57,12 +58,77 @@ class SharpPreviewManager @Inject constructor(
     @Volatile private var createdSinceTrim = 0
     @Volatile private var prefetchJob: Job? = null
 
+    /** Bounded RAM cache for decrypted `[ENC]` preview JPEG bytes (never touches disk in plaintext). */
+    private val encryptedRamCache = object : LruCache<String, ByteArray>(ENC_RAM_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
+    }
+
+    private val previewKeyLock = Any()
+    @Volatile private var cachedPreviewKey: ByteArray? = null
+
     init {
         scope.launch {
-            // Decrypted leftovers of an interrupted preview: never keep them.
-            File(context.cacheDir, "enc_preview_tmp").deleteRecursively()
+            // Wipe legacy plaintext `.e.jpg` files, enc_preview_tmp, and stale prev_dec_* on startup (E-01).
+            purgeLegacyPlaintextAndTemps()
             trimCache()
         }
+    }
+
+    private fun previewEncryptionKey(): ByteArray {
+        cachedPreviewKey?.let { return it }
+        synchronized(previewKeyLock) {
+            cachedPreviewKey?.let { return it }
+            val stored = secureSettings.getString(PREF_ENC_PREVIEW_KEY).orEmpty()
+            val decoded = if (stored.isNotBlank()) {
+                runCatching { Base64.decode(stored, Base64.NO_WRAP) }.getOrNull()?.takeIf { it.size == 32 }
+            } else null
+            val key = decoded ?: EncryptedPreviewCodec.generateKey().also { fresh ->
+                secureSettings.saveString(PREF_ENC_PREVIEW_KEY, Base64.encodeToString(fresh, Base64.NO_WRAP))
+            }
+            cachedPreviewKey = key
+            return key
+        }
+    }
+
+    /** Purges legacy plaintext `.e.jpg` files and temporary decrypted files on startup. */
+    private fun purgeLegacyPlaintextAndTemps() {
+        runCatching {
+            val sharpDir = File(context.cacheDir, CacheFiles.SHARP_DIR)
+            if (sharpDir.isDirectory) {
+                sharpDir.listFiles()?.forEach { f ->
+                    if (f.name.endsWith(".e.jpg") || f.name.endsWith(".e.jpg.tmp")) {
+                        f.delete()
+                    }
+                }
+            }
+            File(context.cacheDir, "enc_preview_tmp").deleteRecursively()
+            context.cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("prev_dec_")) f.delete()
+            }
+        }
+    }
+
+    /** Purges ALL encrypted preview data from RAM and disk (called on app lock and logout). */
+    fun purgeEncryptedPreviews() {
+        encryptedRamCache.evictAll()
+        PreviewImages.purgeEncryptedArtifacts(context)
+    }
+
+    /** Removes cached preview data for deleted files. */
+    fun deletePreviewsFor(remoteUniqueIds: Collection<String>) {
+        for (uid in remoteUniqueIds) {
+            if (uid.isNotBlank()) encryptedRamCache.remove(PreviewImages.keyOf(uid))
+        }
+        PreviewImages.deletePreviewsFor(context, remoteUniqueIds)
+    }
+
+    /** Encrypts and stores an upload-time preview for an `[ENC]` file without writing plaintext JPEG to disk. */
+    fun storeEncryptedUploadPreview(uniqueId: String, kind: PreviewImages.Kind, plainSource: File) {
+        val bytes = PreviewImages.encodeJpegBytes(kind, plainSource) ?: return
+        val key = PreviewImages.keyOf(uniqueId)
+        encryptedRamCache.put(key, bytes)
+        val target = PreviewImages.fileFor(context, uniqueId, encrypted = true)
+        EncryptedPreviewCodec.writeEncrypted(bytes, previewEncryptionKey(), target)
     }
 
     /** True for files that get a sharp preview. */
@@ -82,18 +148,40 @@ class SharpPreviewManager @Inject constructor(
         }
     }
 
-    /** The sharp copy if it already exists, without any network work. */
+    /**
+     * Plaintext file path for non-encrypted files ONLY. Always returns null for `[ENC]` files so
+     * no caller can ever receive a plaintext disk path for an encrypted preview.
+     */
     fun cachedPreview(file: DriveItem.File): String? {
-        if (!isEligible(file)) return null
+        if (file.isEncrypted || !isEligible(file)) return null
         val f = previewFile(file)
         return if (f.exists() && f.length() > 0) f.absolutePath else null
     }
 
     /**
-     * Returns the path of a sharp copy, creating it when needed. Cancelling the caller (the picture
-     * scrolled off screen) also cancels the download, so only wanted pictures use data.
+     * Coil-ready model if already cached (without network work):
+     * - Normal file: `String` path to `.jpg`
+     * - Encrypted `[ENC]` file: `ByteArray` decrypted in RAM (from RAM LRU cache only, so Main thread does zero disk crypto).
      */
-    suspend fun loadPreview(file: DriveItem.File): String? = load(file, prefetch = false)
+    fun cachedPreviewModel(file: DriveItem.File): Any? {
+        if (!isEligible(file)) return null
+        if (file.isEncrypted) {
+            return encryptedRamCache.get(keyOf(file))
+        }
+        return cachedPreview(file)
+    }
+
+    /** Returns the path of a sharp copy for non-encrypted files. */
+    suspend fun loadPreview(file: DriveItem.File): String? {
+        if (file.isEncrypted) return null
+        return loadModel(file, prefetch = false) as? String
+    }
+
+    /**
+     * Returns a Coil-ready preview model (`String` path for normal files, in-memory `ByteArray`
+     * for `[ENC]` files), creating it when needed.
+     */
+    suspend fun loadPreviewModel(file: DriveItem.File): Any? = loadModel(file, prefetch = false)
 
     /**
      * Makes previews for the first files of an opened folder in the background, so they are already
@@ -107,124 +195,136 @@ class SharpPreviewManager @Inject constructor(
         prefetchJob?.cancel()
         if (wanted.isEmpty()) return
         prefetchJob = scope.launch {
-            // Visible pictures go first: give them a moment to start.
             delay(400)
             wanted.forEach { file ->
-                launch { prefetchPermits.withPermit { load(file, prefetch = true) } }
+                launch { prefetchPermits.withPermit { loadModel(file, prefetch = true) } }
             }
         }
     }
 
-    private suspend fun load(file: DriveItem.File, prefetch: Boolean): String? = withContext(Dispatchers.IO) {
+    private suspend fun loadModel(file: DriveItem.File, prefetch: Boolean): Any? = withContext(Dispatchers.IO) {
         if (!isEligible(file)) return@withContext null
         val key = keyOf(file)
-        cachedPreview(file)?.let { return@withContext it }
+        readCachedModelIo(file)?.let { return@withContext it }
         if (System.currentTimeMillis() < (retryAfter[key] ?: 0L)) return@withContext null
 
-        // Another cell is already making this preview: wait for it instead of downloading twice.
         while (!inFlight.add(key)) {
             delay(200)
-            cachedPreview(file)?.let { return@withContext it }
+            readCachedModelIo(file)?.let { return@withContext it }
             if (System.currentTimeMillis() < (retryAfter[key] ?: 0L)) return@withContext null
         }
         try {
             permits.withPermit {
-                cachedPreview(file) ?: create(file, if (prefetch) PREFETCH_PRIORITY else VISIBLE_PRIORITY)
+                readCachedModelIo(file) ?: create(file, if (prefetch) PREFETCH_PRIORITY else VISIBLE_PRIORITY)
             }
         } finally {
             inFlight.remove(key)
         }
     }
 
+    private fun readCachedModelIo(file: DriveItem.File): Any? {
+        if (!file.isEncrypted) return cachedPreview(file)
+        val key = keyOf(file)
+        encryptedRamCache.get(key)?.let { return it }
+        val target = previewFile(file)
+        val decrypted = EncryptedPreviewCodec.readDecrypted(target, previewEncryptionKey())
+        if (decrypted != null) {
+            encryptedRamCache.put(key, decrypted)
+            return decrypted
+        }
+        return null
+    }
+
     private fun failLater(file: DriveItem.File, delayMs: Long) {
         retryAfter[keyOf(file)] = System.currentTimeMillis() + delayMs
     }
 
-    private suspend fun create(file: DriveItem.File, priority: Int): String? {
+    private suspend fun create(file: DriveItem.File, priority: Int): Any? {
         val target = previewFile(file)
         val kind = PreviewImages.kindOf(file.mimeType, file.name) ?: return null
+        // Capture owning slot ONCE and route ALL TDLib calls through it (E-01 multi-account safety).
+        val downloadSlot = telegramClient.activeSlotId.value.ifBlank { "default" }
 
-        // A complete copy already on the phone (opened before): use it, no network at all.
         val existingLocal = file.localPath?.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.exists() && it.length() >= file.size }
-        if (existingLocal != null && makeFrom(file, kind, existingLocal, target)) return finished(target)
+        if (existingLocal != null) {
+            makeFrom(file, kind, existingLocal, target)?.let { return finished(it) }
+        }
 
-        // TDLib file ids are only valid for one app run: a stored id can point at another file
-        // after a restart. Resolve the file again from its message and check its unique id.
-        val known = resolveCurrentFile(file) ?: run {
+        val known = resolveCurrentFile(downloadSlot, file) ?: run {
             failLater(file, RETRY_SHORT_MS)
             return null
         }
         val knownPath = known.local.path.takeIf { known.local.isDownloadingCompleted && it.isNotEmpty() }?.let { File(it) }?.takeIf { it.exists() }
         if (knownPath != null) {
-            // Already in Telegram's own cache (opened earlier): use it and leave it alone.
-            return if (makeFrom(file, kind, knownPath, target)) finished(target) else {
+            return makeFrom(file, kind, knownPath, target)?.let { finished(it) } ?: run {
                 failLater(file, RETRY_LONG_MS)
                 null
             }
         }
         if (known.local.isDownloadingActive) {
-            // The user is downloading or watching it right now: never interfere, try again later.
             failLater(file, RETRY_SHORT_MS)
             return null
         }
 
         val fileId = known.id
-        val downloadSlot = telegramClient.activeSlotId.value.ifBlank { "default" }
-        var ok = false
+        var produced: Any? = null
         var networkFailed = false
         try {
             val source: File? = if (kind == PreviewImages.Kind.VIDEO && !file.isEncrypted) {
-                downloadVideoStart(fileId, (known.size.takeIf { it > 0 } ?: known.expectedSize).takeIf { it > 0 } ?: file.size, priority)
+                downloadVideoStart(
+                    slot = downloadSlot,
+                    fileId = fileId,
+                    size = (known.size.takeIf { it > 0 } ?: known.expectedSize).takeIf { it > 0 } ?: file.size,
+                    priority = priority
+                )
             } else {
-                downloadWhole(fileId, priority)
+                downloadWhole(downloadSlot, fileId, priority)
             }
             if (source == null) {
                 networkFailed = true
             } else {
-                ok = makeFrom(file, kind, source, target)
+                produced = makeFrom(file, kind, source, target)
             }
         } finally {
-            // The file was fetched only for this preview: remove it again so it takes no space,
-            // unless the user opened, downloaded or kept this file meanwhile.
             withContext(NonCancellable) { releaseDownload(downloadSlot, fileId, file.remoteUniqueId) }
         }
-        if (!ok) {
+        if (produced == null) {
             failLater(file, if (networkFailed) RETRY_SHORT_MS else RETRY_LONG_MS)
             return null
         }
-        return finished(target)
+        return finished(produced)
     }
 
-    private fun finished(target: File): String {
+    private fun finished(model: Any): Any {
         if (++createdSinceTrim >= 40) {
             createdSinceTrim = 0
             scope.launch { trimCache() }
         }
-        return target.absolutePath
+        return model
     }
 
-    private suspend fun makeFrom(file: DriveItem.File, kind: PreviewImages.Kind, source: File, target: File): Boolean =
-        if (file.isEncrypted) writeEncryptedPreview(file, kind, source, target) else PreviewImages.write(kind, source, target)
+    private suspend fun makeFrom(file: DriveItem.File, kind: PreviewImages.Kind, source: File, target: File): Any? {
+        return if (file.isEncrypted) {
+            writeEncryptedPreview(file, kind, source, target)
+        } else {
+            if (PreviewImages.write(kind, source, target)) target.absolutePath else null
+        }
+    }
 
     private suspend fun releaseDownload(slot: String, fileId: Int, uniqueId: String) {
-        // The user opened or downloaded this file meanwhile (Drive, Gallery viewer): leave it.
         if (driveRepository.isUserRequestedFile(fileId) || UserRequestedFiles.contains(fileId)) return
         telegramClient.sendToSlot(slot, TdApi.CancelDownloadFile(fileId, false)) {}
         telegramClient.sendToSlot(slot, TdApi.DeleteFile(fileId)) {}
         driveRepository.forgetTemporaryDownload(uniqueId)
     }
 
-    /**
-     * The file of [file]'s message as TDLib knows it in this run, or null when the message is gone
-     * or holds another file. Falls back to the stored id only when its unique id still matches.
-     */
-    private suspend fun resolveCurrentFile(file: DriveItem.File): TdApi.File? {
-        val fromMessage = getMessage(file.parentChatId, file.id)?.let { documentOf(it, file.remoteUniqueId) }
+    private suspend fun resolveCurrentFile(slot: String, file: DriveItem.File): TdApi.File? {
+        val fromMessage = getMessage(slot, file.parentChatId, file.id)?.let { documentOf(it, file.remoteUniqueId) }
         if (fromMessage != null) {
             return fromMessage.takeIf { file.remoteUniqueId.isBlank() || it.remote.uniqueId == file.remoteUniqueId }
         }
         if (file.telegramFileId == 0) return null
-        return getFile(file.telegramFileId)?.takeIf { it.remote.uniqueId.isNotEmpty() && it.remote.uniqueId == file.remoteUniqueId }
+        return getFile(slot, file.telegramFileId)?.takeIf { it.remote.uniqueId.isNotEmpty() && it.remote.uniqueId == file.remoteUniqueId }
     }
 
     private fun documentOf(message: TdApi.Message, uniqueId: String): TdApi.File? = when (val c = message.content) {
@@ -236,38 +336,33 @@ class SharpPreviewManager @Inject constructor(
         else -> null
     }
 
-    private suspend fun getMessage(chatId: Long, messageId: Long): TdApi.Message? {
+    private suspend fun getMessage(slot: String, chatId: Long, messageId: Long): TdApi.Message? {
         if (chatId == 0L || messageId == 0L) return null
         return withTimeoutOrNull(ANSWER_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
-                telegramClient.send(TdApi.GetMessage(chatId, messageId)) { result ->
+                telegramClient.sendToSlot(slot, TdApi.GetMessage(chatId, messageId)) { result ->
                     if (cont.isActive) cont.resume(result as? TdApi.Message)
                 }
             }
         }
     }
 
-    private suspend fun getFile(fileId: Int): TdApi.File? = withTimeoutOrNull(ANSWER_TIMEOUT_MS) {
+    private suspend fun getFile(slot: String, fileId: Int): TdApi.File? = withTimeoutOrNull(ANSWER_TIMEOUT_MS) {
         suspendCancellableCoroutine { cont ->
-            telegramClient.send(TdApi.GetFile(fileId)) { result ->
+            telegramClient.sendToSlot(slot, TdApi.GetFile(fileId)) { result ->
                 if (cont.isActive) cont.resume(result as? TdApi.File)
             }
         }
     }
 
-    /** Downloads the whole file; null when it did not finish in time or failed. */
-    private suspend fun downloadWhole(fileId: Int, priority: Int): File? {
-        val done = downloadRange(fileId, 0L, 0L, priority, WHOLE_TIMEOUT_MS) ?: return null
+    private suspend fun downloadWhole(slot: String, fileId: Int, priority: Int): File? {
+        val done = downloadRange(slot, fileId, 0L, 0L, priority, WHOLE_TIMEOUT_MS) ?: return null
         return done.local.path.takeIf { done.local.isDownloadingCompleted && it.isNotEmpty() }?.let { File(it) }
     }
 
-    /**
-     * Downloads only the parts of a video that hold its first picture. Returns Telegram's partial
-     * file (the missing parts are empty), or the complete file for small videos.
-     */
-    private suspend fun downloadVideoStart(fileId: Int, size: Long, priority: Int): File? {
+    private suspend fun downloadVideoStart(slot: String, fileId: Int, size: Long, priority: Int): File? {
         val probeLen = minOf(size, VideoPreviewRanges.PROBE_BYTES)
-        val probe = downloadRange(fileId, 0L, probeLen, priority, RANGE_TIMEOUT_MS) ?: return null
+        val probe = downloadRange(slot, fileId, 0L, probeLen, priority, RANGE_TIMEOUT_MS) ?: return null
         val path = probe.local.path.takeIf { it.isNotEmpty() }?.let { File(it) } ?: return null
         if (probe.local.isDownloadingCompleted) return path
         val head = runCatching {
@@ -280,23 +375,19 @@ class SharpPreviewManager @Inject constructor(
         val ranges = VideoPreviewRanges.plan(head, size) ?: return null
         var last: TdApi.File = probe
         for (r in ranges) {
-            last = downloadRange(fileId, r.offset, r.length, priority, RANGE_TIMEOUT_MS) ?: return null
+            last = downloadRange(slot, fileId, r.offset, r.length, priority, RANGE_TIMEOUT_MS) ?: return null
             if (last.local.isDownloadingCompleted) break
         }
         return last.local.path.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.exists() }
     }
 
-    /**
-     * Asks Telegram for [length] bytes from [offset] (0 = to the end) and waits until they are
-     * there. Cancelling stops the transfer.
-     */
-    private suspend fun downloadRange(fileId: Int, offset: Long, length: Long, priority: Int, timeoutMs: Long): TdApi.File? {
-        telegramClient.send(TdApi.DownloadFile(fileId, priority, offset, length, false)) {}
+    private suspend fun downloadRange(slot: String, fileId: Int, offset: Long, length: Long, priority: Int, timeoutMs: Long): TdApi.File? {
+        telegramClient.sendToSlot(slot, TdApi.DownloadFile(fileId, priority, offset, length, false)) {}
         return withTimeoutOrNull(timeoutMs) {
             var result: TdApi.File? = null
             var stalled = 0
             while (result == null) {
-                val f = getFile(fileId)
+                val f = getFile(slot, fileId)
                 if (f != null) {
                     val covered = f.local.downloadOffset <= offset &&
                         (f.local.downloadOffset + f.local.downloadedPrefixSize) >= (offset + length)
@@ -306,10 +397,9 @@ class SharpPreviewManager @Inject constructor(
                         break
                     }
                     if (!f.local.isDownloadingActive) {
-                        // Stopped without the bytes (network, or a request that was replaced): ask again.
                         if (!f.local.canBeDownloaded) break
                         if (++stalled % 10 == 0) {
-                            telegramClient.send(TdApi.DownloadFile(fileId, priority, offset, length, false)) {}
+                            telegramClient.sendToSlot(slot, TdApi.DownloadFile(fileId, priority, offset, length, false)) {}
                         }
                     } else {
                         stalled = 0
@@ -322,11 +412,16 @@ class SharpPreviewManager @Inject constructor(
     }
 
     /**
-     * Decrypts an encrypted file into a private temp file (deleted right after), and makes the
-     * small preview from it. A file in a secure folder that was never encrypted (sent from another
-     * app) is read as it is.
+     * Decrypts an encrypted file into a private short-lived temp file (always deleted in `finally`),
+     * encodes the thumbnail bytes in RAM, caches them in RAM, and writes AES-256-GCM ciphertext
+     * (`*.eprev`) to disk — never plaintext JPEG bytes (E-01).
      */
-    private suspend fun writeEncryptedPreview(file: DriveItem.File, kind: PreviewImages.Kind, source: File, target: File): Boolean {
+    private suspend fun writeEncryptedPreview(
+        file: DriveItem.File,
+        kind: PreviewImages.Kind,
+        source: File,
+        target: File
+    ): ByteArray? {
         val tempDir = File(context.cacheDir, "enc_preview_tmp").apply { mkdirs() }
         val plain = File(tempDir, keyOf(file))
         try {
@@ -338,16 +433,18 @@ class SharpPreviewManager @Inject constructor(
                 true
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 false
             }
-            return PreviewImages.write(kind, if (decrypted) plain else source, target)
+            val jpegBytes = PreviewImages.encodeJpegBytes(kind, if (decrypted) plain else source) ?: return null
+            encryptedRamCache.put(keyOf(file), jpegBytes)
+            EncryptedPreviewCodec.writeEncrypted(jpegBytes, previewEncryptionKey(), target)
+            return jpegBytes
         } finally {
             plain.delete()
         }
     }
 
-    /** Keeps the newest previews up to the cap; the oldest are deleted first. */
     private fun trimCache() {
         try {
             val dir = PreviewImages.dir(context)
@@ -365,7 +462,6 @@ class SharpPreviewManager @Inject constructor(
         }
     }
 
-    /** About a third of the cache limit (60-300 MB): previews are what makes every grid look right. */
     private fun maxCacheBytes(): Long {
         val limit = settingsRepository.cacheSizeLimit.value
         if (limit <= 0L) return MAX_CACHE_BYTES
@@ -378,6 +474,8 @@ class SharpPreviewManager @Inject constructor(
 
     companion object {
         private const val TAG = "SharpPreview"
+        private const val PREF_ENC_PREVIEW_KEY = "enc_preview_cache_key_v1"
+        private const val ENC_RAM_CACHE_BYTES = 8 * 1024 * 1024 // 8 MB RAM cap
         private const val MAX_PARALLEL = 6
         private const val MAX_PREFETCH_PARALLEL = 2
         private const val MAX_PREFETCH = 36
@@ -389,9 +487,7 @@ class SharpPreviewManager @Inject constructor(
         private const val WHOLE_TIMEOUT_MS = 180_000L
         private const val RETRY_SHORT_MS = 20_000L
         private const val RETRY_LONG_MS = 10 * 60_000L
-        /** Photos and PDF files above this keep the normal thumbnail, so one grid never eats lots of data. */
         const val MAX_SOURCE_BYTES = 25L * 1024 * 1024
-        /** Encrypted files must be downloaded whole once to make a preview: keep that bounded. */
         const val MAX_ENCRYPTED_FILE_BYTES = 30L * 1024 * 1024
         const val MAX_ENCRYPTED_VIDEO_BYTES = 80L * 1024 * 1024
         private const val MIN_CACHE_BYTES = 60L * 1024 * 1024

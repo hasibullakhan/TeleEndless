@@ -118,10 +118,23 @@ class HomeViewModel @Inject constructor(
     private val _isSyncingMetadata = MutableStateFlow(false)
     val isSyncingMetadata = _isSyncingMetadata.asStateFlow()
 
+    private val _listReloadTrigger = MutableStateFlow(0)
+    private val _listLoadError = MutableStateFlow<String?>(null)
+    val listLoadError: StateFlow<String?> = _listLoadError.asStateFlow()
+    fun retryListLoad() {
+        _listLoadError.value = null
+        _listReloadTrigger.value = _listReloadTrigger.value + 1
+    }
+
     val pausedMoves = driveRepository.pausedMoves
     val splitNotices = driveRepository.splitNotices
+    val channelDeleteOffer = driveRepository.channelDeleteOffer
+    val backgroundOpCompletedEvents = transferRepository.backgroundOpCompletedEvents
     fun clearSplitNotices() = driveRepository.clearSplitNotices()
     fun decidePausedJob(id: String, resume: Boolean) = driveRepository.decidePausedJob(id, resume)
+    fun dismissPausedJobNotice(id: String) = driveRepository.dismissPausedJobNotice(id)
+    fun clearChannelDeleteOffer() = driveRepository.clearChannelDeleteOffer()
+    fun confirmDeleteMovedSourceChannel(channelChatId: Long) = driveRepository.confirmDeleteMovedSourceChannel(channelChatId)
 
     /** The whole account's cloud usage: Drive + Gallery + Vault. */
     val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.usage.map { it.totalBytes }
@@ -315,7 +328,8 @@ class HomeViewModel @Inject constructor(
             _sortOrder,
             _sortAscending,
             _filterType,
-            driveRepository.getSavedMessagesChatIdFlow()
+            driveRepository.getSavedMessagesChatIdFlow(),
+            _listReloadTrigger
         )
     ) { arr ->
         val section = arr[0] as HomeSection
@@ -421,20 +435,26 @@ class HomeViewModel @Inject constructor(
 
             val sorted = sortedFolders + sortedFiles
             val unique = sorted.distinctBy { it.uniqueKey }
-            com.awd.teledrive.core.CrashLog.record("items size=${unique.size} duplicates=${sorted.size - unique.size} section=$section")
+            if (_listLoadError.value != null) _listLoadError.value = null
             FolderContent(folderContentKey(section, folderId, virtualId), unique)
         }
     }.flatMapLatest { it }
         .retryWhen { error, attempt ->
             if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
-            android.util.Log.e("Home", "Drive list failed, resubscribing", error)
+            if (attempt >= com.awd.teledrive.data.repository.VerificationPolicy.FLOW_MAX_RETRIES.toLong()) {
+                android.util.Log.e("Home", "Drive list retries exhausted ($attempt)", error)
+                com.awd.teledrive.core.CrashLog.record("items failed exhausted ${error.javaClass.simpleName}")
+                return@retryWhen false
+            }
+            android.util.Log.e("Home", "Drive list failed (attempt ${attempt + 1}), resubscribing", error)
             com.awd.teledrive.core.CrashLog.record("items failed ${error.javaClass.simpleName}")
-            kotlinx.coroutines.delay((attempt + 1).coerceAtMost(10) * 500L)
+            kotlinx.coroutines.delay(com.awd.teledrive.data.repository.VerificationPolicy.flowRetryBackoffMs(attempt))
             true
         }
         .catch { error ->
             if (error !is Exception || error is kotlinx.coroutines.CancellationException) throw error
             android.util.Log.e("Home", "List mapping failed", error)
+            _listLoadError.value = "Could not load items (${error.javaClass.simpleName}). Tap Retry to reload."
         }
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)

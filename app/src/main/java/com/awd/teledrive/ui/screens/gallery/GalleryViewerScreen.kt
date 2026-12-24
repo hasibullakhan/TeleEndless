@@ -78,8 +78,8 @@ fun GalleryViewerScreen(
     MediaViewerScaffold(
         count = items.size,
         initialPage = startIndex,
-        keyOf = { items[it].key },
-        titleOf = { items[it].displayName },
+        keyOf = { items.getOrNull(it)?.key ?: "removed_$it" },
+        titleOf = { items.getOrNull(it)?.displayName.orEmpty() },
         onBack = onBack,
         actions = { page ->
             val item = items.getOrNull(page)
@@ -91,7 +91,8 @@ fun GalleryViewerScreen(
             ViewerAction(Icons.Outlined.Info, stringResource(R.string.viewer_info)) { infoItem = item }
         }
     ) { page, state ->
-        ViewerPage(item = items[page], state = state, viewModel = viewModel)
+        val item = items.getOrNull(page) ?: return@MediaViewerScaffold
+        ViewerPage(item = item, state = state, viewModel = viewModel)
     }
     RestoreDialog(restore, onDismiss = viewModel::dismissRestore)
     infoItem?.let { GalleryDetailsDialog(it, onDismiss = { infoItem = null }) }

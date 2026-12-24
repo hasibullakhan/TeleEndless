@@ -83,11 +83,11 @@ internal fun VaultMediaViewer(
         MediaViewerScaffold(
             count = files.size,
             initialPage = startIndex,
-            keyOf = { "v_${files[it].id}" },
-            titleOf = { files[it].name },
+            keyOf = { files.getOrNull(it)?.let { f -> "v_${f.id}" } ?: "removed_$it" },
+            titleOf = { files.getOrNull(it)?.name.orEmpty() },
             onBack = onClose
         ) { page, state ->
-            val file = files[page]
+            val file = files.getOrNull(page) ?: return@MediaViewerScaffold
             VaultViewerPage(
                 file = file,
                 state = state,

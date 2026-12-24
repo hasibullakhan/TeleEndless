@@ -279,31 +279,115 @@ fun HomeScreen(
 
     val paused by viewModel.pausedMoves.collectAsState()
     val splits by viewModel.splitNotices.collectAsState()
-    val stopped = paused.firstOrNull()
+    val channelDeleteOffer by viewModel.channelDeleteOffer.collectAsState()
+    val listLoadError by viewModel.listLoadError.collectAsState()
+    var completionSummaryDialog by remember { mutableStateOf<TransferRepository.BackgroundOpCompletion?>(null) }
+    val appContextForToasts = LocalContext.current.applicationContext
+
+    LaunchedEffect(viewModel) {
+        viewModel.backgroundOpCompletedEvents.collect { done ->
+            if (done.kind == TransferRepository.BackgroundOpKind.MOVE ||
+                done.kind == TransferRepository.BackgroundOpKind.COPY
+            ) {
+                if (done.skipped > 0) {
+                    completionSummaryDialog = done
+                } else if (done.completed > 0) {
+                    val summary = com.awd.teledrive.data.repository.MoveCopyEngine.formatCompletionSummary(
+                        isCopy = done.kind == TransferRepository.BackgroundOpKind.COPY,
+                        doneCount = done.completed,
+                        skippedCount = 0,
+                        skipReasons = emptyMap(),
+                        destLabel = done.destLabel
+                    )
+                    Toast.makeText(appContextForToasts, summary, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     if (splits.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = viewModel::clearSplitNotices,
-            title = { Text("Split files skipped (${splits.size})") },
+            title = { Text("Split files blocked (${splits.size})") },
             text = {
                 Column {
-                    Text("All parts stay at the source. Copying split files or moving them between chats is unsupported.")
+                    Text("These split files are missing parts and were not moved or copied so no data is lost. Source files remain untouched:")
                     LazyColumn(Modifier.heightIn(max = 280.dp)) {
                         items(splits) { name -> Text(name, Modifier.padding(vertical = 4.dp)) }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = viewModel::clearSplitNotices) { Text("OK") } }
-        )
-    } else if (stopped != null) {
-        AlertDialog(
-            onDismissRequest = {},
-            title = { Text(if (stopped.isCopy) "Copy paused" else "Move paused") },
-            text = { Text("Interrupted or chat unavailable. ${stopped.remainingCount} remaining for ${stopped.destLabel}. Resume at reduced speed or discard the remaining work. Existing copies will stay.") },
             confirmButton = {
-                TextButton(onClick = { viewModel.decidePausedJob(stopped.jobId, true) }) { Text("Resume") }
+                TextButton(
+                    onClick = viewModel::clearSplitNotices,
+                    modifier = Modifier.testTag("split_notice_ok_button")
+                ) { Text("OK") }
+            }
+        )
+    }
+
+    completionSummaryDialog?.let { summary ->
+        val isCopyOp = summary.kind == TransferRepository.BackgroundOpKind.COPY
+        val headline = com.awd.teledrive.data.repository.MoveCopyEngine.formatCompletionSummary(
+            isCopy = isCopyOp,
+            doneCount = summary.completed,
+            skippedCount = summary.skipped,
+            skipReasons = summary.skipReasons,
+            destLabel = summary.destLabel
+        )
+        AlertDialog(
+            onDismissRequest = { completionSummaryDialog = null },
+            title = { Text(if (isCopyOp) "Copy finished with skips" else "Move finished with skips") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(headline, style = MaterialTheme.typography.bodyMedium)
+                    if (summary.skipReasons.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        summary.skipReasons.forEach { (reason, count) ->
+                            Text(
+                                text = "• $count item(s): $reason",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Original skipped files remain safe at their source.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { completionSummaryDialog = null },
+                    modifier = Modifier.testTag("move_copy_summary_ok_button")
+                ) { Text("OK") }
+            }
+        )
+    }
+
+    channelDeleteOffer?.let { offer ->
+        AlertDialog(
+            onDismissRequest = viewModel::clearChannelDeleteOffer,
+            title = { Text("Delete empty source channel?") },
+            text = {
+                Text(
+                    "All ${offer.movedCount} item(s) were verified and moved out of \"${offer.channelName}\". " +
+                        "You can keep this Telegram channel or delete it now."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.confirmDeleteMovedSourceChannel(offer.channelChatId) },
+                    modifier = Modifier.testTag("confirm_delete_moved_channel_button")
+                ) { Text("Delete channel") }
             },
             dismissButton = {
-                TextButton(onClick = { viewModel.decidePausedJob(stopped.jobId, false) }) { Text("Discard") }
+                TextButton(
+                    onClick = viewModel::clearChannelDeleteOffer,
+                    modifier = Modifier.testTag("keep_moved_channel_button")
+                ) { Text("Keep channel") }
             }
         )
     }
@@ -316,6 +400,10 @@ fun HomeScreen(
         uploadBatchSummary = viewModel.uploadBatchSummary,
         downloadBatchSummary = viewModel.downloadBatchSummary,
         activeBackgroundOps = viewModel.activeBackgroundOps,
+        pausedMovesCount = paused.size,
+        onDismissPausedBanner = { paused.forEach { viewModel.dismissPausedJobNotice(it.jobId) } },
+        listLoadError = listLoadError,
+        onRetryListLoad = viewModel::retryListLoad,
         totalStorageUsed = totalStorageUsed,
         userProfile = userProfile,
         searchQuery = searchQuery,
@@ -402,6 +490,10 @@ fun HomeContent(
     uploadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     downloadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>>? = null,
+    pausedMovesCount: Int = 0,
+    onDismissPausedBanner: () -> Unit = {},
+    listLoadError: String? = null,
+    onRetryListLoad: () -> Unit = {},
     totalStorageUsed: Long,
     userProfile: TelegramUserProfile? = null,
     searchQuery: String,
@@ -1646,28 +1738,10 @@ fun HomeContent(
                 onCreateFolderForPicker(folderName, isVirtual, parentVfId, onResult)
             },
             onSelectDestination = { destination ->
-                val selectedFolders = targetFiles.filterIsInstance<DriveItem.Folder>()
-                val selectedFileObjects = targetFiles.filterIsInstance<DriveItem.File>()
-                if (selectedFileObjects.isNotEmpty()) {
-                    val appContext = context.applicationContext
-                    onMoveOrCopyItems(selectedFileObjects, destination, isCopyOperation) { count ->
-                        if (count > 0) {
-                            val msgRes = if (isCopyOperation) R.string.copied_items_toast else R.string.moved_items_toast
-                            Toast.makeText(
-                                appContext,
-                                appContext.getString(msgRes, count, destination.label),
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                }
-                if (!isCopyOperation && selectedFolders.isNotEmpty()) {
-                    val targetChat = if (destination.isRoot || destination.isVirtual) 0L else destination.targetChatId
-                    selectedFolders.forEach { sf ->
-                        if (!sf.isVirtual) {
-                            onMoveFolderContents(sf.telegramChatId, targetChat)
-                        }
-                    }
+                if (targetFiles.isNotEmpty()) {
+                    // Unified durable Copy/Move engine handles both files and folders (virtual + channel)
+                    // across every sector combination without losing virtual parents or deleting source channels.
+                    onMoveOrCopyItems(targetFiles, destination, isCopyOperation) { _ -> }
                 }
                 selectedItems = emptySet()
                 showMoveDialog = false
@@ -2679,6 +2753,84 @@ fun HomeContent(
                         onCancelAllUploads = onCancelAllUploads,
                         onCancelAllDownloads = onCancelAllDownloads
                     )
+                    if (pausedMovesCount > 0) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .testTag("home_paused_moves_banner")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = if (pausedMovesCount == 1) {
+                                        "1 paused copy/move job in Transfers"
+                                    } else {
+                                        "$pausedMovesCount paused copy/move jobs in Transfers"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = onNavigateToTransfers,
+                                    modifier = Modifier.testTag("home_paused_open_transfers_button")
+                                ) {
+                                    Text("Review")
+                                }
+                                IconButton(
+                                    onClick = onDismissPausedBanner,
+                                    modifier = Modifier.testTag("home_paused_dismiss_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss paused notice",
+                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (!listLoadError.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .testTag("home_list_error_banner")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = listLoadError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = onRetryListLoad,
+                                    modifier = Modifier.testTag("home_list_retry_button")
+                                ) {
+                                    Text("Retry")
+                                }
+                            }
+                        }
+                    }
                     HomeBackgroundOpsBanner(activeBackgroundOps, onCancelBackgroundOp)
 
                     // Contextual Section Banner for Trash, Recent, or Offline
@@ -3404,12 +3556,33 @@ private fun HomeBackgroundOpsBanner(
                     else ->
                         stringResource(R.string.bg_op_moving_banner_title, op.completed, op.total, pct)
                 }
-                val subtitle = when {
+                val speedEtaPart = buildString {
+                    if (op.itemsPerSec >= 0.05f) {
+                        append(String.format(java.util.Locale.US, "%.1f/s", op.itemsPerSec))
+                    }
+                    if (op.etaSeconds > 0) {
+                        if (isNotEmpty()) append(" · ")
+                        val m = op.etaSeconds / 60
+                        val s = op.etaSeconds % 60
+                        append(if (m > 0) "ETA ${m}m ${s}s" else "ETA ${s}s")
+                    }
+                    if (op.skippedCount > 0) {
+                        if (isNotEmpty()) append(" · ")
+                        append("${op.skippedCount} skipped")
+                    }
+                }
+                val baseSubtitle = when {
                     op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
                     op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
                     op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
+                    op.currentFileName.isNotBlank() -> op.currentFileName
                     op.destLabel.isNotBlank() -> stringResource(R.string.bg_op_to_folder_subtitle, op.destLabel)
                     else -> stringResource(R.string.bg_op_background_subtitle)
+                }
+                val subtitle = if (speedEtaPart.isNotEmpty() && !op.waitingForNetwork && op.waitingFloodSec <= 0) {
+                    "$baseSubtitle · $speedEtaPart"
+                } else {
+                    baseSubtitle
                 }
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.88f),

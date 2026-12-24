@@ -191,6 +191,21 @@ private class SwitchableDriveDao(
     override suspend fun getAllItemsSync(): List<DriveItemEntity> =
         currentDao().getAllItemsSync()
 
+    override suspend fun getAllFoldersIncludingTrashedSync(): List<DriveItemEntity> =
+        currentDao().getAllFoldersIncludingTrashedSync()
+
+    override suspend fun getFilesByChatSync(chatId: Long): List<DriveItemEntity> =
+        currentDao().getFilesByChatSync(chatId)
+
+    override suspend fun getFilesByVirtualParentsSync(virtualParentIds: List<String>): List<DriveItemEntity> =
+        currentDao().getFilesByVirtualParentsSync(virtualParentIds)
+
+    override suspend fun getSplitPartsByGroupsInChatSync(chatId: Long, splitGroupIds: List<String>): List<DriveItemEntity> =
+        currentDao().getSplitPartsByGroupsInChatSync(chatId, splitGroupIds)
+
+    override suspend fun updateVirtualFolderParent(virtualId: String, newParentId: String) =
+        currentDao().updateVirtualFolderParent(virtualId, newParentId)
+
     override suspend fun splitSiblings(groups: List<String>): List<DriveItemEntity> =
         currentDao().splitSiblings(groups)
 

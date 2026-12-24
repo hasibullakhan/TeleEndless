@@ -205,6 +205,13 @@ fun MediaViewerScaffold(
     val playback = rememberViewerPlayback()
     SystemBarsForViewer(chromeVisible)
 
+    // Clamp page when items shrink (e.g. deleting the last item while viewing it, A-01/A-08).
+    LaunchedEffect(count) {
+        if (count > 0 && pagerState.currentPage >= count) {
+            pagerState.scrollToPage(count - 1)
+        }
+    }
+
     // Swiped to another page: stop the video of the page that left.
     LaunchedEffect(pagerState.settledPage, count) {
         val active = playback.activeKey

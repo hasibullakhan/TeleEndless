@@ -1,6 +1,7 @@
 package com.awd.teledrive.data.remote
 
 import android.util.Log
+import com.awd.teledrive.core.CrashLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,14 +15,15 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.resume
 
 data class SlotTdUpdate(
     val slotId: String,
@@ -32,12 +34,12 @@ data class SlotTdUpdate(
 class TelegramClient @Inject constructor() {
     private val clientExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
         Log.e("TelegramClient", "Unhandled TelegramClient coroutine error: ${throwable.message}", throwable)
+        CrashLog.recordTdException("coroutine", throwable)
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + clientExceptionHandler)
     private val clients = ConcurrentHashMap<String, Client>()
-    private val recreatingSlots = ConcurrentHashMap.newKeySet<String>()
-    /** Slots whose old TDLib client is still closing: never spawn a competing client on the same td.binlog. */
-    private val closingSlots = ConcurrentHashMap.newKeySet<String>()
+    /** Per-slot Mutex + AuthorizationStateClosed waiter (F-01). */
+    private val lifecycleCoordinator = SlotLifecycleCoordinator()
     /** Slots whose files are being deleted (account removal): no new client may start on them until unblocked. */
     private val blockedSlots = ConcurrentHashMap.newKeySet<String>()
 
@@ -88,6 +90,7 @@ class TelegramClient @Inject constructor() {
                     throw e
                 } catch (e: Exception) {
                     Log.e("TelegramClient", "Update delivery failed", e)
+                    CrashLog.recordTdException(item.slot, e)
                 }
             }
         }
@@ -105,27 +108,40 @@ class TelegramClient @Inject constructor() {
                 Log.d("TelegramClient", "TDLib native library loaded successfully")
             } catch (e: UnsatisfiedLinkError) {
                 Log.e("TelegramClient", "Failed to load TDLib native library", e)
+                CrashLog.recordTdException("native_load", e)
             } catch (e: Exception) {
                 Log.e("TelegramClient", "Error loading TDLib native library", e)
+                CrashLog.recordTdException("native_load", e)
             }
         }
     }
 
     @Synchronized
     fun getOrCreateClient(slotId: String): Client? {
+        return getOrCreateClientInternal(slotId, allowDuringRecreate = false)
+    }
+
+    @Synchronized
+    private fun getOrCreateClientInternal(slotId: String, allowDuringRecreate: Boolean): Client? {
         ensureNativeLoaded()
         val cleanSlot = slotId.ifBlank { "default" }
         clients[cleanSlot]?.let { return it }
-        if (cleanSlot in blockedSlots || cleanSlot in closingSlots) {
+        if (cleanSlot in blockedSlots || (!allowDuringRecreate && lifecycleCoordinator.isClosingOrRecreating(cleanSlot))) {
             Log.w("TelegramClient", "Slot $cleanSlot is closing or being removed; no client is started for it now")
             return null
         }
         return try {
             val tdExceptionHandler = Client.ExceptionHandler { t ->
                 Log.e("TelegramClient", "Unhandled TDLib callback exception on slot $cleanSlot: ${t?.message}", t)
+                CrashLog.recordTdException(cleanSlot, t)
             }
             val newClient = Client.create(
                 { update ->
+                    // Unblock any lifecycle waiter immediately on AuthorizationStateClosed without
+                    // waiting for downstream coroutine collectors.
+                    if ((update as? TdApi.UpdateAuthorizationState)?.authorizationState is TdApi.AuthorizationStateClosed) {
+                        lifecycleCoordinator.onAuthorizationStateClosed(cleanSlot)
+                    }
                     inbox.trySend(Queued(cleanSlot, update, _activeSlotId.value == cleanSlot))
                 },
                 tdExceptionHandler,
@@ -135,6 +151,7 @@ class TelegramClient @Inject constructor() {
             newClient
         } catch (e: Exception) {
             Log.e("TelegramClient", "Error creating TDLib client for slot $cleanSlot", e)
+            CrashLog.recordTdException(cleanSlot, e)
             null
         }
     }
@@ -147,55 +164,99 @@ class TelegramClient @Inject constructor() {
 
     fun isRecreating(slotId: String): Boolean {
         val cleanSlot = slotId.ifBlank { "default" }
-        return recreatingSlots.contains(cleanSlot)
+        return lifecycleCoordinator.isRecreating(cleanSlot)
+    }
+
+    /**
+     * Closes the existing TDLib client on [slotId], awaits `AuthorizationStateClosed` under a
+     * per-slot Mutex, and only then opens the replacement client on the same directory (F-01).
+     */
+    suspend fun recreateSlotClientSuspend(slotId: String): Boolean {
+        val cleanSlot = slotId.ifBlank { "default" }
+        CrashLog.record("td_recreate start")
+        val observedClosed = lifecycleCoordinator.recreateSlot(
+            slotId = cleanSlot,
+            sendClose = {
+                val oldClient = synchronized(this@TelegramClient) { clients.remove(cleanSlot) }
+                if (oldClient == null) {
+                    false
+                } else {
+                    withTimeoutOrNull(2_000L) {
+                        suspendCancellableCoroutine<Unit> { cont ->
+                            try {
+                                oldClient.send(TdApi.Close()) {
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
+                            } catch (e: Exception) {
+                                Log.e("TelegramClient", "Error while closing old client on slot $cleanSlot", e)
+                                if (cont.isActive) cont.resume(Unit)
+                            }
+                        }
+                    }
+                    true
+                }
+            },
+            createClient = {
+                // Brief yield so OS file locks on td.binlog settle cleanly after AuthorizationStateClosed.
+                delay(50)
+                getOrCreateClientInternal(cleanSlot, allowDuringRecreate = true)
+            }
+        )
+        CrashLog.record("td_recreate done closed=$observedClosed")
+        return observedClosed
     }
 
     fun recreateSlotClient(slotId: String, onRecreated: (() -> Unit)? = null) {
         val cleanSlot = slotId.ifBlank { "default" }
-        if (!recreatingSlots.add(cleanSlot)) {
-            Log.d("TelegramClient", "Slot $cleanSlot is already undergoing recreation, queuing callback")
-            scope.launch {
-                var waitCount = 0
-                while (recreatingSlots.contains(cleanSlot) && waitCount < 10) {
-                    delay(100)
-                    waitCount++
-                }
-                withContext(Dispatchers.Main) {
-                    onRecreated?.invoke()
-                }
-            }
-            return
-        }
-
-        val oldClient = synchronized(this) {
-            closingSlots.add(cleanSlot)
-            clients.remove(cleanSlot)
-        }
-
         scope.launch(Dispatchers.IO) {
-            try {
-                if (oldClient != null) {
-                    val closedLatch = CountDownLatch(1)
-                    try {
-                        oldClient.send(TdApi.Close()) {
-                            closedLatch.countDown()
-                        }
-                        closedLatch.await(700, TimeUnit.MILLISECONDS)
-                    } catch (e: Exception) {
-                        Log.e("TelegramClient", "Error while closing old client on slot $cleanSlot", e)
-                    }
+            recreateSlotClientSuspend(cleanSlot)
+            if (onRecreated != null) {
+                withContext(Dispatchers.Main) {
+                    onRecreated.invoke()
                 }
-                // Give native OS file descriptors time to unlock td.binlog
-                delay(150)
-            } finally {
-                closingSlots.remove(cleanSlot)
-            }
-            getOrCreateClient(cleanSlot)
-            recreatingSlots.remove(cleanSlot)
-            withContext(Dispatchers.Main) {
-                onRecreated?.invoke()
             }
         }
+    }
+
+    /**
+     * Logs out (or closes) the TDLib client on [slotId] and suspends until `AuthorizationStateClosed`
+     * is received (bounded by [timeoutMs]) under the per-slot Mutex. Used before tearing down
+     * storage or restarting the Activity on logout (F-01).
+     */
+    suspend fun closeSlotAndAwaitClosed(
+        slotId: String,
+        sendLogOut: Boolean = false,
+        timeoutMs: Long = SlotLifecycleCoordinator.DEFAULT_CLOSE_TIMEOUT_MS
+    ): Boolean {
+        val cleanSlot = slotId.ifBlank { "default" }
+        CrashLog.record("td_close start logout=$sendLogOut")
+        val observed = lifecycleCoordinator.closeSlotAndAwait(
+            slotId = cleanSlot,
+            timeoutMs = timeoutMs,
+            sendCloseOrLogout = {
+                val oldClient = synchronized(this@TelegramClient) { clients.remove(cleanSlot) }
+                if (oldClient == null) {
+                    false
+                } else {
+                    withTimeoutOrNull(2_000L) {
+                        suspendCancellableCoroutine<Unit> { cont ->
+                            try {
+                                val req: TdApi.Function<out TdApi.Object> = if (sendLogOut) TdApi.LogOut() else TdApi.Close()
+                                oldClient.send(req) {
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
+                            } catch (e: Exception) {
+                                Log.e("TelegramClient", "Error while closing slot $cleanSlot", e)
+                                if (cont.isActive) cont.resume(Unit)
+                            }
+                        }
+                    }
+                    true
+                }
+            }
+        )
+        CrashLog.record("td_close done closed=$observed")
+        return observed
     }
 
     fun blockSlot(slotId: String) { blockedSlots.add(slotId.ifBlank { "default" }) }
@@ -204,11 +265,8 @@ class TelegramClient @Inject constructor() {
 
     fun removeSlotClient(slotId: String) {
         val cleanSlot = slotId.ifBlank { "default" }
-        val removed = clients.remove(cleanSlot)
-        if (removed != null) {
-            try {
-                removed.send(TdApi.Close()) {}
-            } catch (_: Exception) {}
+        scope.launch {
+            closeSlotAndAwaitClosed(cleanSlot, sendLogOut = false)
         }
     }
 
@@ -233,6 +291,7 @@ class TelegramClient @Inject constructor() {
                 currentClient.send(function, resultHandler)
             } catch (t: Throwable) {
                 Log.e("TelegramClient", "TDLib send failed for slot $slotId: ${t.message}", t)
+                CrashLog.recordTdException(slotId, t)
                 resultHandler.onResult(TdApi.Error(500, t.message ?: "TDLib send failed"))
             }
         } else {

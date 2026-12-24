@@ -230,8 +230,14 @@ fun PreviewPager(
         }
     }
 
-    val currentFile = previewFileAt(items, pagerState.currentPage) ?: return
-    if (showDeleteConfirm) {
+    LaunchedEffect(items.size) {
+        if (items.isNotEmpty() && pagerState.currentPage >= items.size) {
+            pagerState.scrollToPage(items.size - 1)
+        }
+    }
+
+    val currentFile = previewFileAt(items, pagerState.currentPage)
+    if (showDeleteConfirm && currentFile != null) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Move to Trash?") },
@@ -248,7 +254,7 @@ fun PreviewPager(
         )
     }
 
-    if (showMoveDialog) {
+    if (showMoveDialog && currentFile != null) {
         AlertDialog(
             onDismissRequest = { showMoveDialog = false },
             title = { Text(stringResource(R.string.move_to_folder)) },
@@ -443,7 +449,7 @@ fun PreviewPager(
         }
     }
 
-    if (showInfoDialog) {
+    if (showInfoDialog && currentFile != null) {
         AlertDialog(
             onDismissRequest = { showInfoDialog = false },
             title = { Text(stringResource(R.string.file_info)) },

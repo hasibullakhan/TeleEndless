@@ -91,21 +91,23 @@ class DriveReliabilityTest {
         assertEquals("upload", pending.remove(upload))
     }
 
-    @Test fun channelSourcesAlwaysUseReducedPacingAndWindow() {
+    @Test fun channelSourcesAlwaysUseChannelPacingAndResumedReducesConcurrency() {
         for (destination in listOf(false, true)) {
             val p = planner.profile(true, destination, false)
-            assertEquals(1, p.workers)
+            assertEquals(2, p.workers)
             assertEquals(10, p.batchSize)
             assertTrue(p.channelPacing)
-            assertEquals(114, (1..1137).chunked(p.window).size)
-            assertEquals(267, (1..2663).chunked(p.window).size)
-            assertEquals(5, planner.profile(true, destination, true).window)
+            assertEquals(20, p.window)
+            val resumed = planner.profile(true, destination, true)
+            assertEquals(1, resumed.workers)
+            assertEquals(8, resumed.batchSize)
+            assertEquals(16, resumed.window)
         }
-        assertEquals(1, planner.profile(false, true, false).workers)
+        assertEquals(2, planner.profile(false, true, false).workers)
     }
 
-    @Test fun albumAndProtectedChatsAvoidBatchForwardAndShortRepliesAreAmbiguous() {
-        assertFalse(planner.allowBatch(20, false))
+    @Test fun protectedChatsAvoidBatchForwardWhileAlbumsStayTogetherAndShortRepliesAreAmbiguous() {
+        assertTrue(planner.allowBatch(20, false))
         assertFalse(planner.allowBatch(0, true))
         assertTrue(planner.allowBatch(0, false))
         assertFalse(planner.alignedReply(10, 9))
@@ -123,11 +125,16 @@ class DriveReliabilityTest {
         val tags = " [VF:vf_3] [OTIME:1700000000000] [ENC]"
         val name = "a".repeat(1024 - tags.length - 1) + "📷".repeat(50)
         val original = SplitCaption.buildTargetCaption("", name, "vf_3", true, 1700000000000)
-        val fitted = planner.fitCaption(original, name)!!
-        assertEquals("a".repeat(1024 - tags.length - 1) + tags, fitted)
+        val fitted = planner.fitCaption(original, name)
+        assertTrue(fitted.length <= 1024)
+        assertTrue(fitted.contains("[VF:vf_3]"))
+        assertTrue(fitted.contains("[OTIME:1700000000000]"))
+        assertTrue(fitted.contains("[ENC]"))
+        assertFalse(Character.isHighSurrogate(fitted.last()))
         val exact = "b".repeat(1024)
         assertEquals(exact, planner.fitCaption(exact, exact))
-        assertNull(planner.fitCaption("x [VF:" + exact + "]", "x"))
+        val oversized = planner.fitCaption("x [VF:" + exact + "]", "x")
+        assertTrue(oversized.length <= 1024)
     }
 
     @Test fun restartAtCheckpointOnlyDeletesConfirmedSource() {
@@ -146,9 +153,11 @@ class DriveReliabilityTest {
                 planner.classifyItem(it, false, 100) == MoveCopyQueuePlanner.ResumeAction.DELETE_CONFIRMED_SOURCE
             }
             assertEquals(rows.take(10), deletes)
-            assertEquals(5, planner.profile(true, false, resume.totalResumeCount > 0).batchSize)
+            assertEquals(8, planner.profile(true, false, resume.totalResumeCount > 0).batchSize)
             assertEquals(MoveCopyQueuePlanner.ResumeAction.SKIP_UNSUPPORTED_SPLIT,
                 planner.classifyItem(item.copy(isSplit = true), false, -1))
+            assertEquals(MoveCopyQueuePlanner.ResumeAction.COPY_OR_MOVE_SPLIT,
+                planner.classifyItem(item.copy(isSplit = true, splitGroupId = "grp_1", totalParts = 3), false, -1))
         } finally {
             dir.deleteRecursively()
         }

@@ -38,7 +38,14 @@ data class MoveCopyJobItem(
     val sentAtMs: Long = 0L,
     val isSplit: Boolean = false,
     /** The source was starred: a cross-chat Move gives the new message the same star. */
-    val isStarred: Boolean = false
+    val isStarred: Boolean = false,
+    val mediaAlbumId: Long = 0L,
+    val splitGroupId: String? = null,
+    val totalParts: Int = 1,
+    /** Per-item virtual folder override (used when copying/moving a whole nested folder tree). */
+    val destVirtualId: String? = null,
+    val errorKind: MoveCopyErrorKind? = null,
+    val errorReason: String? = null
 )
 
 @Serializable
@@ -55,7 +62,12 @@ data class MoveCopyJob(
     val resumeLaunchCount: Int = 0,
     val totalResumeCount: Int = 0,
     val lastLaunchProgressCount: Int = -1,
-    val pausedDueToCrash: Boolean = false
+    val pausedDueToCrash: Boolean = false,
+    val status: MoveCopyJobStatus = MoveCopyJobStatus.RUNNING,
+    val pauseReason: String = "",
+    val sourceChannelToOfferDelete: Long? = null,
+    val sourceChannelName: String? = null,
+    val zeroProgressResumes: Int = 0
 ) {
     val totalCount: Int get() = items.size
     val doneCount: Int get() = items.count { it.state == MoveCopyItemState.DONE }
@@ -81,6 +93,20 @@ data class MoveCopyJob(
     val remainingCount: Int get() = totalCount - completedCount
     val isComplete: Boolean get() = items.all { it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.SKIPPED }
     val isSameChatMove: Boolean get() = !isCopy && items.isNotEmpty() && items.all { it.sourceChatId == destChatId }
+
+    fun effectiveDestVirtualIdFor(item: MoveCopyJobItem): String =
+        item.destVirtualId?.ifBlank { destVirtualId } ?: destVirtualId
+
+    fun skipReasonCounts(): Map<String, Int> {
+        val counts = LinkedHashMap<String, Int>()
+        for (item in items) {
+            if (item.state == MoveCopyItemState.SKIPPED) {
+                val reason = item.errorReason?.takeIf { it.isNotBlank() } ?: "Could not transfer"
+                counts[reason] = (counts[reason] ?: 0) + 1
+            }
+        }
+        return counts
+    }
 }
 
 /**
@@ -161,6 +187,7 @@ object MoveCopyQueuePlanner {
     enum class ResumeAction {
         SKIP_ALREADY_DONE,
         SKIP_UNSUPPORTED_SPLIT,
+        COPY_OR_MOVE_SPLIT,
         SYNC_CAPTION,
         DELETE_CONFIRMED_SOURCE,
         COPY_OR_MOVE
@@ -181,26 +208,23 @@ object MoveCopyQueuePlanner {
     data class TransferProfile(val batchSize: Int, val workers: Int, val window: Int, val channelPacing: Boolean)
 
     fun profile(sourceChannel: Boolean, destChannel: Boolean, resumed: Boolean): TransferProfile = when {
-        resumed && (sourceChannel || destChannel) -> TransferProfile(5, 1, 5, true)
-        sourceChannel -> TransferProfile(10, 1, 10, true)
-        else -> TransferProfile(forwardBatchSize(destChannel), crossChatWorkerCount(4, destChannel),
-            PREFETCH_WINDOW_SIZE, destChannel)
+        resumed && (sourceChannel || destChannel) -> TransferProfile(8, 1, 16, true)
+        sourceChannel -> TransferProfile(10, 2, 20, true)
+        destChannel -> TransferProfile(12, 2, 20, true)
+        else -> TransferProfile(SAVED_MESSAGES_FORWARD_BATCH_SIZE, 4, PREFETCH_WINDOW_SIZE, false)
     }
 
-    fun allowBatch(albumId: Long, protected: Boolean) = albumId == 0L && !protected
+    fun allowBatch(albumId: Long, protected: Boolean) = !protected
 
     fun alignedReply(expected: Int, returned: Int?) = expected > 0 && returned == expected
 
-    /** Only the user-visible filename may be shortened. Never split UTF-16 surrogate pairs. */
-    fun fitCaption(caption: String, fileName: String): String? {
-        if (caption.length <= 1024) return caption
-        val name = fileName.trimStart()
-        if (name.isBlank() || !caption.startsWith(name)) return null
-        val suffix = caption.substring(name.length)
-        var end = 1024 - suffix.length
-        if (end <= 0) return null
-        if (name[end - 1].isHighSurrogate()) end--
-        return if (end == 0) null else name.take(end) + suffix
+    /**
+     * Truncates only descriptive text/filename to fit Telegram's 1024 UTF-16 code unit caption
+     * limit while preserving `[TD_SPLIT|...]`, `[VF:...]`, `[OTIME:...]`, `[ENC]`, and `[EMPTY0]`
+     * markers and never splitting UTF-16 surrogate pairs.
+     */
+    fun fitCaption(caption: String, fileName: String): String {
+        return MoveCopyEngine.fitCaptionPreservingMarkers(caption, MoveCopyEngine.MAX_CAPTION_UTF16)
     }
 
     fun forwardBatchSize(destIsChannel: Boolean): Int =
@@ -280,19 +304,24 @@ object MoveCopyQueuePlanner {
         val index: Int,
         val sourceChatId: Long,
         val canBatchForward: Boolean,
-        val hasPendingSentAt: Boolean = false
+        val hasPendingSentAt: Boolean = false,
+        val mediaAlbumId: Long = 0L
     )
 
     sealed class CrossChatWorkUnit {
+        data class AlbumForward(val sourceChatId: Long, val mediaAlbumId: Long, val indices: List<Int>) : CrossChatWorkUnit()
         data class BatchForward(val sourceChatId: Long, val indices: List<Int>) : CrossChatWorkUnit()
         data class SingleItem(val index: Int) : CrossChatWorkUnit()
     }
 
     /**
-     * Groups consecutive cross-chat items that share [CrossChatBatchCandidate.sourceChatId],
-     * are eligible for fast forwarding ([CrossChatBatchCandidate.canBatchForward]), and do not
-     * require interrupted-send dedup ([CrossChatBatchCandidate.hasPendingSentAt]) into chunks of up
-     * to [maxBatchSize] for fast `ForwardMessages(sendCopy = true, removeCaption = false)` execution.
+     * Groups cross-chat items into album-preserving and batch-forwarding work units:
+     * 1. Album members sharing `(sourceChatId, mediaAlbumId != 0)` are ALWAYS grouped together
+     *    in one [CrossChatWorkUnit.AlbumForward] (chunked at Telegram's 10-item album cap) so
+     *    media albums are never torn apart across separate sends.
+     * 2. Consecutive non-album items sharing `sourceChatId` with `canBatchForward && !hasPendingSentAt`
+     *    are batched up to [maxBatchSize] into [CrossChatWorkUnit.BatchForward].
+     * 3. Remaining items execute via [CrossChatWorkUnit.SingleItem].
      */
     fun planCrossChatBatches(
         candidates: List<CrossChatBatchCandidate>,
@@ -314,7 +343,40 @@ object MoveCopyQueuePlanner {
             bufferChatId = 0L
         }
 
+        // Pre-group album members by (sourceChatId, mediaAlbumId) so members remain intact
+        // even if interleaved in the selection list.
+        val albumMembers = LinkedHashMap<Pair<Long, Long>, MutableList<CrossChatBatchCandidate>>()
+        for (c in candidates) {
+            if (c.mediaAlbumId != 0L && !c.hasPendingSentAt) {
+                albumMembers.getOrPut(c.sourceChatId to c.mediaAlbumId) { ArrayList() }.add(c)
+            }
+        }
+        val emittedAlbums = HashSet<Pair<Long, Long>>()
+
         for (candidate in candidates) {
+            if (candidate.mediaAlbumId != 0L && !candidate.hasPendingSentAt) {
+                val albumKey = candidate.sourceChatId to candidate.mediaAlbumId
+                val members = albumMembers[albumKey].orEmpty()
+                if (members.size >= 2) {
+                    if (emittedAlbums.add(albumKey)) {
+                        flushBuffer()
+                        members.chunked(MoveCopyEngine.TELEGRAM_MAX_ALBUM_SIZE).forEach { chunk ->
+                            if (chunk.size >= 2) {
+                                result.add(
+                                    CrossChatWorkUnit.AlbumForward(
+                                        sourceChatId = candidate.sourceChatId,
+                                        mediaAlbumId = candidate.mediaAlbumId,
+                                        indices = chunk.map { it.index }
+                                    )
+                                )
+                            } else {
+                                result.add(CrossChatWorkUnit.SingleItem(chunk.first().index))
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
             if (!candidate.canBatchForward || candidate.hasPendingSentAt || cap < 2) {
                 flushBuffer()
                 result.add(CrossChatWorkUnit.SingleItem(candidate.index))
@@ -344,36 +406,47 @@ object MoveCopyQueuePlanner {
      * - Also aborts earlier after [MAX_CONSECUTIVE_CRASH_RESUMES] launches with zero progress.
      */
     fun evaluateResumeLaunch(job: MoveCopyJob): ResumeLaunchDecision {
-        if (job.pausedDueToCrash) {
+        if (job.pausedDueToCrash || job.status == MoveCopyJobStatus.PAUSED_BY_USER || job.status == MoveCopyJobStatus.PAUSED_ERROR) {
             return ResumeLaunchDecision.AbortCrashLoop(job)
         }
+        val currentProgress = job.progressUnits
+        val madeProgress = job.lastLaunchProgressCount < 0 || currentProgress > job.lastLaunchProgressCount
+        val nextZeroProgress = if (madeProgress) 0 else job.zeroProgressResumes + 1
         val nextTotalResumes = job.totalResumeCount + 1
         if (nextTotalResumes > MAX_TOTAL_AUTO_RESUMES) {
             return ResumeLaunchDecision.AbortCrashLoop(
                 job.copy(
                     totalResumeCount = nextTotalResumes,
-                    pausedDueToCrash = true
+                    zeroProgressResumes = nextZeroProgress,
+                    pausedDueToCrash = true,
+                    status = MoveCopyJobStatus.PAUSED_ERROR,
+                    pauseReason = "Paused after $MAX_TOTAL_AUTO_RESUMES interrupted attempts (${job.doneCount}/${job.totalCount} done)."
                 )
             )
         }
-        val currentProgress = job.progressUnits
-        if (job.lastLaunchProgressCount < 0 || currentProgress > job.lastLaunchProgressCount) {
+        if (madeProgress) {
             return ResumeLaunchDecision.Launch(
                 job.copy(
                     resumeLaunchCount = 1,
                     totalResumeCount = nextTotalResumes,
+                    zeroProgressResumes = 0,
                     lastLaunchProgressCount = currentProgress,
-                    pausedDueToCrash = false
+                    pausedDueToCrash = false,
+                    status = MoveCopyJobStatus.RUNNING,
+                    pauseReason = ""
                 )
             )
         }
         val nextCount = job.resumeLaunchCount + 1
-        return if (nextCount > MAX_CONSECUTIVE_CRASH_RESUMES) {
+        return if (nextCount > MAX_CONSECUTIVE_CRASH_RESUMES || nextZeroProgress > MAX_CONSECUTIVE_CRASH_RESUMES) {
             ResumeLaunchDecision.AbortCrashLoop(
                 job.copy(
                     resumeLaunchCount = nextCount,
                     totalResumeCount = nextTotalResumes,
-                    pausedDueToCrash = true
+                    zeroProgressResumes = nextZeroProgress,
+                    pausedDueToCrash = true,
+                    status = MoveCopyJobStatus.PAUSED_ERROR,
+                    pauseReason = "Paused after repeated interruptions with no progress (${job.doneCount}/${job.totalCount} done)."
                 )
             )
         } else {
@@ -381,20 +454,56 @@ object MoveCopyQueuePlanner {
                 job.copy(
                     resumeLaunchCount = nextCount,
                     totalResumeCount = nextTotalResumes,
+                    zeroProgressResumes = nextZeroProgress,
                     lastLaunchProgressCount = currentProgress,
-                    pausedDueToCrash = false
+                    pausedDueToCrash = false,
+                    status = MoveCopyJobStatus.RUNNING,
+                    pauseReason = ""
                 )
             )
         }
     }
 
     /**
-     * Limits cross-chat sends into a Telegram channel folder to 1 worker at a time to avoid
-     * Telegram's strict channel rate-limits/duplicates while keeping Saved Messages parallel.
+     * Evaluates a user-initiated manual Resume from the Transfers recovery card.
+     * Prevents infinite manual/crash loops by remembering consecutive zero-progress resumes:
+     * if progress increased since last pause, resets zero-progress counter; otherwise allows one
+     * more careful retry up to [MAX_CONSECUTIVE_CRASH_RESUMES + 1] before refusing with a report.
+     */
+    fun evaluateManualResume(job: MoveCopyJob): ResumeLaunchDecision {
+        val currentProgress = job.progressUnits
+        val madeProgress = job.lastLaunchProgressCount < 0 || currentProgress > job.lastLaunchProgressCount
+        val nextZero = if (madeProgress) 0 else job.zeroProgressResumes + 1
+        if (nextZero > MAX_CONSECUTIVE_CRASH_RESUMES + 1) {
+            return ResumeLaunchDecision.AbortCrashLoop(
+                job.copy(
+                    zeroProgressResumes = nextZero,
+                    pausedDueToCrash = true,
+                    status = MoveCopyJobStatus.PAUSED_ERROR,
+                    pauseReason = "Stopped after $nextZero zero-progress attempts. Remaining items stay safe at the source."
+                )
+            )
+        }
+        return ResumeLaunchDecision.Launch(
+            job.copy(
+                pausedDueToCrash = false,
+                status = MoveCopyJobStatus.RUNNING,
+                pauseReason = "",
+                resumeLaunchCount = 1,
+                totalResumeCount = job.totalResumeCount.coerceAtMost(MAX_TOTAL_AUTO_RESUMES - 1),
+                zeroProgressResumes = nextZero,
+                lastLaunchProgressCount = currentProgress
+            )
+        )
+    }
+
+    /**
+     * Limits cross-chat sends into a Telegram channel folder conservatively while keeping Saved
+     * Messages parallel.
      */
     fun crossChatWorkerCount(itemCount: Int, destIsChannel: Boolean): Int {
         if (itemCount <= 0) return 0
-        return if (destIsChannel) 1 else minOf(4, itemCount)
+        return if (destIsChannel) minOf(2, itemCount) else minOf(4, itemCount)
     }
 
     enum class PacingProfile(
@@ -494,7 +603,11 @@ object MoveCopyQueuePlanner {
             return ResumeAction.SYNC_CAPTION
         }
         if (item.isSplit) {
-            return ResumeAction.SKIP_UNSUPPORTED_SPLIT
+            return if (!item.splitGroupId.isNullOrBlank()) {
+                ResumeAction.COPY_OR_MOVE_SPLIT
+            } else {
+                ResumeAction.SKIP_UNSUPPORTED_SPLIT
+            }
         }
         return ResumeAction.COPY_OR_MOVE
     }

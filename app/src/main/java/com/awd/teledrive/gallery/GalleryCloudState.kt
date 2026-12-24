@@ -169,39 +169,85 @@ class GalleryCloudState @Inject constructor(
             req.offset = 0
             req.limit = 100
             req.filter = TdApi.SearchMessagesFilterDocument()
-            // No answer: older state files may exist that were not seen, so nothing is assumed.
+            // Network/RPC failure: stay unverified.
             val res = telegram.send(slot, req) as? TdApi.FoundChatMessages ?: return false
-            res.messages.filter { isStateMessage(it) }.forEach { found[it.id] = it }
+            // Never inspect or fail on messages that are still sending (C-04).
+            res.messages.filter { it.sendingState == null && isStateMessage(it) }.forEach { found[it.id] = it }
             if (res.messages.isEmpty() || res.nextFromMessageId == 0L || res.nextFromMessageId == fromId) {
                 searchExhausted = true
                 break
             }
             fromId = res.nextFromMessageId
         }
-        if (!searchExhausted) {
-            Log.w(TAG, "state search truncated after 10 pages; leaving loaded=false")
-            return false
-        }
         // The newest messages too: the search index can lag behind a file that was just sent.
         val recent = telegram.send(slot, TdApi.GetChatHistory(chatId, 0, 0, 100, false)) as? TdApi.Messages ?: return false
-        recent.messages.filter { isStateMessage(it) }.forEach { found[it.id] = it }
+        recent.messages.filter { it.sendingState == null && isStateMessage(it) }.forEach { found[it.id] = it }
+
+        if (found.isEmpty()) {
+            if (!searchExhausted) {
+                Log.w(TAG, "state search truncated after 10 pages with 0 valid files; leaving loaded=false")
+                return false
+            }
+            synchronized(st) {
+                st.readMessageIds = emptySet()
+                st.loaded = true
+            }
+            persistLocal(slot, st)
+            return true
+        }
+
+        // Decode newest-first so a valid newest state file always verifies even when an older
+        // orphan file is corrupt/unreadable (C-04).
+        val orderedNewestFirst = found.values.sortedByDescending { it.id }
+        val decodedDocs = ArrayList<Pair<Long, GalleryStateDoc>>(orderedNewestFirst.size)
+        val corruptOrphanIds = HashSet<Long>()
+        var newestValidDecoded = false
+
+        for (msg in orderedNewestFirst) {
+            val doc = (msg.content as? TdApi.MessageDocument)?.document?.document ?: continue
+            val path = telegram.downloadFile(slot, doc.id, 16, 90_000L)
+            if (path == null) {
+                if (!newestValidDecoded) {
+                    // Network failure downloading the newest state file: stay unverified.
+                    return false
+                }
+                Log.w(TAG, "older state file ${msg.id} failed download; keeping it untouched and continuing with verified newest state")
+                continue
+            }
+            val parsed = runCatching { json.decodeFromString<GalleryStateDoc>(File(path).readText()) }.getOrNull()
+            if (parsed == null) {
+                if (!newestValidDecoded) {
+                    Log.w(TAG, "newest state file ${msg.id} unreadable; trying older state files")
+                    corruptOrphanIds += msg.id
+                } else {
+                    Log.w(TAG, "corrupt older state orphan ${msg.id} skipped; queued for cleanup after next confirmed write")
+                    corruptOrphanIds += msg.id
+                }
+                continue
+            }
+            newestValidDecoded = true
+            decodedDocs.add(msg.id to parsed)
+        }
+
+        if (!newestValidDecoded) {
+            Log.w(TAG, "no valid gallery state file could be decoded (corrupt=${corruptOrphanIds.size}); leaving loaded=false")
+            return false
+        }
+        if (!searchExhausted) {
+            Log.w(TAG, "state search reached 10-page cap, but newest valid state file decoded cleanly; proceeding verified")
+        }
 
         var merged = st.flow.value
         val read = HashSet<Long>()
-        for (msg in found.values.sortedBy { it.id }) {
-            val doc = (msg.content as TdApi.MessageDocument).document.document
-            // A state file that cannot be downloaded now: the cloud is not known completely.
-            val path = telegram.downloadFile(slot, doc.id, 16, 90_000L) ?: return false
-            val parsed = runCatching { json.decodeFromString<GalleryStateDoc>(File(path).readText()) }.getOrNull()
-            if (parsed == null) {
-                Log.w(TAG, "unreadable state file ${msg.id} left in place; leaving loaded=false")
-                return false
-            }
-            merged = ItemMarksLogic.mergeMaps(merged, parsed.marks)
-            read += msg.id
+        // Apply oldest-to-newest among decoded valid docs so ItemMarksLogic merge preserves recency.
+        for ((id, doc) in decodedDocs.asReversed()) {
+            merged = ItemMarksLogic.mergeMaps(merged, doc.marks)
+            read += id
         }
+        // Only delete confirmed corrupt orphans AFTER a new state file is confirmed written.
+        read.addAll(corruptOrphanIds)
+
         synchronized(st) {
-            // Changes made on this phone while reading stay (the merge keeps the later change).
             st.flow.value = ItemMarksLogic.compact(ItemMarksLogic.mergeMaps(st.flow.value, merged))
             st.readMessageIds = read
             st.loaded = true

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Lock
@@ -274,12 +275,27 @@ fun SettingsScreen(
         onNavigateToGalleryBackup = onNavigateToGalleryBackup,
         onBack = onBack,
         onLogout = {
-            viewModel.logout()
-            // Memberikan sedikit waktu bagi TDLib untuk mengirim request logout sebelum restart
-            val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            intent?.addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            (context as? android.app.Activity)?.finish()
+            viewModel.logout {
+                val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                intent?.addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                (context as? android.app.Activity)?.finish()
+            }
+        },
+        onExportDiagnostics = {
+            runCatching {
+                val file = viewModel.exportDiagnosticsFile()
+                val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, "TeleEndless Diagnostics v${uiState.versionName}")
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(android.content.Intent.createChooser(share, "Export diagnostics"))
+            }.onFailure {
+                Toast.makeText(context, "Could not export diagnostics", Toast.LENGTH_SHORT).show()
+            }
         },
         onNavigateToCacheDetails = onNavigateToCacheDetails,
         onNavigateToCloudAnalysis = onNavigateToCloudAnalysis,
@@ -314,6 +330,7 @@ fun SettingsContent(
     onNavigateToGalleryBackup: () -> Unit = {},
     onBack: () -> Unit,
     onLogout: () -> Unit,
+    onExportDiagnostics: () -> Unit = {},
     onNavigateToCacheDetails: () -> Unit,
     onNavigateToCloudAnalysis: () -> Unit,
     onNavigateToAbout: () -> Unit,
@@ -828,6 +845,13 @@ fun SettingsContent(
                     subtitle = stringResource(R.string.feedback_settings_desc),
                     accent = SettingsAccent.Pink,
                     onClick = onNavigateToFeedback
+                )
+                SettingsClickableRow(
+                    icon = Icons.Default.Share,
+                    title = "Export diagnostics",
+                    subtitle = "Save or share full crash & exit log (no private names)",
+                    accent = SettingsAccent.Teal,
+                    onClick = onExportDiagnostics
                 )
                 SettingsClickableRow(
                     icon = Icons.Default.Info,

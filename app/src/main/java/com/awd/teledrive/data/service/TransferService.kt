@@ -190,14 +190,24 @@ class TransferService : Service() {
         serviceScope.launch {
             transferRepository.backgroundOpCompletedEvents.collect { done ->
                 try {
-                    if (done.completed <= 0) return@collect
+                    if (done.completed <= 0 && done.skipped <= 0) return@collect
                     val summaryText = when (done.kind) {
                         TransferRepository.BackgroundOpKind.MOVE ->
-                            if (done.completed == 1) getString(R.string.bg_op_move_completed_single)
-                            else getString(R.string.bg_op_move_completed_count, done.completed)
+                            com.awd.teledrive.data.repository.MoveCopyEngine.formatCompletionSummary(
+                                isCopy = false,
+                                doneCount = done.completed,
+                                skippedCount = done.skipped,
+                                skipReasons = done.skipReasons,
+                                destLabel = done.destLabel
+                            )
                         TransferRepository.BackgroundOpKind.COPY ->
-                            if (done.completed == 1) getString(R.string.bg_op_copy_completed_single)
-                            else getString(R.string.bg_op_copy_completed_count, done.completed)
+                            com.awd.teledrive.data.repository.MoveCopyEngine.formatCompletionSummary(
+                                isCopy = true,
+                                doneCount = done.completed,
+                                skippedCount = done.skipped,
+                                skipReasons = done.skipReasons,
+                                destLabel = done.destLabel
+                            )
                         TransferRepository.BackgroundOpKind.VAULT_MOVE ->
                             if (done.completed == 1) getString(R.string.bg_op_vault_move_completed_single)
                             else getString(R.string.bg_op_vault_move_completed_count, done.completed)

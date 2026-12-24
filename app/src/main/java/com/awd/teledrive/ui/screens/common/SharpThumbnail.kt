@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.awd.teledrive.data.repository.SharpPreviewManager
 import com.awd.teledrive.domain.model.DriveItem
@@ -22,10 +23,10 @@ interface SharpPreviewEntryPoint {
 
 /**
  * Picture request for a grid or list cell. Starts with Telegram's small thumbnail and switches to
- * a sharp copy as soon as it is ready (see SharpPreviewManager). Encrypted photos/videos only get
- * the preview TeleNest made itself after decrypting them (Telegram has none of them).
+ * a sharp copy as soon as it is ready (see SharpPreviewManager).
  *
- * Coil sizes the decode to the cell itself, so a large cell is never filled with a tiny bitmap.
+ * For encrypted `[ENC]` files, the sharp preview is decoded from RAM/AES-GCM bytes and Coil disk
+ * caching is explicitly disabled so plaintext JPEG bytes never touch disk (E-01).
  */
 @Composable
 fun rememberThumbnailRequest(file: DriveItem.File?, cachePrefix: String): ImageRequest? {
@@ -34,38 +35,46 @@ fun rememberThumbnailRequest(file: DriveItem.File?, cachePrefix: String): ImageR
     val manager = remember { sharpPreviewManager(context) }
 
     val isImage = file.mimeType.startsWith("image/")
-    // An encrypted file's local copy is scrambled bytes: only the decrypted preview may be shown.
     val fullLocalImage = if (isImage && !file.isEncrypted) file.localPath?.takeIf { it.isNotEmpty() } else null
     val baseModel = if (file.isEncrypted) null
         else file.thumbnailPath?.takeIf { it.isNotEmpty() } ?: file.localPath?.takeIf { it.isNotEmpty() }
 
-    val sharp by produceState(
-        initialValue = remember(file.remoteUniqueId) { manager.cachedPreview(file) },
+    val sharp by produceState<Any?>(
+        initialValue = remember(file.remoteUniqueId, file.isEncrypted) { manager.cachedPreviewModel(file) },
         file.remoteUniqueId,
-        file.localPath
+        file.localPath,
+        file.isEncrypted
     ) {
         if (value == null && manager.isEligible(file)) {
-            // A failed try (no network yet, Telegram still starting) is repeated while the picture
-            // stays on screen, so it turns sharp as soon as the network allows.
             var tries = 0
             while (value == null && tries++ < 30) {
-                value = manager.loadPreview(file)
+                value = manager.loadPreviewModel(file)
                 if (value == null) kotlinx.coroutines.delay(if (tries < 4) 3_000L else 10_000L)
             }
         }
     }
 
-    val model = sharp ?: fullLocalImage ?: baseModel ?: return null
+    val model: Any = sharp ?: fullLocalImage ?: baseModel ?: return null
     val placeholderKey = baseModel?.takeIf { it != model }?.let { "${cachePrefix}_$it" }
-    return remember(model, placeholderKey) {
-        val key = "${cachePrefix}_$model"
-        ImageRequest.Builder(context)
-            .data(model)
-            .memoryCacheKey(key)
-            .diskCacheKey(key)
-            .apply { if (placeholderKey != null) placeholderMemoryCacheKey(placeholderKey) }
-            .crossfade(120)
-            .build()
+    return remember(model, placeholderKey, file.isEncrypted, file.remoteUniqueId) {
+        if (file.isEncrypted) {
+            val memKey = "enc_${cachePrefix}_${file.remoteUniqueId}"
+            ImageRequest.Builder(context)
+                .data(model)
+                .memoryCacheKey(memKey)
+                .diskCachePolicy(CachePolicy.DISABLED)
+                .crossfade(120)
+                .build()
+        } else {
+            val key = "${cachePrefix}_$model"
+            ImageRequest.Builder(context)
+                .data(model)
+                .memoryCacheKey(key)
+                .diskCacheKey(key)
+                .apply { if (placeholderKey != null) placeholderMemoryCacheKey(placeholderKey) }
+                .crossfade(120)
+                .build()
+        }
     }
 }
 

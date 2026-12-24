@@ -3,6 +3,21 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.0-beta.1 (2026-12-24)
+
+**BETA RELEASE — Update 1 of 3 (Owner Testing Only — Not for Stable Auto-Update)**
+- **Complete Google Drive-style Copy & Move redesign:**
+  - Removed the hard `OpenChat` pre-start gate and all whole-job `check()` aborts so a single problematic file never kills a transfer. Every file resolves cleanly as moved/copied or skipped with a plain-language reason (and originals stay safe at their source).
+  - Unified file and folder Copy/Move across all folder combinations (Saved Messages root ↔ virtual folders ↔ channel folders ↔ nested folders). Moving a channel folder now streams all pages without auto-deleting the source channel; after 100% verified completion, an explicit opt-in dialog offers to keep or delete the empty channel.
+  - Added adaptive per-chat pacing (for both source and destination chats) with exact Telegram FloodWait backoff while keeping Saved Messages → Saved Messages fast; album-preserving batch forwarding; marker-preserving 1024 UTF-16 caption fitting; atomic cross-chat split-file transfers with pre-start completeness checks; immediate incremental journal persistence; safe crash-resume verification (missing copies re-copy instead of deleting source); and live progress with current file, speed, ETA, and skipped count.
+  - Replaced the Home-blocking paused dialog with dismissible recovery cards in Transfers (Resume / Discard / Dismiss) plus zero-progress loop protection.
+- **P0 Reliability, Data Safety, Security & Diagnostics Fixes:**
+  - **Viewer & Delete crashes (A-01, A-08, A-02, A-03):** Guarded all 4 media viewers against list shrinkage during delete; fixed permanent deletion of channel folders with negative chat IDs and added creator permission checks with honest failure reporting; isolated non-Saved channel manifest keys and replaced full-table loads during Trash/Restore with targeted queries.
+  - **Cloud Manifest & Gallery Verification (C-01, C-02, C-04):** Preserved confirmed merge receipts across text and file manifest paths, protected active upload temp files from deletion, and prevented older corrupt manifests or 10-page search limits from deadlocking verification while still keeping network failures safely unverified.
+  - **Encrypted Preview Privacy (E-01):** Encrypted `[ENC]` thumbnails on disk with AES-256-GCM (`.eprev`), kept decoded previews in RAM only, purged encrypted caches on app lock/startup/delete, and disabled Coil disk caching for encrypted files.
+  - **Account Switch / Logout Safety & Diagnostics (F-01, G-01):** Serialized TDLib close/recreate per slot awaiting `AuthorizationStateClosed`; captured full `ApplicationExitInfo` (reason, PSS/RSS, ANR/native trace), TDLib callback exceptions, PII-scrubbed breadcrumbs, and added Settings → **Export diagnostics**.
+  - **v3.17.10 Regression Fixes:** Bounded Flow `retryWhen` retries with a Retry banner on Home, aligned manifest flush timeout, and cleaned up per-emission diagnostic churn.
+
 ## 3.17.10 (2026-12-24)
 
 - Home refresh now runs without the Drive verification banner. Settings → Drive state shows verification time, retry details and a manual retry button.
