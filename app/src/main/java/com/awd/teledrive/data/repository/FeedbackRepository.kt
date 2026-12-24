@@ -85,7 +85,7 @@ class FeedbackRepository @Inject constructor(
             val crash = com.awd.teledrive.core.CrashLog.read(context)
             val fullMessage = if (crash == null) message.take(5000) else {
                 val own = message.take(2000)
-                (own + "\n\n--- Last crash ---\n" + crash).take(5000)
+                (own + "\n\n--- Drive diagnostics ---\n" + crash).take(5000)
             }
             val body = buildJsonObject {
                 put("message", fullMessage)

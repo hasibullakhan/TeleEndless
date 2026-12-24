@@ -44,6 +44,9 @@ interface DriveDao {
     @Query("SELECT * FROM drive_items")
     suspend fun getAllItemsSync(): List<DriveItemEntity>
 
+    @Query("SELECT * FROM drive_items WHERE isFolder = 0 AND splitGroupId IN (:groups)")
+    suspend fun splitSiblings(groups: List<String>): List<DriveItemEntity>
+
     @Query("SELECT * FROM drive_items WHERE isStarred = 1 AND isTrashed = 0 ORDER BY isFolder DESC, createdAt DESC, id DESC")
     fun getStarredItems(): Flow<List<DriveItemEntity>>
 

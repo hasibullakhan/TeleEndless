@@ -28,7 +28,7 @@ import javax.inject.Inject
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val authRepository: AuthRepository,
-    private val driveRepository: DriveRepository,
+    internal val driveRepository: DriveRepository,
     private val settingsRepository: SettingsRepository,
     private val updateRepository: UpdateRepository,
     private val secureSettings: SecureSettings,

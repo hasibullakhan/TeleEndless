@@ -766,7 +766,7 @@ class TransferRepository @Inject constructor(
                     val extFromMime = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
                     val safeSafName = TransferUpdateMatcher.dedupeSafExtension(name, extFromMime)
                     requireNotNull(dir?.createFile(mime, safeSafName)?.uri)
-                } else {
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                         put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -774,6 +774,9 @@ class TransferRepository @Inject constructor(
                         put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
                     requireNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
+                } else {
+                    // API 24–28 without a custom directory used the legacy branch above.
+                    error("Downloads provider requires Android 10")
                 }
                 try {
                     requireNotNull(resolver.openOutputStream(uri)).use { output -> write(output) }

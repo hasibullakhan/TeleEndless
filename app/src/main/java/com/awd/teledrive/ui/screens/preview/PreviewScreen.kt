@@ -1,5 +1,6 @@
 package com.awd.teledrive.ui.screens.preview
 
+import com.awd.teledrive.data.repository.previewFileAt
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -132,13 +133,13 @@ fun PreviewScreen(
             CircularProgressIndicator()
         }
     } else {
-        val initialPage = remember { viewModel.getInitialIndex() }
+        val initialPage = remember { viewModel.getInitialIndex().coerceIn(items.indices) }
         val pagerState = rememberPagerState(initialPage = initialPage) { items.size }
 
         // Sync pager with items list to prevent jumping when list updates
         LaunchedEffect(items) {
             if (items.isNotEmpty()) {
-                val currentFileId = items.getOrNull(pagerState.currentPage)?.id
+                val currentFileId = previewFileAt(items, pagerState.currentPage)?.id
                 if (currentFileId != null) {
                     val newIndex = items.indexOfFirst { it.id == currentFileId }
                     if (newIndex != -1 && newIndex != pagerState.currentPage) {
@@ -168,6 +169,7 @@ fun PreviewScreen(
             onAutoDownload = viewModel::autoDownloadForPreview,
             onLoadFile = viewModel::downloadForPreview,
             onDeleteItem = { file ->
+                com.awd.teledrive.core.CrashLog.record("delete Preview pager size=${items.size} index=${pagerState.currentPage}")
                 viewModel.deleteItem(file)
                 onBack()
             },
@@ -215,23 +217,20 @@ fun PreviewPager(
 ) {
     val context = LocalContext.current
     
-    if (items.isEmpty() || pagerState.currentPage >= items.size) return
-    
-    val currentFile = items[pagerState.currentPage]
-
     var showInfoDialog by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember(previewFileAt(items, pagerState.currentPage)?.uniqueKey) { mutableStateOf(false) }
     var showMoveDialog by remember { mutableStateOf(false) }
 
     // Observe settledPage (not currentPage + !isScrollInProgress) so swiping to any page
     // reliably triggers auto-download and auto-decryption as soon as the swipe settles.
     LaunchedEffect(pagerState.settledPage, items.size) {
-        val settledFile = items.getOrNull(pagerState.settledPage)
+        val settledFile = previewFileAt(items, pagerState.settledPage)
         if (settledFile != null) {
             onAutoDownload(settledFile)
         }
     }
 
+    val currentFile = previewFileAt(items, pagerState.currentPage) ?: return
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
@@ -241,7 +240,6 @@ fun PreviewPager(
                 TextButton(onClick = {
                     onDeleteItem(currentFile)
                     showDeleteConfirm = false
-                    Toast.makeText(context, "Moved to Trash (kept for 30 days)", Toast.LENGTH_SHORT).show()
                 }) { Text("Move to Trash", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
@@ -297,11 +295,11 @@ fun PreviewPager(
         count = items.size,
         initialPage = pagerState.currentPage,
         pagerState = pagerState,
-        keyOf = { "d_${items[it].parentChatId}_${items[it].id}" },
-        titleOf = { items[it].name },
+        keyOf = { previewFileAt(items, it)?.uniqueKey ?: "removed_$it" },
+        titleOf = { previewFileAt(items, it)?.name.orEmpty() },
         onBack = onBack,
         actions = { page ->
-            val file = items[page.coerceIn(0, items.lastIndex)]
+            val file = previewFileAt(items, page) ?: return@MediaViewerScaffold
             val bigFile = file.isSplit && file.totalParts > 1
             val isEmptyZero = !file.isEncrypted && file.size == 0L && !file.isSplit
             val shown = when {
@@ -359,7 +357,7 @@ fun PreviewPager(
             }
         }
     ) { pageIndex, state ->
-        val file = items[pageIndex]
+        val file = previewFileAt(items, pageIndex) ?: return@MediaViewerScaffold
         // A stored file id can belong to another file after an app restart: only accept an id match
         // whose transfer has no unique id of its own yet, or the same one.
         val transfer = transfers[file.remoteUniqueId] ?: transfers.values.find {

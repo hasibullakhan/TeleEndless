@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.10 (2026-12-24)
+
+- Home refresh now runs without the Drive verification banner. Settings → Drive state shows verification time, retry details and a manual retry button.
+- Refresh reuses recent verification. Cloud cleanup waits for confirmation from Telegram. Incomplete reads keep destructive actions blocked.
+- Hardened Preview and Home against changing lists during deletion. Trashing individual files avoids loading the entire Drive. Real channel folders with negative IDs can now be trashed.
+- Reduced concurrency and memory use for moves and copies from channels. Added recovery controls for paused jobs and an explanation for skipped split files.
+- Added private diagnostics for investigating intermittent exits on affected phones. Device validation is still pending.
+
 ## 3.17.9 (2026-12-24)
 
 **Fail-safe Trash & Cloud State Restore, Automatic Recovery, and Faster Fresh-Install Sync**

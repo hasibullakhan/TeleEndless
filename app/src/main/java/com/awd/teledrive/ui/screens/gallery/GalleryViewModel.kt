@@ -327,6 +327,7 @@ class GalleryViewModel @Inject constructor(
      * are hidden at once. Phone files are never deleted.
      */
     fun deleteSelected(items: List<GalleryItemUi>) {
+        com.awd.teledrive.core.CrashLog.record("delete Gallery grid size=${itemCount.value} count=${items.size} videos=${items.count { it.isVideo }} cloud=${items.count { it is GalleryItemUi.Cloud }}")
         if (_batch.value is BatchUi.Running) return
         val cloud = items.filterIsInstance<GalleryItemUi.Cloud>().map { it.row }
         val local = items.filterIsInstance<GalleryItemUi.Local>().map { it.row }

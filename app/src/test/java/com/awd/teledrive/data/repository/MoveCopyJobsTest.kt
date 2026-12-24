@@ -258,7 +258,7 @@ class MoveCopyJobsTest {
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(404, "Not Found"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "Message not found"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "Message can't be edited"))
-        assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_NOT_FOUND"))
+        assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_NOT_FOUND"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "MESSAGE_ID_INVALID"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_WRITE_FORBIDDEN"))
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "CHAT_FORWARDS_RESTRICTED"))
