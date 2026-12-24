@@ -457,6 +457,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        driveRepository.setDriveForeground(true)
+    }
+
+    override fun onStop() {
+        driveRepository.setDriveForeground(false)
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         title = "TeleEndless"

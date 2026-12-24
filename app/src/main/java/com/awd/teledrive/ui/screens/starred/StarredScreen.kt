@@ -144,7 +144,6 @@ fun StarredContent(
                     onDeleteItems(itemsToDelete)
                     showDeleteConfirm = null
                     onSelectionChange(emptySet())
-                    Toast.makeText(context, "Moved to Trash (kept for 30 days)", Toast.LENGTH_SHORT).show()
                 }) {
                     Text("Move to Trash", color = MaterialTheme.colorScheme.error)
                 }

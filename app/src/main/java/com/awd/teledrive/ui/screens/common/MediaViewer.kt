@@ -206,7 +206,7 @@ fun MediaViewerScaffold(
     SystemBarsForViewer(chromeVisible)
 
     // Swiped to another page: stop the video of the page that left.
-    LaunchedEffect(pagerState.settledPage) {
+    LaunchedEffect(pagerState.settledPage, count) {
         val active = playback.activeKey
         if (active != null && (count == 0 || active != keyOf(pagerState.settledPage.coerceIn(0, count - 1)))) playback.stop()
     }
@@ -220,8 +220,9 @@ fun MediaViewerScaffold(
                 modifier = Modifier.fillMaxSize(),
                 beyondViewportPageCount = 1,
                 pageSpacing = 12.dp,
-                key = { keyOf(it) }
+                key = { if (it in 0 until count) keyOf(it) else "removed_$it" }
             ) { page ->
+                if (page !in 0 until count) return@HorizontalPager
                 val key = keyOf(page)
                 val state = ViewerPageState(
                     key = key,

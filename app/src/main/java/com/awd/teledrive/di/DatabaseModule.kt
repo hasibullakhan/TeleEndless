@@ -191,6 +191,9 @@ private class SwitchableDriveDao(
     override suspend fun getAllItemsSync(): List<DriveItemEntity> =
         currentDao().getAllItemsSync()
 
+    override suspend fun splitSiblings(groups: List<String>): List<DriveItemEntity> =
+        currentDao().splitSiblings(groups)
+
     override fun getStarredItems(): Flow<List<DriveItemEntity>> =
         manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getStarredItems() }
 

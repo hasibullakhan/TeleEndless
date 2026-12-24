@@ -6,6 +6,8 @@ import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import com.awd.teledrive.R
+import com.awd.teledrive.core.CrashLog
+import kotlinx.coroutines.flow.retryWhen
 import com.awd.teledrive.core.utils.FileUtils
 import com.awd.teledrive.core.utils.SafeFileName
 import com.awd.teledrive.data.local.DriveDao
@@ -143,12 +145,34 @@ class DriveRepository @Inject constructor(
     @Volatile private var cloudManifestLoaded = false
     @Volatile private var saveAfterLoadPending = false
     private var cloudSaveJob: kotlinx.coroutines.Job? = null
+    private val pausedJobs = MutableStateFlow<List<MoveCopyJob>>(emptyList())
+    val pausedMoves = pausedJobs.asStateFlow()
+    private val skippedSplits = MutableStateFlow<List<String>>(emptyList())
+    val splitNotices = skippedSplits.asStateFlow()
+
+    private val trashMutex = kotlinx.coroutines.sync.Mutex()
     private val manifestLock = Any()
     private val cloudManifestFetchMutex = kotlinx.coroutines.sync.Mutex()
     private val _restoreStatus = MutableStateFlow<DriveRestoreStatus>(DriveRestoreStatus.Idle)
     val restoreStatus: StateFlow<DriveRestoreStatus> = _restoreStatus.asStateFlow()
     @Volatile private var readPrimaryManifestFileIds: Set<Long> = emptySet()
     @Volatile private var readPrimaryTextManifestIds: Set<Long> = emptySet()
+    private val lastVerified = MutableStateFlow(0L)
+    val lastVerifiedAtMs = lastVerified.asStateFlow()
+    private val verificationDetail = MutableStateFlow("")
+    val driveStateDetail = verificationDetail.asStateFlow()
+    private val foreground = MutableStateFlow(false)
+    private val retryWake = MutableStateFlow(0L)
+    @Volatile private var verificationCycle = 0L
+    @Volatile private var verifiedElapsed = 0L
+    @Volatile private var cachedPrimary: Pair<PrimaryFile, TeleDriveManifest>? = null
+    @Volatile private var mergedFiles: List<PrimaryFile> = emptyList()
+    private var folderPrefetchJob: kotlinx.coroutines.Job? = null
+
+    fun setDriveForeground(visible: Boolean) {
+        foreground.value = visible
+    }
+
     @Volatile private var manifestRetryJob: kotlinx.coroutines.Job? = null
     @Volatile private var manifestRetryAttempt: Int = 0
     @Volatile private var wasFreshInstallSession: Boolean = false
@@ -179,15 +203,16 @@ class DriveRepository @Inject constructor(
         val originalTimestamp: Long = 0L
     )
 
-    private val pendingMessageSends = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>>()
-    private val completedMessageSends = java.util.concurrent.ConcurrentHashMap<Long, TdApi.Message>()
-    private val failedMessageSends = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    private fun activeSlot() = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+    private val pendingMessageSends = java.util.concurrent.ConcurrentHashMap<SendKey, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>>()
+    private val completedMessageSends = java.util.concurrent.ConcurrentHashMap<SendKey, TdApi.Message>()
+    private val failedMessageSends = java.util.concurrent.ConcurrentHashMap<SendKey, Boolean>()
     /** Why a send failed (kept briefly so the uploader can honour a Telegram flood wait). */
-    private val failedSendErrors = java.util.concurrent.ConcurrentHashMap<Long, TdApi.Error>()
+    private val failedSendErrors = java.util.concurrent.ConcurrentHashMap<SendKey, TdApi.Error>()
     /** TDLib is connected to Telegram (a stalled upload only counts while it is). */
     @Volatile private var tdConnectionReady = true
     /** Keyed by (chatId, messageId) so message IDs that repeat across chats never collide (B4). */
-    private val pendingSendMetaMap = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, PendingSendMeta>()
+    private val pendingSendMetaMap = java.util.concurrent.ConcurrentHashMap<SendKey, PendingSendMeta>()
     private val recentlyCreatedMessageIds = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, Long>()
     /** Last forced folder read after a missed send result, per chat (see [awaitSendOutcome]). */
     private val missedSendRefreshAtMs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
@@ -206,7 +231,7 @@ class DriveRepository @Inject constructor(
     private var virtualFolderSyncJob: kotlinx.coroutines.Job? = null
     private val liveFileUploadBytes = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, Pair<Long, Long>>() // (slot, fileId) -> (uploaded, total)
     private val liveFileDownloadBytes = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, Pair<Long, Long>>() // (slot, fileId) -> (downloaded, total)
-    private val activeSyncUploads = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Long, Int>>() // syncKey -> (chatId, tempMsgId, tdFileId)
+    private val activeSyncUploads = java.util.concurrent.ConcurrentHashMap<String, Pair<SendKey, Int>>()
     private val activeSyncDownloadFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     // Files the user opened, downloaded, synced or kept offline. Sharp grid previews never delete these.
     private val userRequestedFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
@@ -406,19 +431,23 @@ class DriveRepository @Inject constructor(
         }
         // The send results are handled one after another by their own worker, so this collector
         // never holds up the shared TDLib update stream with database and manifest work (3.15.0).
-        val sendResults = kotlinx.coroutines.channels.Channel<TdApi.Object>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val sendResults = kotlinx.coroutines.channels.Channel<com.awd.teledrive.data.remote.SlotTdUpdate>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         scope.launch {
-            telegramClient.updates.collect { update ->
+            telegramClient.slotUpdates.collect { event ->
+                val update = event.update
+                if (event.slotId != activeSlot() && update !is TdApi.UpdateMessageSendSucceeded &&
+                    update !is TdApi.UpdateMessageSendFailed) return@collect
                 when (update) {
                     is TdApi.UpdateMessageSendSucceeded,
                     is TdApi.UpdateMessageSendFailed,
-                    is TdApi.UpdateAuthorizationState -> sendResults.trySend(update)
+                    is TdApi.UpdateAuthorizationState -> sendResults.trySend(event)
                     is TdApi.UpdateConnectionState -> {
                         val wasReady = tdConnectionReady
                         tdConnectionReady = update.state is TdApi.ConnectionStateReady ||
                             update.state is TdApi.ConnectionStateUpdating
                         moveCopyConnectionFlow.value = tdConnectionReady
                         if (!wasReady && tdConnectionReady) {
+                            retryWake.value++
                             resumeMoveCopyJobs()
                         }
                     }
@@ -426,12 +455,17 @@ class DriveRepository @Inject constructor(
             }
         }
         scope.launch {
-            for (update in sendResults) try {
+            for ((eventSlot, update) in sendResults) try {
                 when (update) {
                     is TdApi.UpdateMessageSendSucceeded -> {
                         val msg = update.message
                         val oldId = update.oldMessageId
-                        val sendMeta = pendingSendMetaMap.remove(msg.chatId to oldId)
+                        val key = SendKey(eventSlot, msg.chatId, oldId)
+                        val sendMeta = pendingSendMetaMap.remove(key)
+                        if (eventSlot != activeSlot()) {
+                            pendingMessageSends.remove(key)?.complete(msg)
+                            continue
+                        }
 
                         val nowMs = System.currentTimeMillis()
                         if (recentlyCreatedMessageIds.size > 2000) {
@@ -448,8 +482,8 @@ class DriveRepository @Inject constructor(
                             if (completedMessageSends.size > 500) {
                                 completedMessageSends.keys.take(completedMessageSends.size - 250).forEach { completedMessageSends.remove(it) }
                             }
-                            completedMessageSends[oldId] = msg
-                            pendingMessageSends.remove(oldId)?.complete(msg)
+                            completedMessageSends[key] = msg
+                            pendingMessageSends.remove(key)?.complete(msg)
                             recentlyCreatedMessageIds[msg.chatId to msg.id] = nowMs
                             driveDao.deleteItemCompletely(oldId, msg.chatId)
                             continue
@@ -519,10 +553,11 @@ class DriveRepository @Inject constructor(
                         if (completedMessageSends.size > 500) {
                             completedMessageSends.keys.take(completedMessageSends.size - 250).forEach { completedMessageSends.remove(it) }
                         }
-                        completedMessageSends[oldId] = msg
-                        pendingMessageSends.remove(oldId)?.complete(msg)
+                        completedMessageSends[key] = msg
+                        pendingMessageSends.remove(key)?.complete(msg)
                     }
                     is TdApi.UpdateMessageSendFailed -> {
+                        val key = SendKey(eventSlot, update.message?.chatId ?: continue, update.oldMessageId)
                         val failedState = update.message?.sendingState as? TdApi.MessageSendingStateFailed
                         val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(
                             update.error?.code ?: 0,
@@ -541,12 +576,10 @@ class DriveRepository @Inject constructor(
                         if (failedMessageSends.size > 500) {
                             failedMessageSends.keys.take(failedMessageSends.size - 250).forEach { failedMessageSends.remove(it) }
                         }
-                        failedSendErrors[update.oldMessageId] = effectiveErr
-                        failedMessageSends[update.oldMessageId] = true
-                        update.message?.let { failedMsg ->
-                            pendingSendMetaMap.remove(failedMsg.chatId to update.oldMessageId)
-                        }
-                        pendingMessageSends.remove(update.oldMessageId)?.complete(null)
+                        failedSendErrors[key] = effectiveErr
+                        failedMessageSends[key] = true
+                        pendingSendMetaMap.remove(key)
+                        pendingMessageSends.remove(key)?.complete(null)
                     }
                     is TdApi.UpdateAuthorizationState -> {
                         if (update.authorizationState is TdApi.AuthorizationStateReady) {
@@ -588,6 +621,14 @@ class DriveRepository @Inject constructor(
             readPrimaryManifestFileIds = emptySet()
             readPrimaryTextManifestIds = emptySet()
             manifestRetryAttempt = 0
+            pausedJobs.value = emptyList()
+            skippedSplits.value = emptyList()
+            verifiedElapsed = 0L
+            lastVerified.value = 0L
+            verificationDetail.value = ""
+            cachedPrimary = null
+            mergedFiles = emptyList()
+            folderPrefetchJob?.cancel()
             vfolderPrefetchComplete = false
             pendingDiscoveredManifestFileIds.clear()
             _restoreStatus.value = DriveRestoreStatus.Idle
@@ -758,7 +799,7 @@ class DriveRepository @Inject constructor(
     }
 
     private fun resolveOriginalTimestamp(messageId: Long, chatId: Long, caption: String, fallbackMsgDateSec: Int): Long {
-        pendingSendMetaMap[chatId to messageId]?.originalTimestamp?.takeIf { it > 0L }?.let { return it }
+        pendingSendMetaMap[SendKey(activeSlot(), chatId, messageId)]?.originalTimestamp?.takeIf { it > 0L }?.let { return it }
         getLocalFileOriginalTime(messageId, chatId)?.let { return it }
         parseOriginalTimestampTag(caption)?.takeIf { it > 0L }?.let { ts ->
             saveLocalFileOriginalTime(messageId, chatId, ts)
@@ -945,28 +986,23 @@ class DriveRepository @Inject constructor(
 
     fun retryManifestSync() {
         manifestRetryJob?.cancel()
-        manifestRetryJob = null
-        fetchFiles(0L, forceRefresh = true)
+        if (savedMessagesChatId == 0L) fetchFiles(0L, forceRefresh = true)
+        else fetchCloudManifest(force = true) { syncFolders { loadAllDriveItems(savedMessagesChatId) } }
     }
 
     private fun scheduleManifestRetry(slot: String, chatId: Long, onComplete: () -> Unit) {
-        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
-        val attempt = (++manifestRetryAttempt).coerceAtMost(8)
-        val delaySec = when (attempt) {
-            1 -> 5
-            2 -> 15
-            3 -> 30
-            else -> 60
-        }
+        if (activeSlot() != slot || savedMessagesChatId != chatId) return
+        val attempt = ++manifestRetryAttempt
+        val delaySec = VerificationPolicy.retrySeconds(attempt)
         _restoreStatus.value = DriveRestoreStatus.Retrying(attempt, delaySec)
         manifestRetryJob?.cancel()
         manifestRetryJob = scope.launch {
-            kotlinx.coroutines.delay(delaySec * 1000L)
-            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot &&
-                savedMessagesChatId == chatId &&
-                !cloudManifestLoaded
-            ) {
-                fetchCloudManifest(onComplete)
+            val wake = retryWake.value
+            withTimeoutOrNull(delaySec * 1000L) { retryWake.first { it != wake } }
+            combine(foreground, moveCopyConnectionFlow, VerificationPolicy::canRetry).first { it }
+            if (activeSlot() == slot && savedMessagesChatId == chatId && !cloudManifestLoaded) {
+                if (chatId == 0L) fetchFiles(forceRefresh = true)
+                else fetchCloudManifest(onComplete = onComplete)
             }
         }
     }
@@ -992,10 +1028,19 @@ class DriveRepository @Inject constructor(
             req.limit = 100
             if (filter != null) req.filter = filter
             val res = withTimeoutOrNull(20_000L) { sendForAccount(slot, req) }
-            val parsed = searchResultMessages(res) ?: return collected to false
+            val parsed = searchResultMessages(res)
+            if (parsed == null) {
+                if (query == MANIFEST_PREFIX && slot == activeSlot()) {
+                    verificationDetail.value = if (res == null) "Search timeout · page ${page + 1}"
+                        else "Search error ${(res as? TdApi.Error)?.code} · page ${page + 1}"
+                }
+                return collected to false
+            }
             val (msgs, next) = parsed
-            collected.addAll(msgs)
-            if (msgs.isEmpty() || next == 0L || next == fromId) {
+            if (query == MANIFEST_PREFIX) msgs.filterTo(collected) { !isBackupManifestMessage(it) }
+            else collected.addAll(msgs)
+            if (next == fromId && next != 0L && res is TdApi.FoundChatMessages) return collected to false
+            if (next == 0L || next == fromId) {
                 exhausted = true
                 break
             }
@@ -1023,141 +1068,141 @@ class DriveRepository @Inject constructor(
      * Fetches, downloads, verifies, and merges all cloud manifests for the active account.
      *
      * Safety invariants:
-     * - [cloudManifestLoaded] becomes true ONLY AFTER every discovered primary manifest file has
-     *   been downloaded & decoded (or absence is proven by complete search + history scan).
+     * - Only trust complete discovery with decoded inputs. An unreadable older file needs
+     *   a matching receipt from a previously confirmed canonical merge. Never waive the newest.
      * - Never deletes any manifest message during read/recovery.
      * - On fresh install, also discovers & merges `#TELEDRIVE_MANIFEST_BACKUP_*` read-only if the
      *   primary manifest is missing or has no trash marks.
      * - On any incomplete read or decode failure, keeps [cloudManifestLoaded] = false, blocks
      *   destructive ops & cloud writes, and schedules automatic backoff retry.
      */
-    fun fetchCloudManifest(onComplete: () -> Unit = {}) {
-        if (savedMessagesChatId == 0L) {
-            onComplete()
-            return
-        }
+    fun fetchCloudManifest(force: Boolean = false, onComplete: () -> Unit = {}) {
         val chatId = savedMessagesChatId
-        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        if (chatId == 0L) return onComplete()
+        val slot = activeSlot()
+        val requestedCycle = verificationCycle
         scope.launch {
             cloudManifestFetchMutex.withLock {
-                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot || savedMessagesChatId != chatId) {
+                if (activeSlot() != slot || savedMessagesChatId != chatId) return@withLock
+                if (requestedCycle != verificationCycle || (!force && VerificationPolicy.fresh(
+                        cloudManifestLoaded, verifiedElapsed, android.os.SystemClock.elapsedRealtime()))) {
+                    if (cloudManifestLoaded || !wasFreshInstallSession) onComplete()
                     return@withLock
                 }
                 manifestRetryJob?.cancel()
                 manifestRetryJob = null
+                cloudManifestLoaded = false
                 _restoreStatus.value = DriveRestoreStatus.Syncing
-
-                // Ensure Saved Messages private chat is materialized in TDLib before searching on fresh installs.
-                withTimeoutOrNull(10_000L) { sendForAccount(slot, TdApi.CreatePrivateChat(chatId, true)) }
-
-                val found = LinkedHashMap<Long, TdApi.Message>()
-                // 1a. General search for primary manifests (text + captions).
-                val (textSearchMsgs, textSearchExhausted) = searchManifestMessagesPaged(
-                    slot = slot,
-                    chatId = chatId,
-                    query = MANIFEST_PREFIX,
-                    filter = null,
-                    maxPages = 10
-                )
-                textSearchMsgs.forEach { found[it.id] = it }
-
-                // 1b. Explicit document-filtered search (Telegram's text search can lag/miss document captions).
-                val (docSearchMsgs, docSearchExhausted) = searchManifestMessagesPaged(
-                    slot = slot,
-                    chatId = chatId,
-                    query = MANIFEST_PREFIX,
-                    filter = TdApi.SearchMessagesFilterDocument(),
-                    maxPages = 10
-                )
-                docSearchMsgs.forEach { found[it.id] = it }
-
-                // 2. Newest 100 messages (search index can lag behind a very recent write).
-                val historyObj = withTimeoutOrNull(20_000L) {
-                    sendForAccount(slot, TdApi.GetChatHistory(chatId, 0, 0, 100, false))
-                }
-                val recentComplete = historyObj is TdApi.Messages
-                (historyObj as? TdApi.Messages)?.messages?.forEach { found[it.id] = it }
-
-                // 3. Fallback bounded history walk when search+recent found 0 primary manifests (e.g. brand-new
-                // TDLib session where server search index missed older manifest files beyond message #100).
-                val hasPrimarySoFar = found.values.any { isManifestFileMessage(it) || isPrimaryTextManifestMessage(it) }
-                var fallbackScanComplete = true
-                if (!hasPrimarySoFar && recentComplete) {
-                    var cursor = (historyObj as? TdApi.Messages)?.messages?.lastOrNull()?.id ?: 0L
-                    var reachedHistoryEnd = cursor == 0L
-                    var pages = 0
-                    while (cursor != 0L && pages < 20) {
-                        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
-                            fallbackScanComplete = false
-                            break
-                        }
-                        val pageObj = withTimeoutOrNull(20_000L) {
-                            sendForAccount(slot, TdApi.GetChatHistory(chatId, cursor, 0, 100, false))
-                        } as? TdApi.Messages
-                        if (pageObj == null) {
-                            fallbackScanComplete = false
-                            break
-                        }
-                        val batch = pageObj.messages.filter { it.id != cursor }
-                        if (batch.isEmpty()) {
-                            reachedHistoryEnd = true
-                            break
-                        }
-                        batch.forEach { msg ->
-                            if (isManifestFileMessage(msg) || isPrimaryTextManifestMessage(msg) || isBackupManifestMessage(msg)) {
-                                found[msg.id] = msg
-                            }
-                        }
-                        if (found.values.any { isManifestFileMessage(it) || isPrimaryTextManifestMessage(it) }) {
-                            break
-                        }
-                        cursor = batch.last().id
-                        pages++
-                    }
-                    // If we scanned 20 pages without hitting end AND without finding any manifest, absence is
-                    // only proven if both server searches also completed cleanly.
-                    if (!reachedHistoryEnd && !textSearchExhausted && !docSearchExhausted) {
-                        fallbackScanComplete = false
-                    }
-                }
-
-                val discoveryComplete = textSearchExhausted && docSearchExhausted && recentComplete && fallbackScanComplete
-
-                val loadedOk = try {
-                    processManifestMessages(
-                        slot = slot,
-                        slotChatId = chatId,
-                        messages = found.values.toList(),
-                        discoveryComplete = discoveryComplete
-                    )
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
+                verificationDetail.value = ""
+                val ok = try {
+                    discoverManifest(slot, chatId, force)
                 } catch (e: Exception) {
-                    Log.e("DriveRepo", "Manifest processing failed: ${e.message}", e)
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    verificationDetail.value = "Verification error · ${e.javaClass.simpleName}"
+                    Log.e("DriveRepo", "Manifest verification failed", e)
                     false
                 }
-
-                if (!loadedOk) {
-                    // Fail safe: never mark cloudManifestLoaded=true, never resurrect deleted folders from
-                    // #TELEDRIVE_VFOLDER_DATA, never write empty manifest, never purge trash.
+                if (activeSlot() != slot || savedMessagesChatId != chatId) return@withLock
+                verificationCycle++
+                if (!ok) {
+                    cloudManifestLoaded = false
+                    CrashLog.record("verify failed ${verificationDetail.value}")
                     scheduleManifestRetry(slot, chatId, onComplete)
-                    if (!wasFreshInstallSession) {
-                        // Existing install can still display its local cache offline; fresh install waits for manifest.
-                        onComplete()
-                    }
+                    if (!wasFreshInstallSession) onComplete()
                     return@withLock
                 }
-
-                // 4. Prefetch all #TELEDRIVE_VFOLDER_DATA messages in a single batched manifest + DB update
-                // (avoids per-folder JSON serialization and Room wipes during fresh-install restore).
-                prefetchVirtualFolderMetadataBatched(slot, chatId)
-
+                val cycle = verificationCycle
+                verifiedElapsed = android.os.SystemClock.elapsedRealtime()
+                lastVerified.value = System.currentTimeMillis()
+                scope.launch {
+                    kotlinx.coroutines.delay(8_000)
+                    if (cycle == verificationCycle && activeSlot() == slot && _restoreStatus.value is DriveRestoreStatus.Verified)
+                        _restoreStatus.value = DriveRestoreStatus.Idle
+                }
+                if (saveAfterLoadPending) {
+                    saveAfterLoadPending = false
+                    saveCloudManifest(localAlreadySaved = true)
+                }
+                onComplete()
+                if (folderPrefetchJob?.isActive != true) {
+                    folderPrefetchJob = scope.launch {
+                        if (slot == activeSlot() && cloudManifestLoaded) prefetchVirtualFolderMetadataBatched(slot, chatId)
+                    }
+                }
                 migrateLocalStarsOnce()
                 purgeExpiredTrashItems()
                 maybeScheduleAutoBackup(slot, chatId)
-                onComplete()
             }
         }
+    }
+
+    private suspend fun discoverManifest(slot: String, chatId: Long, force: Boolean): Boolean {
+        withTimeoutOrNull(10_000L) { sendForAccount(slot, TdApi.CreatePrivateChat(chatId, true)) }
+        val found = LinkedHashMap<Long, TdApi.Message>()
+        val (text, documents, historyObj) = coroutineScope {
+            val a = async { searchManifestMessagesPaged(slot, chatId, MANIFEST_PREFIX, null, 10) }
+            val b = async { searchManifestMessagesPaged(slot, chatId, MANIFEST_PREFIX, TdApi.SearchMessagesFilterDocument(), 10) }
+            val recent = withTimeoutOrNull(20_000L) { sendForAccount(slot, TdApi.GetChatHistory(chatId, 0, 0, 100, false)) }
+            Triple(a.await(), b.await(), recent)
+        }
+        val (textSearchMsgs, textSearchExhausted) = text
+        val (docSearchMsgs, docSearchExhausted) = documents
+        textSearchMsgs.forEach { found[it.id] = it }
+        docSearchMsgs.forEach { found[it.id] = it }
+        val recentComplete = historyObj is TdApi.Messages
+        (historyObj as? TdApi.Messages)?.messages?.forEach { found[it.id] = it }
+
+        // 3. Fallback bounded history walk when search+recent found 0 primary manifests (e.g. brand-new
+        // TDLib session where server search index missed older manifest files beyond message #100).
+        val hasPrimarySoFar = found.values.any { isManifestFileMessage(it) || isPrimaryTextManifestMessage(it) }
+        var fallbackScanComplete = true
+        if (!hasPrimarySoFar && recentComplete) {
+            var cursor = (historyObj as? TdApi.Messages)?.messages?.lastOrNull()?.id ?: 0L
+            var reachedHistoryEnd = cursor == 0L
+            var pages = 0
+            while (cursor != 0L && pages < 20) {
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
+                    fallbackScanComplete = false
+                    break
+                }
+                val pageObj = withTimeoutOrNull(20_000L) {
+                    sendForAccount(slot, TdApi.GetChatHistory(chatId, cursor, 0, 100, false))
+                } as? TdApi.Messages
+                if (pageObj == null) {
+                    fallbackScanComplete = false
+                    break
+                }
+                val batch = pageObj.messages.filter { it.id != cursor }
+                if (batch.isEmpty()) {
+                    reachedHistoryEnd = true
+                    break
+                }
+                batch.forEach { msg ->
+                    if (isManifestFileMessage(msg) || isPrimaryTextManifestMessage(msg) || isBackupManifestMessage(msg)) {
+                        found[msg.id] = msg
+                    }
+                }
+                if (found.values.any { isManifestFileMessage(it) || isPrimaryTextManifestMessage(it) }) {
+                    break
+                }
+                cursor = batch.last().id
+                pages++
+            }
+            // If we scanned 20 pages without hitting end AND without finding any manifest, absence is
+            // only proven if both server searches also completed cleanly.
+            if (!reachedHistoryEnd && !textSearchExhausted && !docSearchExhausted) {
+                fallbackScanComplete = false
+            }
+        }
+
+        val discoveryComplete = textSearchExhausted && docSearchExhausted && recentComplete && fallbackScanComplete
+
+        if (!discoveryComplete) {
+            if (verificationDetail.value.isEmpty()) verificationDetail.value =
+                if (!recentComplete) "History timeout or error" else "Incomplete discovery · ${found.size} messages"
+            return false
+        }
+        return processManifestMessages(slot, chatId, found.values.toList(), discoveryComplete, force)
     }
 
     private suspend fun prefetchVirtualFolderMetadataBatched(slot: String, chatId: Long) {
@@ -1344,53 +1389,79 @@ class DriveRepository @Inject constructor(
         slot: String,
         slotChatId: Long,
         messages: List<TdApi.Message>,
-        discoveryComplete: Boolean
+        discoveryComplete: Boolean,
+        force: Boolean
     ): Boolean {
         val manifestFiles = messages.filter { isManifestFileMessage(it) }.sortedBy { it.id }
         val possibleTextManifests = messages.filter { isPrimaryTextManifestMessage(it) }.sortedBy { it.date }
 
         // 1. Download and decode ALL primary manifest files (bounded concurrency), never only the newest.
         val decodedFiles = ArrayList<Pair<Long, TeleDriveManifest>>()
-        if (manifestFiles.isNotEmpty()) {
-            val gate = kotlinx.coroutines.sync.Semaphore(3)
-            val fileResults = coroutineScope {
-                manifestFiles.map { msg ->
+        val identities = manifestFiles.map { msg ->
+            PrimaryFile(msg.id, msg.date, (msg.content as TdApi.MessageDocument).document.document.remote?.uniqueId.orEmpty())
+        }
+        val newest = identities.lastOrNull()
+        val failures = linkedMapOf<PrimaryFile, String>()
+        if (manifestFiles.any { it.sendingState != null }) {
+            verificationDetail.value = "Primary file not confirmed by Telegram · " +
+                manifestFiles.filter { it.sendingState != null }.joinToString { it.id.toString() }
+            return false
+        }
+        val cache = cachedPrimary
+        // Bound both concurrent downloads and raw JSON memory. Never trust a message ID alone.
+        for (window in manifestFiles.zip(identities).asReversed().chunked(3)) {
+            val results = coroutineScope {
+                window.map { (msg, identity) ->
                     async {
-                        gate.withPermit {
-                            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
-                                return@withPermit msg.id to null
-                            }
-                            val text = readManifestFile(msg, slot)
-                            val decoded = if (text != null) decodeManifestJson(text) else null
-                            msg.id to decoded
+                        val cached = cache?.takeIf {
+                            !force && it.first == identity && identity.remoteId.isNotBlank() &&
+                                it.second.stateChecksum.isNotBlank() && ManifestStateLogic.verifyChecksum(it.second)
                         }
+                        if (cached != null) return@async Triple(identity, cached.second, "")
+                        val raw = readManifestFile(msg, slot)
+                        val decoded = raw?.let { decodeManifestJson(it) }
+                        Triple(identity, decoded, if (raw == null) "download timeout/error" else "decode")
                     }
                 }.awaitAll()
             }
-            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return false
-            for ((msgId, parsed) in fileResults) {
-                if (parsed == null) {
-                    // Found a manifest file but could not download or decode it -> incomplete, do NOT proceed!
-                    Log.w("DriveRepo", "Manifest file $msgId could not be downloaded/decoded; aborting manifest load safely")
-                    return false
+            if (activeSlot() != slot) return false
+            for ((identity, decoded, error) in results) {
+                when {
+                    decoded == null -> failures[identity] = error
+                    else -> decodedFiles.add(identity.id to decoded)
                 }
-                decodedFiles.add(msgId to parsed)
             }
         }
+        decodedFiles.sortBy { it.first }
+        val canonical = decodedFiles.lastOrNull()?.takeIf { it.first == newest?.id }?.second
+        if (failures.isNotEmpty()) {
+            val receipts = manifestPrefs.getStringSet("confirmed_manifest_inputs", emptySet()).orEmpty()
+            val proven = newest != null && canonical != null && ManifestStateLogic.verifyChecksum(canonical) &&
+                failures.keys.all { VerificationPolicy.superseded(it, newest, canonical.stateChecksum, receipts) }
+            val detail = "${decodedFiles.size}/${identities.size} files · " +
+                failures.entries.joinToString { "${it.key.id} ${it.value}" }
+            verificationDetail.value = if (proven) "Degraded · $detail" else detail
+            Log.w("DriveRepo", verificationDetail.value)
+            if (!proven) return false
+        }
 
-        // 2. Decode all primary text manifests.
         val decodedTexts = ArrayList<Pair<Long, TeleDriveManifest>>()
         var primaryTextDecodeFailed = false
         for (msg in possibleTextManifests) {
             val content = msg.content as? TdApi.MessageText ?: continue
             val parsed = decodeManifestJson(content.text.text)
-            if (parsed != null) {
+            if (parsed != null && msg.sendingState == null) {
                 decodedTexts.add(msg.id to parsed)
             } else if (content.text.text.contains(MANIFEST_PREFIX)) {
+                if (newest == null || msg.id >= newest.id || parsed != null) {
+                    verificationDetail.value = "Text decode failed · ${msg.id}"
+                    return false
+                }
                 primaryTextDecodeFailed = true
             }
         }
         if (primaryTextDecodeFailed && decodedFiles.none { it.second.stateVersion >= 2 }) {
+            verificationDetail.value = "Primary text decode failed"
             Log.w("DriveRepo", "Primary text manifest failed to decode and no v2 file manifest present; aborting safely")
             return false
         }
@@ -1449,7 +1520,9 @@ class DriveRepository @Inject constructor(
             hadRecoveredFolders = sanitized.virtualFolders != mergeResult.merged.virtualFolders ||
                 sanitized.deletedFolderIds != mergeResult.merged.deletedFolderIds
             currentManifest = sanitized
-            readPrimaryManifestFileIds = decodedFiles.map { it.first }.toSet()
+            readPrimaryManifestFileIds = identities.map { it.id }.toSet()
+            mergedFiles = identities
+            cachedPrimary = if (newest != null && canonical != null) newest to canonical else null
             readPrimaryTextManifestIds = decodedTexts.map { it.first }.toSet()
             // ONLY mark cloudManifestLoaded=true here, AFTER full decode & merge succeeded!
             cloudManifestLoaded = true
@@ -1475,7 +1548,7 @@ class DriveRepository @Inject constructor(
         // Note: We intentionally DO NOT delete older manifest files here during read!
         // Cleanup of superseded primary manifests happens ONLY in writeCloudManifestNow AFTER
         // a newly merged canonical manifest write is confirmed stored by Telegram.
-        val needsCanonicalPersist = (hadRecoveredFolders || summary?.recoveredFromBackups == true || decodedFiles.size > 1) &&
+        val needsCanonicalPersist = (failures.isNotEmpty() || hadRecoveredFolders || summary?.recoveredFromBackups == true || decodedFiles.size > 1) &&
             accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
         if (needsCanonicalPersist) {
             saveCloudManifest()
@@ -1491,8 +1564,15 @@ class DriveRepository @Inject constructor(
         if (chatId == 0L || msg.chatId != chatId) return
         scope.launch {
             try {
-                val raw = readManifestFile(msg, slot) ?: return@launch
-                val parsed = decodeManifestJson(raw) ?: return@launch
+                val parsed = readManifestFile(msg, slot)?.let(::decodeManifestJson)
+                if (parsed == null) {
+                    if (slot == activeSlot() && chatId == savedMessagesChatId && msg.id !in readPrimaryManifestFileIds) {
+                        cloudManifestLoaded = false
+                        verificationDetail.value = "History manifest download/decode · ${msg.id}"
+                        scheduleManifestRetry(slot, chatId) { loadAllDriveItems(chatId) }
+                    }
+                    return@launch
+                }
                 if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@launch
                 synchronized(manifestLock) {
                     if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@launch
@@ -1504,6 +1584,8 @@ class DriveRepository @Inject constructor(
                 reconcileTrashStatesInDb()
             } catch (e: Exception) {
                 Log.w("DriveRepo", "Late manifest file ${msg.id} merge failed: ${e.message}")
+            } finally {
+                pendingDiscoveredManifestFileIds.remove(msg.id)
             }
         }
     }
@@ -1560,8 +1642,8 @@ class DriveRepository @Inject constructor(
         val withPending = if (savedId != 0L && pendingSendMetaMap.isNotEmpty()) {
             val updatedMappings = merged.fileMappings.toMutableMap()
             pendingSendMetaMap.forEach { (chatAndMsgId, meta) ->
-                if (chatAndMsgId.first == savedId) {
-                    updatedMappings[chatAndMsgId.second.toString()] = meta.virtualFolderId
+                if (chatAndMsgId.slot == activeSlot() && chatAndMsgId.chatId == savedId) {
+                    updatedMappings[chatAndMsgId.messageId.toString()] = meta.virtualFolderId
                 }
             }
             merged.copy(fileMappings = updatedMappings)
@@ -1677,6 +1759,11 @@ class DriveRepository @Inject constructor(
     }
 
     fun createManualCloudBackup() {
+        if (!cloudManifestLoaded) {
+            scope.launch(Dispatchers.Main) { Toast.makeText(context, R.string.sync_verifying_wait, Toast.LENGTH_LONG).show() }
+            fetchCloudManifest()
+            return
+        }
         val chatId = savedMessagesChatId
         if (chatId == 0L) return
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
@@ -1836,6 +1923,12 @@ class DriveRepository @Inject constructor(
      * known yet is never moved to the trash, it simply waits until its folder has been read.
      */
     private suspend fun reconcileTrashStatesInDb() {
+        trashMutex.withLock { reconcileLocked() }
+    }
+
+    private suspend fun reconcileLocked() {
+        val slot = activeSlot()
+        val driveDao = accountDatabaseManager.getDatabase(slot).driveDao()
         try {
             if (savedMessagesChatId != 0L) {
                 driveDao.cleanupZeroChatPhysicalFolders(savedMessagesChatId)
@@ -1867,6 +1960,8 @@ class DriveRepository @Inject constructor(
                     starUpdates.add(DriveDao.StarStateUpdate(item.id, item.parentChatId, star))
                 }
             }
+            if (slot != activeSlot()) return
+            if (!cloudManifestLoaded) trashUpdates.removeAll { !it.isTrashed }
             if (trashUpdates.isNotEmpty() || starUpdates.isNotEmpty()) {
                 driveDao.batchApplyReconciledStates(trashUpdates, starUpdates)
             }
@@ -2119,27 +2214,28 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    private fun saveCloudManifest() {
-        saveLocalManifest()
+    private fun saveCloudManifest(localAlreadySaved: Boolean = false) {
+        if (!localAlreadySaved) saveLocalManifest()
         if (savedMessagesChatId == 0L) return
         if (!cloudManifestLoaded) {
             // Never write before the cloud manifest was read: an empty or partial manifest from a
             // fresh install would replace folders and the trash kept in the cloud.
             if (!saveAfterLoadPending) {
                 saveAfterLoadPending = true
-                fetchCloudManifest {
-                    saveAfterLoadPending = false
-                    if (cloudManifestLoaded) saveCloudManifest()
-                }
+                fetchCloudManifest()
             }
             return
         }
         // Several changes in a row are written once.
+        val requestedSlot = activeSlot()
         cloudSaveJob?.cancel()
         cloudSaveJob = scope.launch {
             kotlinx.coroutines.delay(800L)
             try {
-                writeCloudManifestNow()
+                cloudManifestFetchMutex.withLock {
+                    if (activeSlot() != requestedSlot) return@withLock
+                    if (cloudManifestLoaded) writeCloudManifestNow() else saveAfterLoadPending = true
+                }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -2152,40 +2248,52 @@ class DriveRepository @Inject constructor(
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val chatId = savedMessagesChatId
         if (chatId == 0L || !cloudManifestLoaded) return
-        val (manifestJson, curManifestMsgId, prevFileIds, prevTextIds) = synchronized(manifestLock) {
+        val inputs = mergedFiles
+        val (snapshot, curManifestMsgId, prevFileIds, prevTextIds) = synchronized(manifestLock) {
             if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
             val stamped = ManifestStateLogic.withChecksum(currentManifest)
             if (stamped.stateChecksum != currentManifest.stateChecksum) {
                 currentManifest = stamped
             }
             Quad(
-                json.encodeToString(stamped),
+                stamped,
                 manifestMessageId,
                 readPrimaryManifestFileIds,
                 readPrimaryTextManifestIds
             )
+        }
+        val manifestJson = json.encodeToString(snapshot)
+        suspend fun cleanup(obsolete: Set<Long>) {
+            if (activeSlot() != slot || !cloudManifestLoaded || obsolete.isEmpty()) return
+            val deleted = deleteMessagesConfirmed(slot, chatId, obsolete.toList())
+            val remaining = obsolete - deleted
+            if (remaining.isNotEmpty() && activeSlot() == slot) {
+                verificationDetail.value = "Cleanup pending · ${remaining.joinToString()}"
+                readPrimaryManifestFileIds = readPrimaryManifestFileIds + remaining.intersect(prevFileIds)
+                readPrimaryTextManifestIds = readPrimaryTextManifestIds + remaining.intersect(prevTextIds)
+            }
         }
         val text = "$MANIFEST_PREFIX\n\n$manifestJson"
         if (text.length <= MAX_MANIFEST_TEXT) {
             val formatted = TdApi.FormattedText(text, emptyArray())
             if (curManifestMsgId != 0L) {
                 val edited = sendForAccount(slot, TdApi.EditMessageText(chatId, curManifestMsgId, null, TdApi.InputMessageText(formatted, null, true)))
-                if (edited !is TdApi.Error || edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true)) {
+                if ((edited is TdApi.Message && edited.sendingState == null && edited.chatId == chatId) ||
+                    (edited is TdApi.Error && edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true))) {
                     // Clean up any older superseded primary files/texts now that our canonical text manifest is confirmed.
                     val obsolete = (prevFileIds + prevTextIds) - curManifestMsgId
                     if (obsolete.isNotEmpty() && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
-                        obsolete.chunked(100).forEach { chunk ->
-                            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
-                        }
                         readPrimaryManifestFileIds = emptySet()
                         readPrimaryTextManifestIds = setOf(curManifestMsgId)
+                        cleanup(obsolete)
                     }
                     maybeScheduleAutoBackup(slot, chatId)
                     return
                 }
             }
-            val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
-            if (sent is TdApi.Message && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+            val response = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
+            val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
+            if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                 synchronized(manifestLock) {
                     if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                         manifestMessageId = sent.id
@@ -2195,11 +2303,7 @@ class DriveRepository @Inject constructor(
                     }
                 }
                 val obsolete = (prevFileIds + prevTextIds) - sent.id
-                if (obsolete.isNotEmpty()) {
-                    obsolete.chunked(100).forEach { chunk ->
-                        telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
-                    }
-                }
+                cleanup(obsolete)
                 maybeScheduleAutoBackup(slot, chatId)
             }
             return
@@ -2217,25 +2321,30 @@ class DriveRepository @Inject constructor(
             true,
             TdApi.FormattedText("$MANIFEST_PREFIX file", emptyArray())
         )
-        val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
-        if (sent is TdApi.Message && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+        val response = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
+        val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
+        if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
             val obsolete = (prevFileIds + prevTextIds + setOfNotNull(curManifestMsgId.takeIf { it != 0L })) - sent.id
             synchronized(manifestLock) {
                 if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                     manifestMessageId = 0L
+                    val receipts = inputs.filter { it.id in prevFileIds }
+                        .map { it.receipt(sent.id, snapshot.stateChecksum) }.toSet()
+                    manifestPrefs.edit().putStringSet("confirmed_manifest_inputs", receipts).apply()
+                    val remoteId = (sent.content as? TdApi.MessageDocument)?.document?.document?.remote?.uniqueId.orEmpty()
+                    val primary = PrimaryFile(sent.id, sent.date, remoteId)
+                    mergedFiles = inputs + primary
+                    cachedPrimary = primary to snapshot
                     readPrimaryManifestFileIds = setOf(sent.id)
                     readPrimaryTextManifestIds = emptySet()
                     saveLocalManifest()
                 }
             }
-            if (obsolete.isNotEmpty()) {
-                obsolete.chunked(100).forEach { chunk ->
-                    telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
-                }
-            }
+            cleanup(obsolete)
+            mergedFiles = mergedFiles.filter { it.id in readPrimaryManifestFileIds }
             maybeScheduleAutoBackup(slot, chatId)
-        } else if (sent is TdApi.Error) {
-            Log.e("DriveRepo", "Manifest file upload failed: ${sent.message}")
+        } else {
+            Log.w("DriveRepo", "Manifest file upload unconfirmed, preserving all inputs")
         }
     }
 
@@ -2272,8 +2381,10 @@ class DriveRepository @Inject constructor(
                     true,
                     TdApi.FormattedText(caption, emptyArray())
                 )
-                val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
-                if (sent is TdApi.Message && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                if (!cloudManifestLoaded || slot != activeSlot()) return@launch
+                val response = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
+                val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
+                if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                     manifestPrefs.edit()
                         .putLong("auto_manifest_backup_at", nowMs)
                         .putString("auto_manifest_backup_checksum", snapshot.stateChecksum)
@@ -2394,8 +2505,8 @@ class DriveRepository @Inject constructor(
                 getOrPut(pid) { mutableSetOf() }.add(vf.id)
             }
         }
-        private val virtualStatsCache = HashMap<String, Pair<Int, Long>>()
-        private val chatStatsCache = HashMap<Long, Pair<Int, Long>>()
+        private val virtualStatsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Long>>()
+        private val chatStatsCache = java.util.concurrent.ConcurrentHashMap<Long, Pair<Int, Long>>()
 
         fun getVirtualStats(virtualId: String): Pair<Int, Long> {
             virtualStatsCache[virtualId]?.let { return it }
@@ -2772,22 +2883,30 @@ class DriveRepository @Inject constructor(
             driveDao.getAllFiles(),
             driveDao.getAllFoldersIncludingTrashedFlow(),
             _manifestVersion
-        ) { allFiles, allFolders, _ ->
-            val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
-            val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
-                .associateBy { it.virtualId!! }
-            val activeFolders = allFolders.filter { isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-            val uniqueAllFolders = deduplicateFolderEntities(activeFolders)
-            val uniqueAllFiles = allFiles
-                .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                .distinctBy { "${it.parentChatId}_${it.id}" }
-            DriveIndex(allFoldersById, allVirtualFoldersById, uniqueAllFolders, uniqueAllFiles, FolderStatsIndex(uniqueAllFiles, uniqueAllFolders, buildSplitIndex(allFiles)))
-        }
+        ) { files, folders, _ -> files to folders }
             .debounce(120)
+            .map { (allFiles, allFolders) ->
+                val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
+                val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
+                    .associateBy { it.virtualId!! }
+                val activeFolders = allFolders.filter { isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
+                val uniqueAllFolders = deduplicateFolderEntities(activeFolders)
+                val uniqueAllFiles = allFiles
+                    .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
+                    .distinctBy { "${it.parentChatId}_${it.id}" }
+                DriveIndex(allFoldersById, allVirtualFoldersById, uniqueAllFolders, uniqueAllFiles, FolderStatsIndex(uniqueAllFiles, uniqueAllFolders, buildSplitIndex(allFiles)))
+            }
+            .retryWhen { error, _ ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                Log.e("DriveRepo", "Index mapping failed", error)
+                kotlinx.coroutines.delay(1000)
+                true
+            }
             .flowOn(Dispatchers.Default)
             .shareIn(scope, SharingStarted.WhileSubscribed(120_000), replay = 1)
     }
 
+    @OptIn(FlowPreview::class)
     fun getItems(chatId: Long?, virtualParentId: String = "0", searchQuery: String = ""): Flow<List<DriveItem>> {
         val targetChatId = chatId ?: savedMessagesChatId
         val flow = if (searchQuery.isNotEmpty()) driveDao.searchGlobal(searchQuery)
@@ -2798,7 +2917,7 @@ class DriveRepository @Inject constructor(
         // and rebuilt only when the database changes, so opening or leaving a folder only reads that
         // folder's own rows.
         return combine(
-            flow,
+            flow.debounce { if (activeMoveCopyJobs.isEmpty()) 0L else 180L },
             driveIndexFlow,
             _folderColorVersion
         ) { entities, index, _ ->
@@ -2829,8 +2948,19 @@ class DriveRepository @Inject constructor(
                 .sortedByDescending { it.createdAt }
                 .map { entity ->
                     mapEntityToDriveItem(entity, uniqueAllFiles, uniqueAllFolders, statsIndex)
+                }.let { mapped ->
+                    val unique = uniqueDriveItems(mapped)
+                    CrashLog.record("items size=${unique.size} duplicates=${mapped.size - unique.size}")
+                    unique
                 }
-        }.debounce(35).distinctUntilChanged().flowOn(Dispatchers.Default)
+        }.debounce(35).distinctUntilChanged()
+            .retryWhen { error, _ ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                CrashLog.record("items mapping failed ${error.javaClass.simpleName}")
+                Log.e("DriveRepo", "Retrying item mapping", error)
+                kotlinx.coroutines.delay(1000)
+                true
+            }.flowOn(Dispatchers.Default)
     }
 
     fun fetchFiles(chatId: Long? = null, forceRefresh: Boolean = false) {
@@ -2838,19 +2968,19 @@ class DriveRepository @Inject constructor(
         val effectiveForce = forceRefresh || accountDatabaseManager.consumeNeedsFreshDriveSync()
         val targetChatId = chatId ?: savedMessagesChatId
         if (targetChatId == 0L) {
-            telegramClient.send(TdApi.GetMe()) { result ->
-                if (result is TdApi.User) {
+            val slot = activeSlot()
+            telegramClient.sendToSlot(slot, TdApi.GetMe()) { result ->
+                if (result is TdApi.User && activeSlot() == slot) {
                     savedMessagesChatId = result.id
                     _savedMessagesChatIdFlow.value = result.id
                     manifestPrefs.edit().putLong("saved_messages_chat_id", result.id).apply()
                     val now = System.currentTimeMillis()
                     lastFullSyncTimeMs = now
                     lastChatFetchTimeMs[savedMessagesChatId] = now
-                    scope.launch {
-                        // Materialize Saved Messages chat in TDLib before search/history on fresh installs.
-                        withTimeoutOrNull(10_000L) { sendTdSuspend(TdApi.CreatePrivateChat(result.id, true)) }
-                        fetchCloudManifest { syncFolders { loadAllDriveItems(savedMessagesChatId) } }
-                    }
+                    fetchCloudManifest { syncFolders { loadAllDriveItems(savedMessagesChatId) } }
+                } else if (activeSlot() == slot && savedMessagesChatId == 0L) {
+                    verificationDetail.value = "Saved Messages unavailable"
+                    scheduleManifestRetry(slot, 0L) {}
                 }
             }
         } else {
@@ -2862,7 +2992,9 @@ class DriveRepository @Inject constructor(
                 return
             }
             lastChatFetchTimeMs[targetChatId] = now
-            if (effectiveForce || !cloudManifestLoaded || now - lastFullSync >= 60_000L) {
+            if (VerificationPolicy.fresh(cloudManifestLoaded, verifiedElapsed, android.os.SystemClock.elapsedRealtime())) {
+                loadAllDriveItems(targetChatId)
+            } else if (effectiveForce || !cloudManifestLoaded || now - lastFullSync >= 60_000L) {
                 lastFullSyncTimeMs = now
                 fetchCloudManifest { syncFolders { loadAllDriveItems(targetChatId) } }
             } else {
@@ -2950,7 +3082,7 @@ class DriveRepository @Inject constructor(
                         val keepIds = (
                             allFetchedIds +
                                 recentlyCreatedMessageIds.keys.filter { it.first == chatId }.map { it.second } +
-                                pendingSendMetaMap.keys.filter { it.first == chatId }.map { it.second }
+                                pendingSendMetaMap.keys.filter { it.slot == activeSlot() && it.chatId == chatId }.map { it.messageId }
                             ).distinct()
                         driveDao.deleteFilesByChatNotInList(chatId, keepIds)
                     } else {
@@ -3051,7 +3183,7 @@ class DriveRepository @Inject constructor(
         if (isGalleryBackupMessage(chatId, message)) return null
         if (isVaultMessage(message)) return null
         if (isManifestFileMessage(message)) {
-            if (chatId == savedMessagesChatId &&
+            if (chatId == savedMessagesChatId && message.sendingState == null &&
                 message.id !in readPrimaryManifestFileIds &&
                 pendingDiscoveredManifestFileIds.add(message.id)
             ) {
@@ -3091,7 +3223,7 @@ class DriveRepository @Inject constructor(
                 } catch (e: Exception) { }
             } else if (text.startsWith(VFOLDER_META_PREFIX)) {
                 // Never resurrect virtual folders from history before cloud manifest is verified on a fresh install.
-                if (!cloudManifestLoaded && wasFreshInstallSession) return null
+                if (!cloudManifestLoaded) return null
                 try {
                     val jsonStartIndex = text.indexOf('{')
                     if (jsonStartIndex != -1) {
@@ -3166,7 +3298,7 @@ class DriveRepository @Inject constructor(
                             // It's a regular FileMetadata
                             val meta = json.decodeFromString<FileMetadata>(jsonStr)
                             val pendingOverride = if (savedMessagesChatId != 0L) {
-                                pendingSendMetaMap[savedMessagesChatId to meta.messageId]
+                                pendingSendMetaMap[SendKey(activeSlot(), savedMessagesChatId, meta.messageId)]
                             } else null
                             val effectiveVfId = pendingOverride?.virtualFolderId ?: meta.virtualFolderId ?: "0"
                             var shouldApplyMeta = false
@@ -3440,7 +3572,7 @@ class DriveRepository @Inject constructor(
      */
     private fun isAppManagedFile(chatId: Long, messageId: Long, caption: String, rawFileName: String): Boolean {
         val chat = if (chatId == 0L) savedMessagesChatId else chatId
-        if (pendingSendMetaMap.containsKey(chat to messageId) || recentlyCreatedMessageIds.containsKey(chat to messageId)) return true
+        if (pendingSendMetaMap.containsKey(SendKey(activeSlot(), chat, messageId)) || recentlyCreatedMessageIds.containsKey(chat to messageId)) return true
         if (currentManifest.secureFolderChatIds.contains(chatId)) return true
         val text = caption.trim()
         if (text.contains("[TD_SPLIT|") || text.contains("[VF:") || text.contains("[OTIME:") || text.contains("[ENC]") || text.contains(SplitCaption.EMPTY_ZERO_TAG)) return true
@@ -3487,7 +3619,7 @@ class DriveRepository @Inject constructor(
      */
     private fun getAndEnsureVirtualFolder(chatId: Long, messageId: Long, caption: String): String {
         val chat = if (chatId == 0L) savedMessagesChatId else chatId
-        val pendingId = pendingSendMetaMap[chat to messageId]?.virtualFolderId
+        val pendingId = pendingSendMetaMap[SendKey(activeSlot(), chat, messageId)]?.virtualFolderId
         val markId = currentItems()[fileMarkKey(chat, messageId)]?.takeIf { it.vfAt > 0L }?.vf
         val localVfId = getLocalFileVirtualParent(messageId, chat)
         val tagId = parseVirtualFolderTag(caption)?.takeIf { it != "0" }?.takeIf { vf ->
@@ -4947,7 +5079,7 @@ class DriveRepository @Inject constructor(
                             sourceDiskFile.length()
                         } else null
                         saveLocalFileOriginalTime(result.id, targetChatId, resolvedOrigTs)
-                        pendingSendMetaMap[targetChatId to result.id] = PendingSendMeta(
+                        pendingSendMetaMap[SendKey(uploadSlot, targetChatId, result.id)] = PendingSendMeta(
                             fileName = originalFileName,
                             virtualFolderId = resolvedVfId,
                             isEncrypted = isSecure,
@@ -4978,14 +5110,14 @@ class DriveRepository @Inject constructor(
                         }
 
                         val messageSendDeferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>? = if (result.sendingState != null) {
-                            val alreadyDone = completedMessageSends.remove(result.id)
+                            val alreadyDone = completedMessageSends.remove(SendKey(uploadSlot, targetChatId, result.id))
                             if (alreadyDone != null) {
                                 kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(alreadyDone)
-                            } else if (failedMessageSends.remove(result.id) == true) {
+                            } else if (failedMessageSends.remove(SendKey(uploadSlot, targetChatId, result.id)) == true) {
                                 // The failure arrived before this answer.
                                 kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(null)
                             } else {
-                                pendingMessageSends.getOrPut(result.id) { kotlinx.coroutines.CompletableDeferred() }
+                                pendingMessageSends.getOrPut(SendKey(uploadSlot, targetChatId, result.id)) { kotlinx.coroutines.CompletableDeferred() }
                             }
                         } else {
                             kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(result)
@@ -5028,8 +5160,8 @@ class DriveRepository @Inject constructor(
                     // This copy is not going to arrive: delete it (this also stops TDLib's upload) and
                     // forget it, so a new send starts clean and no half message stays in the chat.
                     runCatching { sendTdSuspend(TdApi.DeleteMessages(targetChatId, longArrayOf(temporaryMessageId), true)) }
-                    pendingMessageSends.remove(temporaryMessageId)
-                    pendingSendMetaMap.remove(targetChatId to temporaryMessageId)
+                    pendingMessageSends.remove(SendKey(uploadSlot, targetChatId, temporaryMessageId))
+                    pendingSendMetaMap.remove(SendKey(uploadSlot, targetChatId, temporaryMessageId))
                     runCatching { driveDao.deleteItemCompletely(temporaryMessageId, targetChatId) }
                 }
                 transferRepository.clearActiveSend(tempId)
@@ -5241,12 +5373,6 @@ class DriveRepository @Inject constructor(
     }
 
     /**
-     * Waits for the end of a message send (null = failed, stalled or cancelled). See [awaitSendOutcome].
-     */
-    private suspend fun awaitMessageSend(chatId: Long, temporaryId: Long, deferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?>): TdApi.Message? =
-        (awaitSendOutcome(chatId, temporaryId, deferred) as? SendOutcome.Sent)?.message
-
-    /**
      * Waits for the end of a message send. The success or failure update can be missed (for
      * example while Telegram restarts), so the temporary message is checked every 30 s: a failed
      * send ends the wait, and a message that is gone is looked up as sent (so one lost update can
@@ -5266,7 +5392,7 @@ class DriveRepository @Inject constructor(
         onSlowWait: ((Boolean) -> Unit)? = null
     ): SendOutcome {
         fun ended(message: TdApi.Message?): SendOutcome =
-            if (message != null) SendOutcome.Sent(message) else SendOutcome.Failed(failedSendErrors.remove(temporaryId))
+            if (message != null) SendOutcome.Sent(message) else SendOutcome.Failed(failedSendErrors.remove(SendKey(slot, chatId, temporaryId)))
         val normSlot = slot.ifBlank { "default" }
         val startedAt = System.currentTimeMillis()
         var lastCheck = startedAt
@@ -5279,13 +5405,13 @@ class DriveRepository @Inject constructor(
                 kotlinx.coroutines.withTimeoutOrNull(2_000L) { deferred.await() }
                 if (deferred.isCompleted) return ended(deferred.await())
                 if (temporaryId != 0L) {
-                    completedMessageSends.remove(temporaryId)?.let {
-                        pendingMessageSends.remove(temporaryId)
+                    completedMessageSends.remove(SendKey(slot, chatId, temporaryId))?.let {
+                        pendingMessageSends.remove(SendKey(slot, chatId, temporaryId))
                         return SendOutcome.Sent(it)
                     }
-                    if (failedMessageSends.remove(temporaryId) == true) {
-                        pendingMessageSends.remove(temporaryId)
-                        return SendOutcome.Failed(failedSendErrors.remove(temporaryId))
+                    if (failedMessageSends.remove(SendKey(slot, chatId, temporaryId)) == true) {
+                        pendingMessageSends.remove(SendKey(slot, chatId, temporaryId))
+                        return SendOutcome.Failed(failedSendErrors.remove(SendKey(slot, chatId, temporaryId)))
                     }
                 }
                 if (cancel?.isCompleted == true) return SendOutcome.Cancelled
@@ -5317,13 +5443,13 @@ class DriveRepository @Inject constructor(
                     is TdApi.Message -> {
                         val state = check.sendingState
                         if (state == null) {
-                            pendingMessageSends.remove(temporaryId)
-                            completedMessageSends.remove(temporaryId)
+                            pendingMessageSends.remove(SendKey(slot, chatId, temporaryId))
+                            completedMessageSends.remove(SendKey(slot, chatId, temporaryId))
                             return SendOutcome.Sent(check)
                         }
                         if (state is TdApi.MessageSendingStateFailed) {
-                            pendingMessageSends.remove(temporaryId)
-                            failedSendErrors.remove(temporaryId)
+                            pendingMessageSends.remove(SendKey(slot, chatId, temporaryId))
+                            failedSendErrors.remove(SendKey(slot, chatId, temporaryId))
                             val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(
                                 state.error?.code ?: 0,
                                 state.error?.message,
@@ -5367,9 +5493,9 @@ class DriveRepository @Inject constructor(
                         // Gone: sent (its update may still arrive) or deleted.
                         kotlinx.coroutines.withTimeoutOrNull(5_000L) { deferred.await() }
                         if (deferred.isCompleted) return ended(deferred.await())
-                        pendingMessageSends.remove(temporaryId)
-                        completedMessageSends.remove(temporaryId)?.let { return SendOutcome.Sent(it) }
-                        if (failedMessageSends.remove(temporaryId) == true) return SendOutcome.Failed(failedSendErrors.remove(temporaryId))
+                        pendingMessageSends.remove(SendKey(slot, chatId, temporaryId))
+                        completedMessageSends.remove(SendKey(slot, chatId, temporaryId))?.let { return SendOutcome.Sent(it) }
+                        if (failedMessageSends.remove(SendKey(slot, chatId, temporaryId)) == true) return SendOutcome.Failed(failedSendErrors.remove(SendKey(slot, chatId, temporaryId)))
                         Log.w("DriveRepo", "Send result of $temporaryId was missed; skipRefresh=$skipFolderRefreshOnMiss")
                         if (!skipFolderRefreshOnMiss) {
                             // Many sends (a Move/Copy batch) can miss their result at once: read the folder again
@@ -6267,9 +6393,9 @@ class DriveRepository @Inject constructor(
                         is SplitResumePlan.Action.Complete -> break
                         is SplitResumePlan.Action.Wait -> {
                             // TDLib is still sending this part (for example it continued after an app restart).
-                            val deferred = pendingMessageSends.getOrPut(action.messageId) { kotlinx.coroutines.CompletableDeferred() }
-                            completedMessageSends.remove(action.messageId)?.let { deferred.complete(it) }
-                            if (failedMessageSends.remove(action.messageId) == true) deferred.complete(null)
+                            val deferred = pendingMessageSends.getOrPut(SendKey(job.slot, job.chatId, action.messageId)) { kotlinx.coroutines.CompletableDeferred() }
+                            completedMessageSends.remove(SendKey(job.slot, job.chatId, action.messageId))?.let { deferred.complete(it) }
+                            if (failedMessageSends.remove(SendKey(job.slot, job.chatId, action.messageId)) == true) deferred.complete(null)
                             var userCancelled = false
                             // The part's file, so a send that stopped moving is noticed (3.15.0).
                             val partFileId = (kotlinx.coroutines.withTimeoutOrNull(20_000L) {
@@ -6278,7 +6404,7 @@ class DriveRepository @Inject constructor(
                             var stalled = false
                             val sent = kotlinx.coroutines.coroutineScope {
                                 val w = async {
-                                    when (val o = awaitSendOutcome(job.chatId, action.messageId, deferred, partFileId, laneCancelSignal)) {
+                                    when (val o = awaitSendOutcome(job.chatId, action.messageId, deferred, partFileId, laneCancelSignal, slot = job.slot)) {
                                         is SendOutcome.Sent -> o.message
                                         is SendOutcome.Stalled -> { stalled = true; null }
                                         is SendOutcome.Cancelled -> { userCancelled = true; null }
@@ -6640,14 +6766,14 @@ class DriveRepository @Inject constructor(
                 startTransferService()
                 transferRepository.holdService(rowKey, job.fileName + " · " + context.getString(R.string.upload_resuming))
                 try {
-                    val deferred = pendingMessageSends.getOrPut(action.messageId) { kotlinx.coroutines.CompletableDeferred() }
-                    completedMessageSends.remove(action.messageId)?.let { deferred.complete(it) }
-                    if (failedMessageSends.remove(action.messageId) == true) deferred.complete(null)
+                    val deferred = pendingMessageSends.getOrPut(SendKey(job.slot, job.chatId, action.messageId)) { kotlinx.coroutines.CompletableDeferred() }
+                    completedMessageSends.remove(SendKey(job.slot, job.chatId, action.messageId))?.let { deferred.complete(it) }
+                    if (failedMessageSends.remove(SendKey(job.slot, job.chatId, action.messageId)) == true) deferred.complete(null)
                     val fileId = (withTimeoutOrNull(20_000L) { sendForAccount(job.slot, TdApi.GetMessage(job.chatId, action.messageId)) } as? TdApi.Message)
                         ?.let { m -> (m.content as? TdApi.MessageDocument)?.document?.document?.id ?: (m.content as? TdApi.MessageVideo)?.video?.video?.id } ?: 0
                     transferRepository.registerActiveSend(rowKey, TransferRepository.ActiveSend(job.chatId, action.messageId, fileId, job.slot))
                     val signal = transferRepository.cancelSignal(rowKey)
-                    when (val outcome = awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal)) {
+                    when (val outcome = awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal, slot = job.slot)) {
                         is SendOutcome.Sent -> {
                             transferRepository.updateTransferManual(rowKey, 1f, TransferRepository.Status.COMPLETED)
                             homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = outcome.message.id)
@@ -7042,229 +7168,281 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    private fun traceDelete(stage: String, items: List<DriveItem>) {
+        val files = items.filterIsInstance<DriveItem.File>()
+        val folders = items.filterIsInstance<DriveItem.Folder>()
+        CrashLog.record("$stage count=${items.size} folders=${items.size-files.size} photos=${files.count { it.mimeType.startsWith("image/") }} " +
+            "videos=${files.count { it.mimeType.startsWith("video/") }} split=${files.count { it.isSplit }} " +
+            "channel=${files.count { it.parentChatId != 0L && it.parentChatId != savedMessagesChatId } + folders.count { !it.isVirtual }} " +
+            "virtual=${folders.count { it.isVirtual } + files.count { !it.virtualParentId.isNullOrEmpty() && it.virtualParentId != "0" }} state=${restoreStatus.value.javaClass.simpleName}")
+    }
+
     fun moveToTrash(items: List<DriveItem>) {
         if (items.isEmpty()) return
         val now = System.currentTimeMillis()
+        val slot = accountDatabaseManager.activeSlotId.value
         scope.launch {
-            val allDbItems = driveDao.getAllItemsSync()
-            val allDbFolders = allDbItems.filter { it.isFolder }
-            val filesBySplitGroup = allDbItems.asSequence()
-                .filter { !it.isFolder && !it.splitGroupId.isNullOrEmpty() }
-                .groupBy { it.splitGroupId!! }
-            val filesByVirtualParent = allDbItems.asSequence()
-                .filter { !it.isFolder }
-                .groupBy { it.virtualParentId ?: "0" }
-            val filesByChat = allDbItems.asSequence()
-                .filter { !it.isFolder }
-                .groupBy { it.parentChatId }
-            val virtualFoldersByChat = allDbFolders.asSequence()
-                .filter { it.isVirtual && it.virtualId != null }
-                .groupBy { it.parentChatId }
+            traceDelete("trash start", items)
+            try {
+                trashMutex.withLock {
+                    if (slot != accountDatabaseManager.activeSlotId.value) return@launch
+                    trashLocked(items, now, slot)
+                }
+                CrashLog.record("trash end")
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Moved to Trash (kept for 30 days)", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.e("DriveRepo", "Trash failed", e)
+                CrashLog.record("trash failed ${e.javaClass.simpleName}")
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Could not move all items to Trash", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
 
-            val trashedFiles = HashMap<String, Long>(items.size * 2)
-            val trashedFolders = HashMap<String, Long>()
-            val idsByChat = HashMap<Long, MutableList<Long>>()
-            val splitGroupsByChat = HashMap<Long, MutableList<String>>()
-            val virtualIdsToTrash = LinkedHashSet<String>()
-            val chatIdsToTrash = LinkedHashSet<Long>()
+    private suspend fun trashLocked(items: List<DriveItem>, now: Long, slot: String) {
+        val driveDao = accountDatabaseManager.getDatabase(slot).driveDao()
+        val allDbItems = if (items.any { it is DriveItem.Folder }) driveDao.getAllItemsSync()
+            else items.filterIsInstance<DriveItem.File>().mapNotNull { it.splitGroupId }
+                .distinct().chunked(500).flatMap { driveDao.splitSiblings(it) }
+        val allDbFolders = allDbItems.filter { it.isFolder }
+        val filesBySplitGroup = allDbItems.asSequence()
+            .filter { !it.isFolder && !it.splitGroupId.isNullOrEmpty() }
+            .groupBy { it.splitGroupId!! }
+        val filesByVirtualParent = allDbItems.asSequence()
+            .filter { !it.isFolder }
+            .groupBy { it.virtualParentId ?: "0" }
+        val filesByChat = allDbItems.asSequence()
+            .filter { !it.isFolder }
+            .groupBy { it.parentChatId }
+        val virtualFoldersByChat = allDbFolders.asSequence()
+            .filter { it.isVirtual && it.virtualId != null }
+            .groupBy { it.parentChatId }
 
-            items.forEach { item ->
-                when (item) {
-                    is DriveItem.File -> {
-                        idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
-                        if (item.splitGroupId != null) {
-                            splitGroupsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.splitGroupId)
-                            filesBySplitGroup[item.splitGroupId].orEmpty().forEach { part ->
-                                trashedFiles["${part.parentChatId}_${part.id}"] = now
-                                trashedFiles[part.id.toString()] = now
-                            }
+        val trashedFiles = HashMap<String, Long>(items.size * 2)
+        val trashedFolders = HashMap<String, Long>()
+        val idsByChat = HashMap<Long, MutableList<Long>>()
+        val splitGroupsByChat = HashMap<Long, MutableList<String>>()
+        val virtualIdsToTrash = LinkedHashSet<String>()
+        val chatIdsToTrash = LinkedHashSet<Long>()
+
+        items.forEach { item ->
+            when (item) {
+                is DriveItem.File -> {
+                    idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
+                    if (item.splitGroupId != null) {
+                        splitGroupsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.splitGroupId)
+                        filesBySplitGroup[item.splitGroupId].orEmpty().filter { it.parentChatId == item.parentChatId || it.parentChatId == 0L }.forEach { part ->
+                            trashedFiles["${part.parentChatId}_${part.id}"] = now
+                            trashedFiles[part.id.toString()] = now
                         }
-                        trashedFiles["${item.parentChatId}_${item.id}"] = now
-                        trashedFiles[item.id.toString()] = now
                     }
-                    is DriveItem.Folder -> {
-                        if (item.isCreating || (!item.isVirtual && item.id < 0L && item.telegramChatId < 0L)) {
-                            return@forEach
-                        }
-                        idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
-                        if (item.isVirtual && item.virtualId != null) {
-                            val descendantVirtualIds = collectDescendantVirtualIds(item.virtualId, allDbFolders)
-                            descendantVirtualIds.forEach { vid ->
-                                virtualIdsToTrash.add(vid)
-                                trashedFolders[vid] = now
-                                filesByVirtualParent[vid].orEmpty().forEach { childFile ->
-                                    trashedFiles["${childFile.parentChatId}_${childFile.id}"] = now
-                                    trashedFiles[childFile.id.toString()] = now
-                                }
-                            }
-                        } else {
-                            chatIdsToTrash.add(item.telegramChatId)
-                            trashedFolders[item.telegramChatId.toString()] = now
-                            filesByChat[item.telegramChatId].orEmpty().forEach { childFile ->
+                    trashedFiles["${item.parentChatId}_${item.id}"] = now
+                    trashedFiles[item.id.toString()] = now
+                }
+                is DriveItem.Folder -> {
+                    if (item.isCreating || (!item.isVirtual && item.telegramChatId == 0L)) {
+                        return@forEach
+                    }
+                    idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
+                    if (item.isVirtual && item.virtualId != null) {
+                        val descendantVirtualIds = collectDescendantVirtualIds(item.virtualId, allDbFolders)
+                        descendantVirtualIds.forEach { vid ->
+                            virtualIdsToTrash.add(vid)
+                            trashedFolders[vid] = now
+                            filesByVirtualParent[vid].orEmpty().forEach { childFile ->
                                 trashedFiles["${childFile.parentChatId}_${childFile.id}"] = now
                                 trashedFiles[childFile.id.toString()] = now
                             }
-                            virtualFoldersByChat[item.telegramChatId].orEmpty().forEach { vfEntity ->
-                                val vid = vfEntity.virtualId!!
-                                virtualIdsToTrash.add(vid)
-                                trashedFolders[vid] = now
-                            }
+                        }
+                    } else {
+                        chatIdsToTrash.add(item.telegramChatId)
+                        trashedFolders[item.telegramChatId.toString()] = now
+                        filesByChat[item.telegramChatId].orEmpty().forEach { childFile ->
+                            trashedFiles["${childFile.parentChatId}_${childFile.id}"] = now
+                            trashedFiles[childFile.id.toString()] = now
+                        }
+                        virtualFoldersByChat[item.telegramChatId].orEmpty().forEach { vfEntity ->
+                            val vid = vfEntity.virtualId!!
+                            virtualIdsToTrash.add(vid)
+                            trashedFolders[vid] = now
                         }
                     }
                 }
             }
-
-            // Single SQLite transaction so moving hundreds of files / multiple folders to Trash updates the UI in milliseconds.
-            driveDao.batchUpdateTrashState(
-                idsByChat = idsByChat,
-                splitGroupsByChat = splitGroupsByChat,
-                virtualIds = virtualIdsToTrash.toList(),
-                chatIds = chatIdsToTrash.toList(),
-                isTrashed = true,
-                trashedAt = now
-            )
-
-            updateItemMarks { m ->
-                trashedFiles.keys.forEach { k -> legacyFileKeyToMark(k)?.let { key -> m[key] = ItemMarksLogic.trashed(m[key], now) } }
-                trashedFolders.keys.forEach { k -> legacyFolderKeyToMark(k)?.let { key -> m[key] = ItemMarksLogic.trashed(m[key], now) } }
-            }
-            saveCloudManifest()
         }
+
+        // Single SQLite transaction so moving hundreds of files / multiple folders to Trash updates the UI in milliseconds.
+        driveDao.batchUpdateTrashState(
+            idsByChat = idsByChat,
+            splitGroupsByChat = splitGroupsByChat,
+            virtualIds = virtualIdsToTrash.toList(),
+            chatIds = chatIdsToTrash.toList(),
+            isTrashed = true,
+            trashedAt = now
+        )
+
+        if (slot != accountDatabaseManager.activeSlotId.value) return
+        updateItemMarks { m ->
+            trashedFiles.keys.forEach { k -> legacyFileKeyToMark(k)?.let { key -> m[key] = ItemMarksLogic.trashed(m[key], now) } }
+            trashedFolders.keys.forEach { k -> legacyFolderKeyToMark(k)?.let { key -> m[key] = ItemMarksLogic.trashed(m[key], now) } }
+        }
+        saveCloudManifest(localAlreadySaved = true)
     }
 
     fun restoreFromTrash(items: List<DriveItem>) {
         if (items.isEmpty()) return
+        val slot = activeSlot()
         scope.launch {
-            val allDbItems = driveDao.getAllItemsSync()
-            val allDbFolders = allDbItems.filter { it.isFolder }
-            val allVirtualFoldersById = allDbFolders.filter { it.isVirtual && it.virtualId != null }.associateBy { it.virtualId!! }
-            val filesBySplitGroup = allDbItems.asSequence()
-                .filter { !it.isFolder && !it.splitGroupId.isNullOrEmpty() }
-                .groupBy { it.splitGroupId!! }
-            val filesByVirtualParent = allDbItems.asSequence()
-                .filter { !it.isFolder }
-                .groupBy { it.virtualParentId ?: "0" }
-            val filesByChat = allDbItems.asSequence()
-                .filter { !it.isFolder }
-                .groupBy { it.parentChatId }
-            val virtualFoldersByChat = allDbFolders.asSequence()
-                .filter { it.isVirtual && it.virtualId != null }
-                .groupBy { it.parentChatId }
-
-            val restoredFileKeys = HashSet<String>(items.size * 2)
-            val restoredFolderKeys = HashSet<String>()
-            val idsByChat = HashMap<Long, MutableList<Long>>()
-            val splitGroupsByChat = HashMap<Long, MutableList<String>>()
-            val virtualIdsToRestore = LinkedHashSet<String>()
-            val chatIdsToRestore = LinkedHashSet<Long>()
-            val orphanRootFiles = ArrayList<Pair<Long, Long>>()
-
-            fun collectAncestorFolders(parentChatId: Long, virtualParentId: String?) {
-                if (parentChatId != 0L && parentChatId != savedMessagesChatId) {
-                    idsByChat.getOrPut(savedMessagesChatId) { ArrayList() }.add(parentChatId)
-                    restoredFolderKeys.add(parentChatId.toString())
+            if (!cloudManifestLoaded) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, R.string.sync_verifying_wait, Toast.LENGTH_LONG).show()
                 }
-                var curVf = virtualParentId ?: "0"
-                val visited = mutableSetOf<String>()
-                var depth = 0
-                while (curVf.isNotEmpty() && curVf != "0" && curVf.startsWith("vf_") && depth < 100 && visited.add(curVf)) {
-                    virtualIdsToRestore.add(curVf)
-                    restoredFolderKeys.add(curVf)
-                    val manifestVf = currentManifest.virtualFolders[curVf]
-                    val dbVf = allVirtualFoldersById[curVf]
-                    curVf = manifestVf?.parentId ?: dbVf?.virtualParentId ?: "0"
-                    depth++
-                }
+                fetchCloudManifest()
+                return@launch
             }
+            trashMutex.withLock {
+                if (activeSlot() == slot && cloudManifestLoaded) restoreLocked(items, slot)
+            }
+        }
+    }
 
-            items.forEach { item ->
-                when (item) {
-                    is DriveItem.File -> {
-                        idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
-                        if (item.splitGroupId != null) {
-                            splitGroupsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.splitGroupId)
-                            filesBySplitGroup[item.splitGroupId].orEmpty().forEach { part ->
-                                restoredFileKeys.add("${part.parentChatId}_${part.id}")
-                                restoredFileKeys.add(part.id.toString())
-                            }
-                        }
-                        restoredFileKeys.add("${item.parentChatId}_${item.id}")
-                        restoredFileKeys.add(item.id.toString())
+    private suspend fun restoreLocked(items: List<DriveItem>, slot: String) {
+        val driveDao = accountDatabaseManager.getDatabase(slot).driveDao()
+        val allDbItems = driveDao.getAllItemsSync()
+        val allDbFolders = allDbItems.filter { it.isFolder }
+        val allVirtualFoldersById = allDbFolders.filter { it.isVirtual && it.virtualId != null }.associateBy { it.virtualId!! }
+        val filesBySplitGroup = allDbItems.asSequence()
+            .filter { !it.isFolder && !it.splitGroupId.isNullOrEmpty() }
+            .groupBy { it.splitGroupId!! }
+        val filesByVirtualParent = allDbItems.asSequence()
+            .filter { !it.isFolder }
+            .groupBy { it.virtualParentId ?: "0" }
+        val filesByChat = allDbItems.asSequence()
+            .filter { !it.isFolder }
+            .groupBy { it.parentChatId }
+        val virtualFoldersByChat = allDbFolders.asSequence()
+            .filter { it.isVirtual && it.virtualId != null }
+            .groupBy { it.parentChatId }
 
-                        val vPid = item.virtualParentId
-                        if (!vPid.isNullOrEmpty() && vPid != "0" && vPid.startsWith("vf_")) {
-                            val folderExists = currentManifest.virtualFolders.containsKey(vPid) || allVirtualFoldersById.containsKey(vPid)
-                            if (!folderExists || currentManifest.deletedFolderIds.containsKey(vPid)) {
-                                // Parent virtual folder was permanently deleted; restore file to root My Drive
-                                orphanRootFiles.add(item.id to item.parentChatId)
-                            } else {
-                                collectAncestorFolders(item.parentChatId, vPid)
-                            }
-                        } else {
-                            collectAncestorFolders(item.parentChatId, null)
+        val restoredFileKeys = HashSet<String>(items.size * 2)
+        val restoredFolderKeys = HashSet<String>()
+        val idsByChat = HashMap<Long, MutableList<Long>>()
+        val splitGroupsByChat = HashMap<Long, MutableList<String>>()
+        val virtualIdsToRestore = LinkedHashSet<String>()
+        val chatIdsToRestore = LinkedHashSet<Long>()
+        val orphanRootFiles = ArrayList<Pair<Long, Long>>()
+
+        fun collectAncestorFolders(parentChatId: Long, virtualParentId: String?) {
+            if (parentChatId != 0L && parentChatId != savedMessagesChatId) {
+                idsByChat.getOrPut(savedMessagesChatId) { ArrayList() }.add(parentChatId)
+                restoredFolderKeys.add(parentChatId.toString())
+            }
+            var curVf = virtualParentId ?: "0"
+            val visited = mutableSetOf<String>()
+            var depth = 0
+            while (curVf.isNotEmpty() && curVf != "0" && curVf.startsWith("vf_") && depth < 100 && visited.add(curVf)) {
+                virtualIdsToRestore.add(curVf)
+                restoredFolderKeys.add(curVf)
+                val manifestVf = currentManifest.virtualFolders[curVf]
+                val dbVf = allVirtualFoldersById[curVf]
+                curVf = manifestVf?.parentId ?: dbVf?.virtualParentId ?: "0"
+                depth++
+            }
+        }
+
+        items.forEach { item ->
+            when (item) {
+                is DriveItem.File -> {
+                    idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
+                    if (item.splitGroupId != null) {
+                        splitGroupsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.splitGroupId)
+                        filesBySplitGroup[item.splitGroupId].orEmpty().forEach { part ->
+                            restoredFileKeys.add("${part.parentChatId}_${part.id}")
+                            restoredFileKeys.add(part.id.toString())
                         }
                     }
-                    is DriveItem.Folder -> {
-                        idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
-                        if (item.isVirtual && item.virtualId != null) {
-                            val descendantVirtualIds = collectDescendantVirtualIds(item.virtualId, allDbFolders)
-                            descendantVirtualIds.forEach { vid ->
-                                virtualIdsToRestore.add(vid)
-                                restoredFolderKeys.add(vid)
-                                filesByVirtualParent[vid].orEmpty().forEach { childFile ->
-                                    restoredFileKeys.add("${childFile.parentChatId}_${childFile.id}")
-                                    restoredFileKeys.add(childFile.id.toString())
-                                }
-                            }
-                            collectAncestorFolders(item.parentChatId, item.virtualParentId)
+                    restoredFileKeys.add("${item.parentChatId}_${item.id}")
+                    restoredFileKeys.add(item.id.toString())
+
+                    val vPid = item.virtualParentId
+                    if (!vPid.isNullOrEmpty() && vPid != "0" && vPid.startsWith("vf_")) {
+                        val folderExists = currentManifest.virtualFolders.containsKey(vPid) || allVirtualFoldersById.containsKey(vPid)
+                        if (!folderExists || currentManifest.deletedFolderIds.containsKey(vPid)) {
+                            // Parent virtual folder was permanently deleted; restore file to root My Drive
+                            orphanRootFiles.add(item.id to item.parentChatId)
                         } else {
-                            chatIdsToRestore.add(item.telegramChatId)
-                            restoredFolderKeys.add(item.telegramChatId.toString())
-                            filesByChat[item.telegramChatId].orEmpty().forEach { childFile ->
+                            collectAncestorFolders(item.parentChatId, vPid)
+                        }
+                    } else {
+                        collectAncestorFolders(item.parentChatId, null)
+                    }
+                }
+                is DriveItem.Folder -> {
+                    idsByChat.getOrPut(item.parentChatId) { ArrayList() }.add(item.id)
+                    if (item.isVirtual && item.virtualId != null) {
+                        val descendantVirtualIds = collectDescendantVirtualIds(item.virtualId, allDbFolders)
+                        descendantVirtualIds.forEach { vid ->
+                            virtualIdsToRestore.add(vid)
+                            restoredFolderKeys.add(vid)
+                            filesByVirtualParent[vid].orEmpty().forEach { childFile ->
                                 restoredFileKeys.add("${childFile.parentChatId}_${childFile.id}")
                                 restoredFileKeys.add(childFile.id.toString())
                             }
-                            virtualFoldersByChat[item.telegramChatId].orEmpty().forEach { vfEntity ->
-                                val vid = vfEntity.virtualId!!
-                                virtualIdsToRestore.add(vid)
-                                restoredFolderKeys.add(vid)
-                            }
+                        }
+                        collectAncestorFolders(item.parentChatId, item.virtualParentId)
+                    } else {
+                        chatIdsToRestore.add(item.telegramChatId)
+                        restoredFolderKeys.add(item.telegramChatId.toString())
+                        filesByChat[item.telegramChatId].orEmpty().forEach { childFile ->
+                            restoredFileKeys.add("${childFile.parentChatId}_${childFile.id}")
+                            restoredFileKeys.add(childFile.id.toString())
+                        }
+                        virtualFoldersByChat[item.telegramChatId].orEmpty().forEach { vfEntity ->
+                            val vid = vfEntity.virtualId!!
+                            virtualIdsToRestore.add(vid)
+                            restoredFolderKeys.add(vid)
                         }
                     }
                 }
             }
-
-            driveDao.batchUpdateTrashState(
-                idsByChat = idsByChat,
-                splitGroupsByChat = splitGroupsByChat,
-                virtualIds = virtualIdsToRestore.toList(),
-                chatIds = chatIdsToRestore.toList(),
-                isTrashed = false,
-                trashedAt = null
-            )
-
-            val restoredAt = System.currentTimeMillis()
-            if (orphanRootFiles.isNotEmpty()) {
-                orphanRootFiles.forEach { (msgId, chatId) ->
-                    driveDao.updateVirtualParentInChat(msgId, chatId, "0")
-                    saveLocalFileVirtualParent(msgId, chatId, "0")
-                }
-                synchronized(manifestLock) {
-                    val updatedMappings = currentManifest.fileMappings.toMutableMap()
-                    orphanRootFiles.forEach { (msgId, _) -> updatedMappings[msgId.toString()] = "0" }
-                    currentManifest = currentManifest.copy(fileMappings = updatedMappings)
-                }
-            }
-            updateItemMarks { m ->
-                orphanRootFiles.forEach { (msgId, chatId) ->
-                    val key = fileMarkKey(chatId, msgId)
-                    m[key] = ItemMarksLogic.placed(m[key], "0", restoredAt)
-                }
-                restoredFileKeys.forEach { k -> legacyFileKeyToMark(k)?.let { key -> if (m.containsKey(key)) m[key] = ItemMarksLogic.restored(m[key], restoredAt) } }
-                restoredFolderKeys.forEach { k -> legacyFolderKeyToMark(k)?.let { key -> if (m.containsKey(key)) m[key] = ItemMarksLogic.restored(m[key], restoredAt) } }
-            }
-            saveCloudManifest()
         }
+
+        if (!cloudManifestLoaded || slot != activeSlot()) return
+        driveDao.batchUpdateTrashState(
+            idsByChat = idsByChat,
+            splitGroupsByChat = splitGroupsByChat,
+            virtualIds = virtualIdsToRestore.toList(),
+            chatIds = chatIdsToRestore.toList(),
+            isTrashed = false,
+            trashedAt = null
+        )
+
+        if (slot != activeSlot()) return
+        val restoredAt = System.currentTimeMillis()
+        if (orphanRootFiles.isNotEmpty()) {
+            orphanRootFiles.forEach { (msgId, chatId) ->
+                driveDao.updateVirtualParentInChat(msgId, chatId, "0")
+                saveLocalFileVirtualParent(msgId, chatId, "0")
+            }
+            synchronized(manifestLock) {
+                val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                orphanRootFiles.forEach { (msgId, _) -> updatedMappings[msgId.toString()] = "0" }
+                currentManifest = currentManifest.copy(fileMappings = updatedMappings)
+            }
+        }
+        updateItemMarks { m ->
+            orphanRootFiles.forEach { (msgId, chatId) ->
+                val key = fileMarkKey(chatId, msgId)
+                m[key] = ItemMarksLogic.placed(m[key], "0", restoredAt)
+            }
+            restoredFileKeys.forEach { k -> legacyFileKeyToMark(k)?.let { key -> if (m.containsKey(key)) m[key] = ItemMarksLogic.restored(m[key], restoredAt) } }
+            restoredFolderKeys.forEach { k -> legacyFolderKeyToMark(k)?.let { key -> if (m.containsKey(key)) m[key] = ItemMarksLogic.restored(m[key], restoredAt) } }
+        }
+        saveCloudManifest(localAlreadySaved = true)
     }
 
     fun emptyTrash() {
@@ -7504,6 +7682,7 @@ class DriveRepository @Inject constructor(
      * trash, so the app never shows something as gone that is still in the cloud.
      */
     fun permanentlyDeleteItems(items: List<DriveItem>, slot: String = accountDatabaseManager.activeSlotId.value) {
+        traceDelete("permanent delete", items)
         scope.launch(Dispatchers.IO) {
             if (!cloudManifestLoaded) {
                 kotlinx.coroutines.withContext(Dispatchers.Main) {
@@ -7580,6 +7759,7 @@ class DriveRepository @Inject constructor(
             } else if (physicalManifestChanged && accountDatabaseManager.activeSlotId.value == slot) {
                 saveCloudManifest()
             }
+            CrashLog.record("permanent delete end failed=$failed")
             if (failed > 0) {
                 kotlinx.coroutines.withContext(Dispatchers.Main) {
                     Toast.makeText(context, context.getString(R.string.delete_not_confirmed, failed), Toast.LENGTH_LONG).show()
@@ -7724,7 +7904,10 @@ class DriveRepository @Inject constructor(
      * Deletes a virtual folder with everything in it. Returns false when Telegram did not confirm
      * every file delete: the folder then stays (in the trash) with the files that are still there.
      */
-    private suspend fun deleteVirtualFolderRecursive(slot: String, virtualId: String): Boolean {
+    private suspend fun deleteVirtualFolderRecursive(
+        slot: String, virtualId: String, visited: MutableSet<String> = hashSetOf(), depth: Int = 0
+    ): Boolean {
+        if (!cloudManifestLoaded || depth >= 100 || !visited.add(virtualId)) return false
         val driveDao = accountDatabaseManager.getDatabase(slot).driveDao()
         if (accountDatabaseManager.activeSlotId.value != slot) return false
         val children = driveDao.getItemsByVirtualParentSync(virtualId)
@@ -7732,7 +7915,7 @@ class DriveRepository @Inject constructor(
         // 1. Sub-folders first, then the files of this folder. Only confirmed deletes are forgotten.
         var allGone = true
         children.filter { it.isFolder && it.isVirtual }.forEach { sf ->
-            sf.virtualId?.let { if (!deleteVirtualFolderRecursive(slot, it)) allGone = false }
+            if (sf.virtualId == null || !deleteVirtualFolderRecursive(slot, sf.virtualId, visited, depth + 1)) return false
         }
         val childFiles = children.filter { !it.isFolder }
         val deleted = mutableListOf<DeletedFile>()
@@ -7996,6 +8179,28 @@ class DriveRepository @Inject constructor(
         runCatching { moveCopyJobStore.deleteForSlot(clean) }
     }
 
+    fun clearSplitNotices() { skippedSplits.value = emptyList() }
+
+    private fun showPaused(job: MoveCopyJob) {
+        if (activeSlot() == job.slot) pausedJobs.update { list -> list.filterNot { it.jobId == job.jobId } + job }
+    }
+
+    fun decidePausedJob(jobId: String, resume: Boolean) {
+        scope.launch {
+            val job = moveCopyJobStore.load(jobId) ?: return@launch
+            if (job.slot != activeSlot() || !job.pausedDueToCrash || activeMoveCopyJobs.containsKey(jobId)) return@launch
+            if (resume) {
+                val restarted = job.copy(pausedDueToCrash = false, totalResumeCount = 1,
+                    resumeLaunchCount = 1, lastLaunchProgressCount = job.progressUnits)
+                moveCopyJobStore.save(restarted)
+                launchMoveCopyJob(restarted)
+            } else {
+                cancelMoveCopyJob(jobId)
+            }
+            pausedJobs.update { list -> list.filterNot { it.jobId == jobId } }
+        }
+    }
+
     fun resumeMoveCopyJobs() {
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         scope.launch {
@@ -8021,6 +8226,7 @@ class DriveRepository @Inject constructor(
                     when (val decision = MoveCopyQueuePlanner.evaluateResumeLaunch(job)) {
                         is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop -> {
                             runCatching { moveCopyJobStore.save(decision.updatedJob) }
+                            showPaused(decision.updatedJob)
                             if (!job.pausedDueToCrash) {
                                 kotlinx.coroutines.withContext(Dispatchers.Main) {
                                     Toast.makeText(context, R.string.bg_op_stopped_crash_loop, Toast.LENGTH_LONG).show()
@@ -8074,8 +8280,10 @@ class DriveRepository @Inject constructor(
 
                 val files = itemsToProcess.filterIsInstance<DriveItem.File>()
                 val jobItems = ArrayList<MoveCopyJobItem>(files.size)
+                val seen = hashSetOf<Pair<Long, Long>>()
                 for (file in files) {
                     val fromChatId = if (file.parentChatId == 0L) slotSavedChatId else file.parentChatId
+                    if (fromChatId != slotSavedChatId && !seen.add(fromChatId to file.id)) continue
                     val fromVirtualId = file.virtualParentId ?: "0"
                     if (!isCopy && fromChatId == destChatId && fromVirtualId == destVirtualId) {
                         continue
@@ -8120,15 +8328,17 @@ class DriveRepository @Inject constructor(
                     totalResumeCount = 0,
                     lastLaunchProgressCount = 0
                 )
-                runCatching { moveCopyJobStore.save(job) }
-                    .onFailure { Log.e("DriveRepo", "Failed to save initial Move/Copy journal $jobId: ${it.message}", it) }
+                moveCopyJobStore.save(job)
                 moveCopyCallbacks[jobId] = onComplete
                 launchMoveCopyJob(job)
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 Log.e("DriveRepo", "moveOrCopyItems failed: ${t.message}", t)
-                kotlinx.coroutines.withContext(Dispatchers.Main) { onComplete(0) }
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.move_not_confirmed, itemsToProcess.size), Toast.LENGTH_LONG).show()
+                    onComplete(0)
+                }
             }
         }
     }
@@ -8148,6 +8358,19 @@ class DriveRepository @Inject constructor(
                     throw ce
                 } catch (t: Throwable) {
                     Log.e("DriveRepo", "Move/Copy job $jobId stopped unexpectedly: ${t.message}", t)
+                    CrashLog.record("move paused ${t.javaClass.simpleName}")
+                    if (slot == activeSlot() && jobId !in cancelledMoveCopyJobIds) {
+                        val paused = moveCopyJobStore.load(jobId)?.copy(pausedDueToCrash = true)
+                        if (paused != null) {
+                            runCatching { moveCopyJobStore.save(paused) }
+                                .onSuccess { showPaused(paused) }
+                                .onFailure {
+                                    scope.launch(Dispatchers.Main) {
+                                        Toast.makeText(context, "Move/Copy stopped. Could not save progress.", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                        }
+                    }
                 } finally {
                     val removed = synchronized(moveCopyLaunchLock) {
                         val self = myJob
@@ -8268,12 +8491,10 @@ class DriveRepository @Inject constructor(
                 is TdApi.Messages -> result.messages?.firstOrNull()
                 else -> null
             }
-            if (msg != null && destChatId != 0L) {
-                pendingSendMetaMap[destChatId to msg.id] = sendMeta
+            if (msg != null && msg.chatId == destChatId && destChatId != 0L && msg.sendingState != null) {
+                pendingSendMetaMap[SendKey(slot, destChatId, msg.id)] = sendMeta
                 recentlyCreatedMessageIds[destChatId to msg.id] = System.currentTimeMillis()
-                if (msg.sendingState != null) {
-                    pendingMessageSends.getOrPut(msg.id) { kotlinx.coroutines.CompletableDeferred() }
-                }
+                pendingMessageSends.getOrPut(SendKey(slot, destChatId, msg.id)) { kotlinx.coroutines.CompletableDeferred() }
             }
             if (resumed.compareAndSet(false, true) && continuation.isActive) {
                 runCatching { continuation.resume(result) }
@@ -8293,12 +8514,10 @@ class DriveRepository @Inject constructor(
                 val now = System.currentTimeMillis()
                 result.messages?.forEachIndexed { pos, msg ->
                     val meta = sendMetaByIndex.getOrNull(pos)
-                    if (msg != null && meta != null) {
-                        pendingSendMetaMap[destChatId to msg.id] = meta
+                    if (msg != null && msg.chatId == destChatId && meta != null && msg.sendingState != null) {
+                        pendingSendMetaMap[SendKey(slot, destChatId, msg.id)] = meta
                         recentlyCreatedMessageIds[destChatId to msg.id] = now
-                        if (msg.sendingState != null) {
-                            pendingMessageSends.getOrPut(msg.id) { kotlinx.coroutines.CompletableDeferred() }
-                        }
+                        pendingMessageSends.getOrPut(SendKey(slot, destChatId, msg.id)) { kotlinx.coroutines.CompletableDeferred() }
                     }
                 }
             }
@@ -8417,8 +8636,8 @@ class DriveRepository @Inject constructor(
                     pending?.cancel()
                 }
                 if (journalDirty && !isCancelled()) {
-                    runCatching { moveCopyJobStore.save(currentJob) }
-                        .onFailure { Log.w("DriveRepo", "Failed to flush Move/Copy journal $jobId: ${it.message}", it) }
+                    // Never acknowledge a failed checkpoint to the source-delete phase.
+                    moveCopyJobStore.save(currentJob)
                     journalDirty = false
                 }
             }
@@ -8431,8 +8650,8 @@ class DriveRepository @Inject constructor(
                 if (immediate) {
                     debouncedSaveJob?.cancel()
                     debouncedSaveJob = null
-                    runCatching { moveCopyJobStore.save(updated) }
-                        .onFailure { Log.w("DriveRepo", "Failed to save Move/Copy journal $jobId: ${it.message}", it) }
+                    journalDirty = true
+                    moveCopyJobStore.save(updated)
                     journalDirty = false
                 } else {
                     journalDirty = true
@@ -8514,8 +8733,11 @@ class DriveRepository @Inject constructor(
                 if (!isSameAccount()) return
                 val ok = runCatching {
                     withTimeoutOrNull(25_000L) {
-                        writeCloudManifestNow()
-                        true
+                        cloudManifestFetchMutex.withLock {
+                            if (!isSameAccount() || !cloudManifestLoaded) return@withLock false
+                            writeCloudManifestNow()
+                            true
+                        }
                     } == true
                 }.getOrDefault(false)
                 if (ok) return
@@ -8524,10 +8746,37 @@ class DriveRepository @Inject constructor(
             if (isSameAccount()) saveCloudManifest()
         }
 
+        val opened = mutableSetOf<Long>()
+        val chats = mutableMapOf<Long, TdApi.Chat>()
+        val sourceIds = currentJob.items.map { it.sourceChatId }.toSet()
+        val involvesChannel = (sourceIds + currentJob.destChatId).any { it != savedMessagesChatId }
+        CrashLog.record("move copy=${currentJob.isCopy} count=${currentJob.totalCount} sourceChannel=${sourceIds.any { it != savedMessagesChatId }} destChannel=${currentJob.destChatId != savedMessagesChatId} stage=start")
         publishProgress(currentJob)
         startTransferService()
 
         try {
+        if (involvesChannel) {
+            for (id in sourceIds + currentJob.destChatId) {
+                for (attempt in 0 until 3) {
+                    awaitNetworkAndFloodGate()
+                    val chat = withTimeoutOrNull(12_000) { sendForAccount(slot, TdApi.GetChat(id)) } as? TdApi.Chat
+                    val result = withTimeoutOrNull(12_000) { sendForAccount(slot, TdApi.OpenChat(id)) }
+                    if (result is TdApi.Ok) opened.add(id)
+                    if (chat != null && id in opened) {
+                        chats[id] = chat
+                        break
+                    }
+                    if (id == savedMessagesChatId) {
+                        withTimeoutOrNull(10_000) { sendForAccount(slot, TdApi.CreatePrivateChat(id, true)) }
+                    } else {
+                        withTimeoutOrNull(10_000) { sendForAccount(slot, TdApi.LoadChats(TdApi.ChatListMain(), 100)) }
+                    }
+                    kotlinx.coroutines.delay(MoveCopyQueuePlanner.computeBackoffMs(attempt, null))
+                }
+                check(id in chats) { "Move/Copy chat not loaded" }
+            }
+            CrashLog.record("move stage=opened count=${chats.size}")
+        }
         // 1. Instant atomic batch commit for Same-Chat Move items (Room + local prefs + ItemMarks + Cloud Manifest)
         if (!currentJob.isCopy && !currentJob.sameChatBatchedLocally) {
             if (!isSameAccount()) return
@@ -8629,6 +8878,7 @@ class DriveRepository @Inject constructor(
                 MoveCopyQueuePlanner.ResumeAction.SKIP_UNSUPPORTED_SPLIT
         }
         if (splitSkipIndices.isNotEmpty()) {
+            if (isSameAccount()) skippedSplits.update { old -> old + splitSkipIndices.map { currentJob.items[it].fileName } }
             mutateJob(immediate = true) { job ->
                 val nextItems = job.items.toMutableList()
                 for (idx in splitSkipIndices) {
@@ -8767,6 +9017,8 @@ class DriveRepository @Inject constructor(
                     currentJob.items[it].state == MoveCopyItemState.COPIED_AWAITING_DELETE
                 }
                 if (awaiting.size < minBatchSize || awaiting.isEmpty()) return@withLock 0
+                check(awaiting.all { (currentJob.items[it].destMessageId ?: 0L) > 0L })
+                CrashLog.record("move stage=delete checkpoint count=${awaiting.size}")
                 // Ensure every confirmed destination message id is flushed to the journal BEFORE deleting sources.
                 flushJournalNow()
                 var totalConfirmedDeleted = 0
@@ -8846,8 +9098,21 @@ class DriveRepository @Inject constructor(
             }
         }
 
-        // Flush any already-copied items awaiting delete from an interrupted previous run
+        // A destination can disappear while the app is stopped. Recheck a resumed journal
+        // before letting any earlier confirmation authorize a source deletion.
         if (!currentJob.isCopy) {
+            val awaiting = currentJob.items.filter { it.state == MoveCopyItemState.COPIED_AWAITING_DELETE }
+            for (chunk in awaiting.chunked(5)) {
+                awaitNetworkAndFloodGate()
+                val expected = chunk.map { checkNotNull(it.destMessageId) }.toSet()
+                val destination = currentJob.destChatId
+                val result = withTimeoutOrNull(30_000L) {
+                    sendForAccount(slot, TdApi.GetMessages(destination, expected.toLongArray()))
+                } as? TdApi.Messages
+                val present = result?.messages.orEmpty().filterNotNull()
+                    .filter { it.chatId == destination && it.sendingState == null }.map { it.id }.toSet()
+                check(expected == present && expected.size == chunk.size) { "Destination needs verification" }
+            }
             flushConfirmedSourceDeletes(minBatchSize = 1)
         }
 
@@ -8864,6 +9129,8 @@ class DriveRepository @Inject constructor(
         ) {
             if (records.isEmpty()) return
             val destChatId = currentJob.destChatId
+            check(records.all { it.finalMsg.chatId == destChatId && it.finalMsg.sendingState == null && it.finalMsg.id > 0L })
+            CrashLog.record("move stage=persist confirmed=${records.size}")
             val slotSavedChatId = savedMessagesChatId
             val destIsSavedMessages = destChatId == slotSavedChatId && slotSavedChatId != 0L
             val cleanDestVf = effectiveDestVfId.ifBlank { "0" }
@@ -8982,6 +9249,7 @@ class DriveRepository @Inject constructor(
                     entitiesToInsert.add(if (keepStar) finalEntity.copy(isStarred = true) else finalEntity)
                 }
             }
+            if (involvesChannel) check(entitiesToInsert.size == records.size) { "Destination indexing incomplete" }
             if (entitiesToInsert.isNotEmpty()) {
                 slotDao.insertItemsPreservingStarred(entitiesToInsert)
             }
@@ -9000,36 +9268,37 @@ class DriveRepository @Inject constructor(
             }
         }
 
-        // 5. Copy / Cross-Chat Move pipeline in rolling 50-item windows (low RAM, instant start, no 0/N freeze):
-        //    5A) Strictly-ascending sorted 25/50-item ForwardMessages fast path (1 RPC per 25-50 files!)
-        //    5B) Adaptive-paced single-item SendMessage pipeline with immediate ForwardMessages fallback
+        // 5. Use bounded windows for forwarding and individually paced sends.
         val copyOrMoveIndices = currentJob.items.indices.filter { idx ->
             MoveCopyQueuePlanner.classifyItem(currentJob.items[idx], currentJob.isCopy, currentJob.destChatId) ==
                 MoveCopyQueuePlanner.ResumeAction.COPY_OR_MOVE
         }
         if (copyOrMoveIndices.isNotEmpty()) {
             val effectiveDestVfId = currentJob.destVirtualId
-            val destIsChannel = currentJob.destChatId != savedMessagesChatId && run {
-                val chat = withTimeoutOrNull(15_000L) { sendForAccount(slot, TdApi.GetChat(currentJob.destChatId)) } as? TdApi.Chat
-                chat == null || chat.type !is TdApi.ChatTypePrivate
-            }
-            val forwardBatchCap = MoveCopyQueuePlanner.forwardBatchSize(destIsChannel)
+            val destIsChannel = involvesChannel && chats[currentJob.destChatId]?.type !is TdApi.ChatTypePrivate
+            val sourceIsChannel = sourceIds.any { it != savedMessagesChatId && chats[it]?.type !is TdApi.ChatTypePrivate }
+            val profile = MoveCopyQueuePlanner.profile(sourceIsChannel, destIsChannel, currentJob.totalResumeCount > 0)
+            val forwardBatchCap = profile.batchSize
+            CrashLog.record("move stage=plan sourceChannel=$sourceIsChannel destChannel=$destIsChannel batch=$forwardBatchCap workers=${profile.workers}")
             val batchPacer = MoveCopyQueuePlanner.AdaptiveRatePacer(MoveCopyQueuePlanner.PacingProfile.BATCH_FORWARD_CHUNK)
             val singlePacer = MoveCopyQueuePlanner.AdaptiveRatePacer(
-                if (destIsChannel) MoveCopyQueuePlanner.PacingProfile.CHANNEL_SEND
+                if (profile.channelPacing) MoveCopyQueuePlanner.PacingProfile.CHANNEL_SEND
                 else MoveCopyQueuePlanner.PacingProfile.SAVED_MESSAGES_SEND
             )
             val fwdOptions = TdApi.MessageSendOptions()
             val batchConfirmTimeoutMs = 60_000L
             val singleConfirmTimeoutMs = 90_000L
 
-            for (windowIndices in copyOrMoveIndices.chunked(MoveCopyQueuePlanner.PREFETCH_WINDOW_SIZE)) {
+            for (windowIndices in copyOrMoveIndices.chunked(profile.window)) {
                 if (isCancelled() || !isSameAccount()) break
+                CrashLog.record("move stage=prefetch size=${windowIndices.size}")
                 val prefetchedWindow = prefetchMessages(windowIndices)
+                val windowRecords = java.util.concurrent.ConcurrentLinkedQueue<ConfirmedCopyRecord>()
                 val batchCandidates = windowIndices.map { idx ->
                     val item = currentJob.items[idx]
                     val srcMsg = prefetchedWindow[item.sourceChatId to item.sourceMessageId]
-                    val canBatch = if (srcMsg != null && item.sentAtMs == 0L) {
+                    val canBatch = if (srcMsg != null && item.sentAtMs == 0L &&
+                        (!involvesChannel || MoveCopyQueuePlanner.allowBatch(srcMsg.mediaAlbumId, chats[item.sourceChatId]?.hasProtectedContent == true))) {
                         MoveCopyQueuePlanner.canFastBatchForwardCaption(
                             existingCaption = extractTdCaption(srcMsg),
                             fileName = item.fileName,
@@ -9121,7 +9390,15 @@ class DriveRepository @Inject constructor(
                                 when (fwdRes) {
                                     is TdApi.Messages -> {
                                         val returned = fwdRes.messages
-                                        if (returned == null || returned.size != sortedIndices.size) {
+                                        if (involvesChannel && !MoveCopyQueuePlanner.alignedReply(sortedIndices.size, returned?.size)) {
+                                            // Ambiguous positional mapping: never infer a destination or re-send blindly.
+                                            mutateJob { job ->
+                                                val rows = job.items.toMutableList()
+                                                for (idx in sortedIndices) rows[idx] = rows[idx].copy(state = MoveCopyItemState.SKIPPED)
+                                                job.copy(items = rows)
+                                            }
+                                            unitHandled = true
+                                        } else if (returned == null || returned.size != sortedIndices.size) {
                                             mutateJob(immediate = false) { job ->
                                                 val nextItems = job.items.toMutableList()
                                                 for (idx in sortedIndices) nextItems[idx] = nextItems[idx].copy(sentAtMs = 0L)
@@ -9139,6 +9416,7 @@ class DriveRepository @Inject constructor(
                                                         async {
                                                             confirmGate.withPermit {
                                                                 val tempMsg = returned[pos] ?: return@withPermit Triple(idx, null as TdApi.Message?, false)
+                                                                if (tempMsg.chatId != currentJob.destChatId) return@withPermit Triple(idx, null as TdApi.Message?, true)
                                                                 val tempId = tempMsg.id
                                                                 val confirmed: TdApi.Message?
                                                                 var timedOut = false
@@ -9146,12 +9424,12 @@ class DriveRepository @Inject constructor(
                                                                 if (tempMsg.sendingState == null) {
                                                                     confirmed = tempMsg
                                                                 } else {
-                                                                    val sendDeferred = pendingMessageSends.getOrPut(tempId) { kotlinx.coroutines.CompletableDeferred() }
-                                                                    val alreadyDone = completedMessageSends.remove(tempId)
+                                                                    val sendDeferred = pendingMessageSends.getOrPut(SendKey(slot, currentJob.destChatId, tempId)) { kotlinx.coroutines.CompletableDeferred() }
+                                                                    val alreadyDone = completedMessageSends.remove(SendKey(slot, currentJob.destChatId, tempId))
                                                                     confirmed = if (alreadyDone != null) {
                                                                         alreadyDone
-                                                                    } else if (failedMessageSends.remove(tempId) == true) {
-                                                                        failErr = failedSendErrors.remove(tempId)
+                                                                    } else if (failedMessageSends.remove(SendKey(slot, currentJob.destChatId, tempId)) == true) {
+                                                                        failErr = failedSendErrors.remove(SendKey(slot, currentJob.destChatId, tempId))
                                                                         null
                                                                     } else {
                                                                         val outcome = withTimeoutOrNull(batchConfirmTimeoutMs) {
@@ -9173,7 +9451,7 @@ class DriveRepository @Inject constructor(
                                                                             }
                                                                             null -> {
                                                                                 timedOut = true
-                                                                                completedMessageSends.remove(tempId)
+                                                                                completedMessageSends.remove(SendKey(slot, currentJob.destChatId, tempId))
                                                                                 null
                                                                             }
                                                                             else -> null
@@ -9186,8 +9464,8 @@ class DriveRepository @Inject constructor(
                                                                     Triple(idx, confirmed, false)
                                                                 } else {
                                                                     if (!timedOut) {
-                                                                        pendingMessageSends.remove(tempId)
-                                                                        pendingSendMetaMap.remove(currentJob.destChatId to tempId)
+                                                                        pendingMessageSends.remove(SendKey(slot, currentJob.destChatId, tempId))
+                                                                        pendingSendMetaMap.remove(SendKey(slot, currentJob.destChatId, tempId))
                                                                         slotDao.deleteItemCompletely(tempId, currentJob.destChatId)
                                                                         telegramClient.sendToSlot(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(tempId), true)) {}
                                                                     }
@@ -9235,7 +9513,8 @@ class DriveRepository @Inject constructor(
                                                 }
                                             }
                                             if (confirmedRecords.isNotEmpty()) {
-                                                persistConfirmedCrossChatBatch(confirmedRecords, effectiveDestVfId)
+                                                if (involvesChannel) windowRecords.addAll(confirmedRecords)
+                                                else persistConfirmedCrossChatBatch(confirmedRecords, effectiveDestVfId)
                                             }
                                             if (sawFlood) {
                                                 batchPacer.recordFloodWait()
@@ -9296,7 +9575,7 @@ class DriveRepository @Inject constructor(
                     .filter { currentJob.items[it].state == MoveCopyItemState.PENDING }
                 if (pendingSingleIndices.isNotEmpty()) {
                     val copyCursor = java.util.concurrent.atomic.AtomicInteger(0)
-                    val workerCount = MoveCopyQueuePlanner.crossChatWorkerCount(pendingSingleIndices.size, destIsChannel)
+                    val workerCount = minOf(pendingSingleIndices.size, profile.workers)
                     coroutineScope {
                         (0 until workerCount).map {
                             async {
@@ -9357,13 +9636,20 @@ class DriveRepository @Inject constructor(
                                             }
 
                                             val existingCaption = extractTdCaption(srcMsgObj)
-                                            val targetCaption = buildTargetCaption(
+                                            val rawCaption = buildTargetCaption(
                                                 existingCaption,
                                                 item.fileName,
                                                 effectiveDestVfId,
                                                 item.isEncrypted,
                                                 item.originalTimestamp
                                             )
+                                            val targetCaption = if (involvesChannel)
+                                                MoveCopyQueuePlanner.fitCaption(rawCaption, item.fileName) else rawCaption
+                                            if (targetCaption == null) {
+                                                updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                                break
+                                            }
+                                            val protectedSource = chats[item.sourceChatId]?.hasProtectedContent == true
                                             val formattedCaption = TdApi.FormattedText(targetCaption, emptyArray())
 
                                             // Crash-dedup: if killed mid-send previously, inspect destination history
@@ -9420,11 +9706,11 @@ class DriveRepository @Inject constructor(
                                                 if (confirmedMsg == null && pendingCandidate != null) {
                                                     val pMsg = pendingCandidate
                                                     tempMsgIdToReplace = pMsg.id
-                                                    val pDeferred = pendingMessageSends.getOrPut(pMsg.id) { kotlinx.coroutines.CompletableDeferred() }
-                                                    val alreadyDone = completedMessageSends.remove(pMsg.id)
+                                                    val pDeferred = pendingMessageSends.getOrPut(SendKey(slot, currentJob.destChatId, pMsg.id)) { kotlinx.coroutines.CompletableDeferred() }
+                                                    val alreadyDone = completedMessageSends.remove(SendKey(slot, currentJob.destChatId, pMsg.id))
                                                     val waited = if (alreadyDone != null) {
                                                         alreadyDone
-                                                    } else if (failedMessageSends.remove(pMsg.id) == true) {
+                                                    } else if (failedMessageSends.remove(SendKey(slot, currentJob.destChatId, pMsg.id)) == true) {
                                                         null
                                                     } else {
                                                         val outcome = withTimeoutOrNull(30_000L) {
@@ -9443,7 +9729,7 @@ class DriveRepository @Inject constructor(
                                                     if (waited != null && waited.sendingState == null) {
                                                         confirmedMsg = waited
                                                     } else {
-                                                        pendingMessageSends.remove(pMsg.id)
+                                                        pendingMessageSends.remove(SendKey(slot, currentJob.destChatId, pMsg.id))
                                                         runCatching {
                                                             sendForAccount(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(pMsg.id), true))
                                                         }
@@ -9503,6 +9789,10 @@ class DriveRepository @Inject constructor(
                                                     continue
                                                 }
 
+                                                if (initialSentMsg == null && protectedSource) {
+                                                    updateItemAt(idx) { it.copy(state = MoveCopyItemState.SKIPPED) }
+                                                    break
+                                                }
                                                 if (initialSentMsg == null) {
                                                     usedForwardFallback = true
                                                     val keepExistingCaption = MoveCopyQueuePlanner.canFastBatchForwardCaption(
@@ -9560,21 +9850,21 @@ class DriveRepository @Inject constructor(
 
                                                 val tempMsg = initialSentMsg
                                                 tempMsgIdToReplace = tempMsg.id
-                                                pendingSendMetaMap[currentJob.destChatId to tempMsg.id] = sendMeta
+                                                check(tempMsg.chatId == currentJob.destChatId) { "Unexpected send destination" }
                                                 recentlyCreatedMessageIds[currentJob.destChatId to tempMsg.id] = System.currentTimeMillis()
 
                                                 val sendDeferred = if (tempMsg.sendingState != null) {
-                                                    pendingMessageSends.getOrPut(tempMsg.id) { kotlinx.coroutines.CompletableDeferred() }
+                                                    pendingMessageSends.getOrPut(SendKey(slot, currentJob.destChatId, tempMsg.id)) { kotlinx.coroutines.CompletableDeferred() }
                                                 } else null
 
                                                 var sendTimedOut = false
                                                 var outcomeError: TdApi.Error? = null
                                                 confirmedMsg = if (sendDeferred != null) {
-                                                    val alreadyDone = completedMessageSends.remove(tempMsg.id)
+                                                    val alreadyDone = completedMessageSends.remove(SendKey(slot, currentJob.destChatId, tempMsg.id))
                                                     if (alreadyDone != null) {
                                                         alreadyDone
-                                                    } else if (failedMessageSends.remove(tempMsg.id) == true) {
-                                                        outcomeError = failedSendErrors.remove(tempMsg.id)
+                                                    } else if (failedMessageSends.remove(SendKey(slot, currentJob.destChatId, tempMsg.id)) == true) {
+                                                        outcomeError = failedSendErrors.remove(SendKey(slot, currentJob.destChatId, tempMsg.id))
                                                         null
                                                     } else {
                                                         val outcome = withTimeoutOrNull(singleConfirmTimeoutMs) {
@@ -9596,7 +9886,7 @@ class DriveRepository @Inject constructor(
                                                             }
                                                             null -> {
                                                                 sendTimedOut = true
-                                                                completedMessageSends.remove(tempMsg.id)
+                                                                completedMessageSends.remove(SendKey(slot, currentJob.destChatId, tempMsg.id))
                                                                 null
                                                             }
                                                             else -> null
@@ -9608,8 +9898,8 @@ class DriveRepository @Inject constructor(
 
                                                 if (confirmedMsg == null || confirmedMsg.sendingState != null) {
                                                     if (!sendTimedOut) {
-                                                        pendingMessageSends.remove(tempMsg.id)
-                                                        pendingSendMetaMap.remove(currentJob.destChatId to tempMsg.id)
+                                                        pendingMessageSends.remove(SendKey(slot, currentJob.destChatId, tempMsg.id))
+                                                        pendingSendMetaMap.remove(SendKey(slot, currentJob.destChatId, tempMsg.id))
                                                         slotDao.deleteItemCompletely(tempMsg.id, currentJob.destChatId)
                                                         telegramClient.sendToSlot(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(tempMsg.id), true)) {}
                                                     }
@@ -9628,7 +9918,7 @@ class DriveRepository @Inject constructor(
                                                     // If SendMessage failed asynchronously (e.g. FILE_REFERENCE_EXPIRED / MEDIA_EMPTY),
                                                     // immediately switch this item to ForwardMessages on the next loop instead of
                                                     // retrying the broken SendMessage repeatedly.
-                                                    if (!usedForwardFallback && !sendTimedOut) {
+                                                    if (!usedForwardFallback && !sendTimedOut && !protectedSource) {
                                                         forceForwardFallback = true
                                                         updateItemAt(idx, immediate = false) { it.copy(sentAtMs = 0L) }
                                                         continue
@@ -9651,6 +9941,7 @@ class DriveRepository @Inject constructor(
 
                                             // Destination message confirmed by Telegram (sendingState == null guaranteed)!
                                             val finalMsg = confirmedMsg
+                                            check(finalMsg.chatId == currentJob.destChatId && finalMsg.sendingState == null)
 
                                             // If ForwardMessages fallback was used and the caption still lacks the required
                                             // filename or [ENC] tag, update the caption before marking done or deleting source.
@@ -9708,21 +9999,10 @@ class DriveRepository @Inject constructor(
                                                 }
                                             }
 
-                                            persistConfirmedCrossChatBatch(
-                                                records = listOf(
-                                                    ConfirmedCopyRecord(
-                                                        idx = idx,
-                                                        item = item,
-                                                        finalMsg = finalMsg,
-                                                        tempMsgIdToReplace = tempMsgIdToReplace
-                                                    )
-                                                ),
-                                                effectiveDestVfId = effectiveDestVfId
-                                            )
-
-                                            if (!currentJob.isCopy) {
-                                                flushConfirmedSourceDeletes(minBatchSize = 25)
-                                            }
+                                            val record = ConfirmedCopyRecord(idx, item, finalMsg, tempMsgIdToReplace)
+                                            if (involvesChannel) windowRecords.add(record)
+                                            else persistConfirmedCrossChatBatch(listOf(record), effectiveDestVfId)
+                                            if (!currentJob.isCopy && !involvesChannel) flushConfirmedSourceDeletes(minBatchSize = 25)
                                             break
                                         }
                                     } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -9739,6 +10019,10 @@ class DriveRepository @Inject constructor(
                             }
                         }.awaitAll()
                     }
+                }
+                if (windowRecords.isNotEmpty()) {
+                    persistConfirmedCrossChatBatch(windowRecords.toList(), effectiveDestVfId)
+                    if (!currentJob.isCopy) flushConfirmedSourceDeletes(minBatchSize = 25)
                 }
                 flushJournalNow()
             }
@@ -9795,6 +10079,8 @@ class DriveRepository @Inject constructor(
         }
         } finally {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                opened.forEach { id -> telegramClient.sendToSlot(slot, TdApi.CloseChat(id)) {} }
+                CrashLog.record("move stage=end done=${currentJob.doneCount} skipped=${currentJob.skippedCount}")
                 if (!currentJob.isComplete && !isCancelled()) {
                     runCatching { flushJournalNow() }
                 } else {
@@ -9893,7 +10179,7 @@ class DriveRepository @Inject constructor(
                     if (sent == null || sent.size != chunk.size) { allCopied = false; break }
                     val deadline = System.currentTimeMillis() + MOVE_CONFIRM_TIMEOUT_MS + chunk.size * 1_000L
                     for (msg in sent) {
-                        val confirmed = msg?.let { confirmSentMessage(toChatId, it, deadline - System.currentTimeMillis()) }
+                        val confirmed = msg?.let { confirmSentMessage(toChatId, it, deadline - System.currentTimeMillis(), slot) }
                         if (confirmed == null) allCopied = false else copied += confirmed.id
                     }
                     if (!allCopied) break
@@ -9945,21 +10231,22 @@ class DriveRepository @Inject constructor(
      * The final message for [sent] once Telegram confirmed it, or null when the send failed or was not
      * confirmed within [timeoutMs].
      */
-    private suspend fun confirmSentMessage(chatId: Long, sent: TdApi.Message, timeoutMs: Long): TdApi.Message? {
+    private suspend fun confirmSentMessage(chatId: Long, sent: TdApi.Message, timeoutMs: Long, slot: String): TdApi.Message? {
+        if (sent.chatId != chatId || sent.sendingState is TdApi.MessageSendingStateFailed) return null
         if (sent.sendingState == null) return sent
-        completedMessageSends.remove(sent.id)?.let { return it }
-        if (failedMessageSends.remove(sent.id) == true) return null
-        val deferred = pendingMessageSends.getOrPut(sent.id) { kotlinx.coroutines.CompletableDeferred() }
+        completedMessageSends.remove(SendKey(slot, chatId, sent.id))?.let { return it }
+        if (failedMessageSends.remove(SendKey(slot, chatId, sent.id)) == true) return null
+        val deferred = pendingMessageSends.getOrPut(SendKey(slot, chatId, sent.id)) { kotlinx.coroutines.CompletableDeferred() }
         // The answer may have arrived while the waiter was being registered.
-        completedMessageSends.remove(sent.id)?.let { pendingMessageSends.remove(sent.id); return it }
-        if (failedMessageSends.remove(sent.id) == true) { pendingMessageSends.remove(sent.id); return null }
-        if (timeoutMs <= 0L) { pendingMessageSends.remove(sent.id); return null }
-        val confirmed = withTimeoutOrNull(timeoutMs) { awaitMessageSend(chatId, sent.id, deferred) }
-            ?: completedMessageSends[sent.id]
+        completedMessageSends.remove(SendKey(slot, chatId, sent.id))?.let { pendingMessageSends.remove(SendKey(slot, chatId, sent.id)); return it }
+        if (failedMessageSends.remove(SendKey(slot, chatId, sent.id)) == true) { pendingMessageSends.remove(SendKey(slot, chatId, sent.id)); return null }
+        if (timeoutMs <= 0L) { pendingMessageSends.remove(SendKey(slot, chatId, sent.id)); return null }
+        val confirmed = withTimeoutOrNull(timeoutMs) { (awaitSendOutcome(chatId, sent.id, deferred, slot = slot) as? SendOutcome.Sent)?.message }
+            ?: completedMessageSends[SendKey(slot, chatId, sent.id)]
         // Forget the answer once it was used (the update handler always records it).
-        completedMessageSends.remove(sent.id)
-        if (confirmed == null) pendingMessageSends.remove(sent.id)
-        return confirmed
+        completedMessageSends.remove(SendKey(slot, chatId, sent.id))
+        if (confirmed == null) pendingMessageSends.remove(SendKey(slot, chatId, sent.id))
+        return confirmed?.takeIf { it.chatId == chatId && it.sendingState == null }
     }
 
     fun getInternalCacheSize(): Flow<Long> = kotlinx.coroutines.flow.flow {
@@ -10517,11 +10804,12 @@ class DriveRepository @Inject constructor(
         val uploadsSnapshot = activeSyncUploads.entries.toList()
         activeSyncUploads.clear()
         uploadsSnapshot.forEach { (syncKey, info) ->
-            val (chatId, tempMsgId, tdFileId) = info
+            val (key, tdFileId) = info
+            val (_, chatId, tempMsgId) = key
             if (tempMsgId != 0L && chatId != 0L) {
-                pendingSendMetaMap.remove(chatId to tempMsgId)
-                pendingMessageSends.remove(tempMsgId)?.complete(null)
-                completedMessageSends.remove(tempMsgId)
+                pendingSendMetaMap.remove(key)
+                pendingMessageSends.remove(key)?.complete(null)
+                completedMessageSends.remove(key)
                 telegramClient.send(TdApi.DeleteMessages(chatId, longArrayOf(tempMsgId), true)) {}
                 scope.launch {
                     try {
@@ -10558,6 +10846,7 @@ class DriveRepository @Inject constructor(
         onProgress: ((Float) -> Unit)? = null
     ): Long? {
         if (!localFile.exists() || !localFile.isFile) return null
+        val syncSlot = activeSlot()
         val rootChat = ensureReadyChatIdSuspend()
         val resolvedChatId = if (targetChatId == 0L) rootChat else targetChatId
         if (resolvedChatId == 0L) return null
@@ -10644,14 +10933,14 @@ class DriveRepository @Inject constructor(
             tempMsgId = sendRes.id
             val tdFile = (sendRes.content as? TdApi.MessageDocument)?.document?.document
             tdFileId = tdFile?.id ?: 0
-            activeSyncUploads[tempId] = Triple(resolvedChatId, tempMsgId, tdFileId)
+            activeSyncUploads[tempId] = SendKey(syncSlot, resolvedChatId, tempMsgId) to tdFileId
 
             saveLocalFileOriginalTime(tempMsgId, resolvedChatId, origTs)
             saveLocalFileRename(tempMsgId, resolvedChatId, localFile.name)
             saveLocalFileVirtualParent(tempMsgId, resolvedChatId, resolvedVfId)
 
             // Set handledByCaller = true so we don't spam 100+ redundant text messages during batch sync
-            pendingSendMetaMap[resolvedChatId to tempMsgId] = PendingSendMeta(
+            pendingSendMetaMap[SendKey(syncSlot, resolvedChatId, tempMsgId)] = PendingSendMeta(
                 fileName = localFile.name,
                 virtualFolderId = resolvedVfId,
                 isEncrypted = isSecure,
@@ -10670,8 +10959,8 @@ class DriveRepository @Inject constructor(
             // Wait for TDLib to complete message send with live progress & stall protection
             val msgDeferred: kotlinx.coroutines.CompletableDeferred<TdApi.Message?> =
                 if (sendRes.sendingState != null) {
-                    completedMessageSends.remove(tempMsgId)?.let { kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(it) }
-                        ?: pendingMessageSends.getOrPut(tempMsgId) { kotlinx.coroutines.CompletableDeferred<TdApi.Message?>() }
+                    completedMessageSends.remove(SendKey(syncSlot, resolvedChatId, tempMsgId))?.let { kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(it) }
+                        ?: pendingMessageSends.getOrPut(SendKey(syncSlot, resolvedChatId, tempMsgId)) { kotlinx.coroutines.CompletableDeferred<TdApi.Message?>() }
                 } else {
                     kotlinx.coroutines.CompletableDeferred<TdApi.Message?>(sendRes)
                 }
@@ -10682,12 +10971,12 @@ class DriveRepository @Inject constructor(
             val startWaitMs = System.currentTimeMillis()
 
             while (!msgDeferred.isCompleted) {
-                val doneEarly = completedMessageSends.remove(tempMsgId)
+                val doneEarly = completedMessageSends.remove(SendKey(syncSlot, resolvedChatId, tempMsgId))
                 if (doneEarly != null) {
                     msgDeferred.complete(doneEarly)
                     break
                 }
-                if (failedMessageSends.remove(tempMsgId) == true) {
+                if (failedMessageSends.remove(SendKey(syncSlot, resolvedChatId, tempMsgId)) == true) {
                     msgDeferred.complete(null)
                     break
                 }
@@ -10731,7 +11020,7 @@ class DriveRepository @Inject constructor(
                         }
                     } else if (checkMsg is TdApi.Error) {
                         // Message with tempMsgId no longer exists; check if UpdateMessageSendSucceeded already completed
-                        val completed = completedMessageSends.remove(tempMsgId)
+                        val completed = completedMessageSends.remove(SendKey(syncSlot, resolvedChatId, tempMsgId))
                         if (completed != null) {
                             msgDeferred.complete(completed)
                             break
@@ -10819,9 +11108,9 @@ class DriveRepository @Inject constructor(
             val cancelSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
             if (tdFileId != 0) liveFileUploadBytes.remove(cancelSlot to tdFileId)
             if (tempMsgId != 0L) {
-                pendingSendMetaMap.remove(resolvedChatId to tempMsgId)
-                pendingMessageSends.remove(tempMsgId)?.cancel()
-                completedMessageSends.remove(tempMsgId)
+                pendingSendMetaMap.remove(SendKey(syncSlot, resolvedChatId, tempMsgId))
+                pendingMessageSends.remove(SendKey(syncSlot, resolvedChatId, tempMsgId))?.cancel()
+                completedMessageSends.remove(SendKey(syncSlot, resolvedChatId, tempMsgId))
                 telegramClient.send(TdApi.DeleteMessages(resolvedChatId, longArrayOf(tempMsgId), true)) {}
                 scope.launch {
                     try {

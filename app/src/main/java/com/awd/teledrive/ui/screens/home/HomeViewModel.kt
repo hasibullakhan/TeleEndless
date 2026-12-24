@@ -1,5 +1,7 @@
 package com.awd.teledrive.ui.screens.home
 
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.catch
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.awd.teledrive.core.ConnectivityObserver
@@ -116,7 +118,10 @@ class HomeViewModel @Inject constructor(
     private val _isSyncingMetadata = MutableStateFlow(false)
     val isSyncingMetadata = _isSyncingMetadata.asStateFlow()
 
-    val restoreStatus: StateFlow<com.awd.teledrive.domain.model.DriveRestoreStatus> = driveRepository.restoreStatus
+    val pausedMoves = driveRepository.pausedMoves
+    val splitNotices = driveRepository.splitNotices
+    fun clearSplitNotices() = driveRepository.clearSplitNotices()
+    fun decidePausedJob(id: String, resume: Boolean) = driveRepository.decidePausedJob(id, resume)
 
     /** The whole account's cloud usage: Drive + Gallery + Vault. */
     val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.usage.map { it.totalBytes }
@@ -414,9 +419,23 @@ class HomeViewModel @Inject constructor(
                 }
             }
 
-            FolderContent(folderContentKey(section, folderId, virtualId), sortedFolders + sortedFiles)
+            val sorted = sortedFolders + sortedFiles
+            val unique = sorted.distinctBy { it.uniqueKey }
+            com.awd.teledrive.core.CrashLog.record("items size=${unique.size} duplicates=${sorted.size - unique.size} section=$section")
+            FolderContent(folderContentKey(section, folderId, virtualId), unique)
         }
     }.flatMapLatest { it }
+        .retryWhen { error, attempt ->
+            if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+            android.util.Log.e("Home", "Drive list failed, resubscribing", error)
+            com.awd.teledrive.core.CrashLog.record("items failed ${error.javaClass.simpleName}")
+            kotlinx.coroutines.delay((attempt + 1).coerceAtMost(10) * 500L)
+            true
+        }
+        .catch { error ->
+            if (error !is Exception || error is kotlinx.coroutines.CancellationException) throw error
+            android.util.Log.e("Home", "List mapping failed", error)
+        }
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -700,10 +719,6 @@ class HomeViewModel @Inject constructor(
 
     fun refreshItems() {
         fetchItems(forceRefresh = true)
-    }
-
-    fun retryManifestSync() {
-        driveRepository.retryManifestSync()
     }
 
     private val uploadSubmissionMutex get() = submissionMutex

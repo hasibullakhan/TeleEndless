@@ -178,6 +178,31 @@ object MoveCopyQueuePlanner {
     const val SAVED_MESSAGES_FORWARD_BATCH_SIZE: Int = 20
     const val PREFETCH_WINDOW_SIZE: Int = 25
 
+    data class TransferProfile(val batchSize: Int, val workers: Int, val window: Int, val channelPacing: Boolean)
+
+    fun profile(sourceChannel: Boolean, destChannel: Boolean, resumed: Boolean): TransferProfile = when {
+        resumed && (sourceChannel || destChannel) -> TransferProfile(5, 1, 5, true)
+        sourceChannel -> TransferProfile(10, 1, 10, true)
+        else -> TransferProfile(forwardBatchSize(destChannel), crossChatWorkerCount(4, destChannel),
+            PREFETCH_WINDOW_SIZE, destChannel)
+    }
+
+    fun allowBatch(albumId: Long, protected: Boolean) = albumId == 0L && !protected
+
+    fun alignedReply(expected: Int, returned: Int?) = expected > 0 && returned == expected
+
+    /** Only the user-visible filename may be shortened. Never split UTF-16 surrogate pairs. */
+    fun fitCaption(caption: String, fileName: String): String? {
+        if (caption.length <= 1024) return caption
+        val name = fileName.trimStart()
+        if (name.isBlank() || !caption.startsWith(name)) return null
+        val suffix = caption.substring(name.length)
+        var end = 1024 - suffix.length
+        if (end <= 0) return null
+        if (name[end - 1].isHighSurrogate()) end--
+        return if (end == 0) null else name.take(end) + suffix
+    }
+
     fun forwardBatchSize(destIsChannel: Boolean): Int =
         if (destIsChannel) CHANNEL_FORWARD_BATCH_SIZE else SAVED_MESSAGES_FORWARD_BATCH_SIZE
 
@@ -492,7 +517,8 @@ object MoveCopyQueuePlanner {
         if (code == 429 || code >= 500 || code <= 0) return false
         val raw = message.orEmpty().uppercase()
         val norm = raw.replace('_', ' ').replace('\u2019', '\'')
-        if (norm.contains("FLOOD") ||
+        if (norm.contains("CHAT NOT FOUND") || norm.contains("CHAT NOT LOADED") ||
+            norm.contains("FLOOD") ||
             norm.contains("RETRY AFTER") ||
             norm.contains("TIMEOUT") ||
             norm.contains("NETWORK") ||

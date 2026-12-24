@@ -277,6 +277,37 @@ fun HomeScreen(
         }
     }
 
+    val paused by viewModel.pausedMoves.collectAsState()
+    val splits by viewModel.splitNotices.collectAsState()
+    val stopped = paused.firstOrNull()
+    if (splits.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = viewModel::clearSplitNotices,
+            title = { Text("Split files skipped (${splits.size})") },
+            text = {
+                Column {
+                    Text("All parts stay at the source. Copying split files or moving them between chats is unsupported.")
+                    LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                        items(splits) { name -> Text(name, Modifier.padding(vertical = 4.dp)) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = viewModel::clearSplitNotices) { Text("OK") } }
+        )
+    } else if (stopped != null) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(if (stopped.isCopy) "Copy paused" else "Move paused") },
+            text = { Text("Interrupted or chat unavailable. ${stopped.remainingCount} remaining for ${stopped.destLabel}. Resume at reduced speed or discard the remaining work. Existing copies will stay.") },
+            confirmButton = {
+                TextButton(onClick = { viewModel.decidePausedJob(stopped.jobId, true) }) { Text("Resume") }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.decidePausedJob(stopped.jobId, false) }) { Text("Discard") }
+            }
+        )
+    }
+
     HomeContent(
         items = items,
         incomingUploadsFlow = viewModel.folderIncomingUploads,
@@ -285,8 +316,6 @@ fun HomeScreen(
         uploadBatchSummary = viewModel.uploadBatchSummary,
         downloadBatchSummary = viewModel.downloadBatchSummary,
         activeBackgroundOps = viewModel.activeBackgroundOps,
-        restoreStatusFlow = viewModel.restoreStatus,
-        onRetryManifestSync = viewModel::retryManifestSync,
         totalStorageUsed = totalStorageUsed,
         userProfile = userProfile,
         searchQuery = searchQuery,
@@ -373,8 +402,6 @@ fun HomeContent(
     uploadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     downloadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>>? = null,
-    restoreStatusFlow: StateFlow<com.awd.teledrive.domain.model.DriveRestoreStatus>? = null,
-    onRetryManifestSync: () -> Unit = {},
     totalStorageUsed: Long,
     userProfile: TelegramUserProfile? = null,
     searchQuery: String,
@@ -888,8 +915,8 @@ fun HomeContent(
                 Button(
                     onClick = {
                         showDeleteConfirm?.let {
+                            com.awd.teledrive.core.CrashLog.record("delete $currentSection grid=$isGridView size=${items.size} selected=${selectedItems.size} search=${searchQuery.isNotBlank()}")
                             onDeleteItems(it)
-                            Toast.makeText(context, "Moved to Trash (kept for 30 days)", Toast.LENGTH_SHORT).show()
                         }
                         showDeleteConfirm = null
                         selectedItems = emptySet()
@@ -925,8 +952,8 @@ fun HomeContent(
                 Button(
                     onClick = {
                         showPermanentDeleteConfirm?.let {
+                            com.awd.teledrive.core.CrashLog.record("delete Trash grid=$isGridView size=${items.size} count=${it.size}")
                             onPermanentlyDeleteItems(it)
-                            Toast.makeText(context, "Permanently deleted", Toast.LENGTH_SHORT).show()
                         }
                         showPermanentDeleteConfirm = null
                         selectedItems = emptySet()
@@ -962,7 +989,6 @@ fun HomeContent(
                         onEmptyTrash()
                         showEmptyTrashConfirm = false
                         selectedItems = emptySet()
-                        Toast.makeText(context, "Trash emptied", Toast.LENGTH_SHORT).show()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 ) {
@@ -1457,7 +1483,6 @@ fun HomeContent(
             onRestoreClick = {
                 activeMenuDriveItem = null
                 onRestoreItems(listOf(menuItem))
-                Toast.makeText(context, "Restored \"${menuItem.name}\"", Toast.LENGTH_SHORT).show()
             },
             onDeleteForeverClick = {
                 activeMenuDriveItem = null
@@ -2070,7 +2095,6 @@ fun HomeContent(
                                             val toRestore = items.filter { it.uniqueKey in selectedItems }
                                             if (toRestore.isNotEmpty()) {
                                                 onRestoreItems(toRestore)
-                                                Toast.makeText(context, "Restored ${toRestore.size} item(s)", Toast.LENGTH_SHORT).show()
                                             }
                                             selectedItems = emptySet()
                                         }
@@ -2656,12 +2680,6 @@ fun HomeContent(
                         onCancelAllDownloads = onCancelAllDownloads
                     )
                     HomeBackgroundOpsBanner(activeBackgroundOps, onCancelBackgroundOp)
-                    if (restoreStatusFlow != null) {
-                        HomeRestoreStatusBanner(
-                            restoreStatusFlow = restoreStatusFlow,
-                            onRetry = onRetryManifestSync
-                        )
-                    }
 
                     // Contextual Section Banner for Trash, Recent, or Offline
                     if (currentSection == HomeSection.TRASH) {
@@ -2961,7 +2979,7 @@ private fun HomeItemsBody(
                             onShareClick = { onShareItem(item) },
                             onDownloadClick = { onDownloadFolder(item) },
                             onMoreClick = { if (!item.isCreating) onOpenItemMenu(item) },
-                            modifier = Modifier.animateItem()
+                            modifier = Modifier
                         )
                     }
                 }
@@ -3003,7 +3021,7 @@ private fun HomeItemsBody(
                                         onRemoveIncomingUpload(upload.id)
                                     }
                                 },
-                                modifier = Modifier.animateItem()
+                                modifier = Modifier
                             )
                         }
                     }
@@ -3023,7 +3041,7 @@ private fun HomeItemsBody(
                             onShareClick = { onShareItem(item) },
                             onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
                             onMoreClick = { onOpenItemMenu(item) },
-                            modifier = Modifier.animateItem()
+                            modifier = Modifier
                         )
                     }
                 }
@@ -3063,7 +3081,7 @@ private fun HomeItemsBody(
                             onShareClick = { onShareItem(item) },
                             onDownloadClick = { onDownloadFolder(item) },
                             onMoreClick = { if (!item.isCreating) onOpenItemMenu(item) },
-                            modifier = Modifier.animateItem()
+                            modifier = Modifier
                         )
                     }
                 }
@@ -3105,7 +3123,7 @@ private fun HomeItemsBody(
                                         onRemoveIncomingUpload(upload.id)
                                     }
                                 },
-                                modifier = Modifier.animateItem()
+                                modifier = Modifier
                             )
                         }
                     }
@@ -3125,7 +3143,7 @@ private fun HomeItemsBody(
                             onShareClick = { onShareItem(item) },
                             onDownloadClick = { onDownloadFile(item.id, item.parentChatId, item.name) },
                             onMoreClick = { onOpenItemMenu(item) },
-                            modifier = Modifier.animateItem()
+                            modifier = Modifier
                         )
                     }
                 }

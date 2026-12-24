@@ -259,7 +259,13 @@ fun SettingsScreen(
         userProfile = userProfile
     )
 
+    val restore by viewModel.driveRepository.restoreStatus.collectAsState()
+    val verified by viewModel.driveRepository.lastVerifiedAtMs.collectAsState()
+    val detail by viewModel.driveRepository.driveStateDetail.collectAsState()
+    val verifiedTime = if (verified > 0) java.text.DateFormat.getDateTimeInstance().format(java.util.Date(verified)) else ""
     SettingsContent(
+        driveState = com.awd.teledrive.data.repository.driveStateText(restore, verifiedTime, detail),
+        retryDrive = viewModel.driveRepository::retryManifestSync,
         uiState = uiState,
         isThumbnailAutoDownloadEnabled = isThumbnailAutoDownloadEnabled,
         galleryRowSubtitle = galleryRowSubtitle,
@@ -325,6 +331,8 @@ fun SettingsContent(
     onDismissCacheWarning: () -> Unit,
     showSecureStorageWarning: Boolean = false,
     onDismissSecureStorageWarning: () -> Unit = {},
+    driveState: String = "",
+    retryDrive: () -> Unit = {},
 ) {
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showLanguageRestartConfirm by remember { mutableStateOf(false) }
@@ -766,6 +774,13 @@ fun SettingsContent(
             }
 
             SettingsSection(title = stringResource(R.string.settings_section_sync)) {
+                SettingsClickableRow(
+                    icon = Icons.Default.Cloud,
+                    title = "Drive state",
+                    subtitle = driveState,
+                    trailing = { TextButton(onClick = retryDrive) { Text("Retry") } },
+                    onClick = retryDrive
+                )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
