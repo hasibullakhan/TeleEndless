@@ -39,10 +39,12 @@ data class SplitFileMaster(
     val chatId: Long = 0L
 )
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class TeleDriveManifest(
     val version: Int = 1,
-    val updatedAt: Long = System.currentTimeMillis() / 1000,
+    /** 0L means empty/uninitialized (never outranks a real cloud manifest). */
+    val updatedAt: Long = 0L,
     val virtualFolders: Map<String, VirtualFolder> = emptyMap(),
     val fileMappings: Map<String, String> = emptyMap(),
     val secureFolderChatIds: Set<Long> = emptySet(),
@@ -54,8 +56,37 @@ data class TeleDriveManifest(
     val trashedFolderIds: Map<String, Long> = emptyMap(),
     /** 2 = written by a version that keeps [items] (trash, stars, file places with times). */
     val stateVersion: Int = 0,
-    val items: Map<String, ItemMarks> = emptyMap()
+    val items: Map<String, ItemMarks> = emptyMap(),
+    /** Channel folder colors keyed by channel chatId string (migrated from local-only prefs). */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val channelFolderColors: Map<String, String> = emptyMap(),
+    /** Cloud-backed file renames keyed by "<chatId>_<messageId>" (survives reinstall even if caption edit fails). */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val fileRenames: Map<String, String> = emptyMap(),
+    /** Deterministic SHA-256 integrity checksum of canonical state for restore verification. */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val stateChecksum: String = ""
 )
+
+data class ManifestVerificationSummary(
+    val folderCount: Int,
+    val trashedFolderCount: Int,
+    val trashedFileCount: Int,
+    val starredCount: Int,
+    val fileMappingCount: Int,
+    val checksum: String,
+    val checksumVerified: Boolean,
+    val recoveredFromBackups: Boolean = false
+) {
+    val totalTrashedCount: Int get() = trashedFolderCount + trashedFileCount
+}
+
+sealed interface DriveRestoreStatus {
+    data object Idle : DriveRestoreStatus
+    data object Syncing : DriveRestoreStatus
+    data class Retrying(val attempt: Int, val nextRetrySec: Int) : DriveRestoreStatus
+    data class Verified(val summary: ManifestVerificationSummary, val restoredOnFreshInstall: Boolean) : DriveRestoreStatus
+}
 
 @Serializable
 data class CloudBackup(

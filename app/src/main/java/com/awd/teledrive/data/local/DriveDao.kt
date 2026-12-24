@@ -94,7 +94,10 @@ interface DriveDao {
     suspend fun insertItems(items: List<DriveItemEntity>)
 
     @Transaction
-    suspend fun insertItemsPreservingStarred(items: List<DriveItemEntity>) {
+    suspend fun insertItemsPreservingStarred(
+        items: List<DriveItemEntity>,
+        allowUntrash: Boolean = false
+    ) {
         if (items.isEmpty()) return
         val existingMap = HashMap<Pair<Long, Long>, DriveItemEntity>(items.size)
         items.groupBy { it.parentChatId }.forEach { (chatId, chatItems) ->
@@ -107,14 +110,16 @@ interface DriveDao {
         val merged = items.map { incoming ->
             val existing = existingMap[incoming.id to incoming.parentChatId]
             if (existing != null) {
+                // Fail safe toward Trash: never clear isTrashed during message scans unless
+                // explicitly permitted after the cloud manifest was verified loaded.
+                val finalTrashed = incoming.isTrashed || (!allowUntrash && existing.isTrashed)
+                val finalTrashedAt = if (finalTrashed) incoming.trashedAt ?: existing.trashedAt else null
                 incoming.copy(
                     // Stars: a star of this phone from before stars were kept in the cloud is kept until it
                     // has been copied there; an unstar from another phone is applied by the repository.
                     isStarred = existing.isStarred || incoming.isStarred,
-                    // Trash and folder come from the manifest when the message is read: they follow
-                    // what was decided on any phone (also a restore or a move to the top level).
-                    isTrashed = incoming.isTrashed,
-                    trashedAt = if (incoming.isTrashed) incoming.trashedAt ?: existing.trashedAt else null,
+                    isTrashed = finalTrashed,
+                    trashedAt = finalTrashedAt,
                     isOffline = existing.isOffline || incoming.isOffline,
                     offlinePath = existing.offlinePath ?: incoming.offlinePath,
                     localPath = incoming.localPath ?: existing.localPath,
@@ -328,16 +333,21 @@ interface DriveDao {
     suspend fun deleteAllVirtualFolders()
 
     @Transaction
-    suspend fun syncVirtualFolders(entities: List<DriveItemEntity>) {
+    suspend fun syncVirtualFolders(
+        entities: List<DriveItemEntity>,
+        allowUntrash: Boolean = false
+    ) {
         val existingMap = getAllVirtualFoldersSync().associateBy { it.virtualId }
         deleteAllVirtualFolders()
         val merged = entities.map { incoming ->
             val old = incoming.virtualId?.let { existingMap[it] }
             if (old != null) {
+                val finalTrashed = incoming.isTrashed || (!allowUntrash && old.isTrashed)
+                val finalTrashedAt = if (finalTrashed) incoming.trashedAt ?: old.trashedAt else null
                 incoming.copy(
                     isStarred = old.isStarred || incoming.isStarred,
-                    isTrashed = incoming.isTrashed,
-                    trashedAt = incoming.trashedAt,
+                    isTrashed = finalTrashed,
+                    trashedAt = finalTrashedAt,
                     isOffline = old.isOffline || incoming.isOffline
                 )
             } else {

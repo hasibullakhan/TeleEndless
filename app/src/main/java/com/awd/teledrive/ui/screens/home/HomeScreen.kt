@@ -285,6 +285,8 @@ fun HomeScreen(
         uploadBatchSummary = viewModel.uploadBatchSummary,
         downloadBatchSummary = viewModel.downloadBatchSummary,
         activeBackgroundOps = viewModel.activeBackgroundOps,
+        restoreStatusFlow = viewModel.restoreStatus,
+        onRetryManifestSync = viewModel::retryManifestSync,
         totalStorageUsed = totalStorageUsed,
         userProfile = userProfile,
         searchQuery = searchQuery,
@@ -371,6 +373,8 @@ fun HomeContent(
     uploadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     downloadBatchSummary: StateFlow<TransferBatchSummary?>? = null,
     activeBackgroundOps: StateFlow<List<TransferRepository.BackgroundOpProgress>>? = null,
+    restoreStatusFlow: StateFlow<com.awd.teledrive.domain.model.DriveRestoreStatus>? = null,
+    onRetryManifestSync: () -> Unit = {},
     totalStorageUsed: Long,
     userProfile: TelegramUserProfile? = null,
     searchQuery: String,
@@ -2652,6 +2656,12 @@ fun HomeContent(
                         onCancelAllDownloads = onCancelAllDownloads
                     )
                     HomeBackgroundOpsBanner(activeBackgroundOps, onCancelBackgroundOp)
+                    if (restoreStatusFlow != null) {
+                        HomeRestoreStatusBanner(
+                            restoreStatusFlow = restoreStatusFlow,
+                            onRetry = onRetryManifestSync
+                        )
+                    }
 
                     // Contextual Section Banner for Trash, Recent, or Offline
                     if (currentSection == HomeSection.TRASH) {

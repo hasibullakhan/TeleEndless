@@ -3,6 +3,14 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.17.9 (2026-12-24)
+
+**Fail-safe Trash & Cloud State Restore, Automatic Recovery, and Faster Fresh-Install Sync**
+- **Fixed Trash emptying and deleted folders resurfacing on fresh install:** Cloud manifest loading now verifies that all primary manifest files in Saved Messages are actually downloaded and decoded before marking cloud state as loaded, before allowing any un-trash or destructive Trash action, and before scanning old `#TELEDRIVE_VFOLDER_DATA` folder messages. Failed or incomplete reads never write an empty manifest or delete older manifests; instead they retry automatically with clear backoff and a live sync/retry status banner on Home.
+- **Zero destructive deletes during manifest reads + read-only backup recovery:** TeleEndless no longer deletes older manifest files unread during startup. All discovered primary manifests are merged deterministically (ignoring stale legacy text manifests once a v2 manifest file exists), and if Trash or deleted-folder records are missing on startup, the app automatically performs a read-only merge from any existing `#TELEDRIVE_MANIFEST_BACKUP_*` snapshots in Saved Messages. Automatic rotating cloud backups (keeping the newest 3 snapshots every 24 hours when state changes) now protect against future metadata loss.
+- **Hardened Trash, Starred, and Gallery cloud state consistency:** Fixed default manifest timestamp ranking (`updatedAt = 0L`), normalized seconds vs. milliseconds and `0_<msgId>` Saved Messages keys, prevented Room background scans from clearing Trash flags before cloud verification, checked split-file sibling trash state, and fixed `GalleryCloudState` so timeouts or unreadable state files never mark Gallery cloud state as loaded.
+- **Cloud-synced channel colors & file renames + much faster fresh-install restore:** Channel folder colors and renamed filenames now sync in the cloud manifest with integrity checksum verification (`stateChecksum`), and fresh installs initialize Saved Messages and chat lists cleanly, batch `#TELEDRIVE_VFOLDER_DATA` prefetch into a single manifest/Room update, download manifests in parallel, and eliminate redundant double history scans.
+
 ## 3.17.8 (2026-12-23)
 
 **Reliable uploads everywhere (Gallery, Home folders & Vault) + Move/Copy crash-loop fix**

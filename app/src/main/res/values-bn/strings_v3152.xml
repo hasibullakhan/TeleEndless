@@ -32,4 +32,12 @@
     <!-- Secure storage fallback warning (A5/#16) -->
     <string name="secure_storage_fallback_title">Phone-এর secure storage চালু হয়নি</string>
     <string name="secure_storage_fallback_msg">এই phone-এ Android Keystore খোলা যাচ্ছে না। গোপন key গুলো শুধু memory-তে রাখা হচ্ছে, app বন্ধ করলে সেভ থাকবে না। Phone restart করলে সাধারণত এটা ঠিক হয়ে যায়।</string>
+
+    <!-- Cloud manifest restore & verification status -->
+    <string name="sync_verifying_wait">ক্লাউড ডেটা এখনো যাচাই হচ্ছে। একটু অপেক্ষা করে আবার চেষ্টা করো।</string>
+    <string name="restore_syncing_banner">ড্রাইভের ডেটা ও ট্র্যাশ যাচাই হচ্ছে…</string>
+    <string name="restore_retrying_banner">ড্রাইভের ডেটা এখনো পড়া যায়নি — %1$d সেকেন্ড পর আবার চেষ্টা হবে</string>
+    <string name="restore_retry_now">আবার চেষ্টা</string>
+    <string name="restore_verified_summary">%1$dটি ফোল্ডার, %2$dটি ট্র্যাশ, %3$dটি স্টার যাচাই হয়ে রিস্টোর হয়েছে</string>
+    <string name="restore_recovered_backup_summary">ব্যাকআপ থেকে রিকভার হয়েছে: %1$dটি ফোল্ডার, %2$dটি ট্র্যাশ, %3$dটি স্টার</string>
 </resources>

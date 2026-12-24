@@ -16,9 +16,12 @@ import com.awd.teledrive.data.secure.MasterPasswordService
 import com.awd.teledrive.data.secure.SecureSessionManager
 import com.awd.teledrive.domain.model.CloudBackup
 import com.awd.teledrive.domain.model.DriveItem
+import com.awd.teledrive.domain.model.DriveRestoreStatus
 import com.awd.teledrive.domain.model.FileMetadata
 import com.awd.teledrive.domain.model.ItemMarks
 import com.awd.teledrive.domain.model.ItemMarksLogic
+import com.awd.teledrive.domain.model.ManifestStateLogic
+import com.awd.teledrive.domain.model.ManifestVerificationSummary
 import com.awd.teledrive.domain.model.MoveCopyDestination
 import com.awd.teledrive.domain.model.SplitFileMaster
 import com.awd.teledrive.domain.model.TeleDriveManifest
@@ -136,11 +139,22 @@ class DriveRepository @Inject constructor(
             _manifestVersion.value = _manifestVersion.value + 1
         }
     private var manifestMessageId: Long = 0
-    /** True once this account's cloud manifest was read in this process. Nothing is written to the cloud before that. */
+    /** True once this account's cloud manifest was read and verified in this process. Nothing is written or purged before that. */
     @Volatile private var cloudManifestLoaded = false
     @Volatile private var saveAfterLoadPending = false
     private var cloudSaveJob: kotlinx.coroutines.Job? = null
     private val manifestLock = Any()
+    private val cloudManifestFetchMutex = kotlinx.coroutines.sync.Mutex()
+    private val _restoreStatus = MutableStateFlow<DriveRestoreStatus>(DriveRestoreStatus.Idle)
+    val restoreStatus: StateFlow<DriveRestoreStatus> = _restoreStatus.asStateFlow()
+    @Volatile private var readPrimaryManifestFileIds: Set<Long> = emptySet()
+    @Volatile private var readPrimaryTextManifestIds: Set<Long> = emptySet()
+    @Volatile private var manifestRetryJob: kotlinx.coroutines.Job? = null
+    @Volatile private var manifestRetryAttempt: Int = 0
+    @Volatile private var wasFreshInstallSession: Boolean = false
+    @Volatile private var vfolderPrefetchComplete: Boolean = false
+    @Volatile private var autoBackupJob: kotlinx.coroutines.Job? = null
+    private val pendingDiscoveredManifestFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
     /**
      * True once, in this app run, the cloud manifest was read and Saved Messages (where every
      * virtual folder's data lives) was read to its end. Only then is a folder that is still unknown
@@ -560,6 +574,10 @@ class DriveRepository @Inject constructor(
             }
         cloudSaveJob?.cancel()
         cloudSaveJob = null
+        manifestRetryJob?.cancel()
+        manifestRetryJob = null
+        autoBackupJob?.cancel()
+        autoBackupJob = null
         virtualFolderSyncJob?.cancel()
         virtualFolderSyncJob = null
         synchronized(this) { synchronized(manifestLock) {
@@ -567,6 +585,12 @@ class DriveRepository @Inject constructor(
             _savedMessagesChatIdFlow.value = 0L
             currentManifest = TeleDriveManifest(updatedAt = 0L)
             manifestMessageId = 0L
+            readPrimaryManifestFileIds = emptySet()
+            readPrimaryTextManifestIds = emptySet()
+            manifestRetryAttempt = 0
+            vfolderPrefetchComplete = false
+            pendingDiscoveredManifestFileIds.clear()
+            _restoreStatus.value = DriveRestoreStatus.Idle
             driveStructureComplete = false
             savedMessagesHistoryComplete = false
             completedFilePathCache.clear()
@@ -616,6 +640,7 @@ class DriveRepository @Inject constructor(
             }
             manifestMessageId = manifestPrefs.getLong("manifest_message_id", 0L)
             val rawJson = manifestPrefs.getString("manifest_json", null)
+            wasFreshInstallSession = rawJson.isNullOrBlank()
             if (!rawJson.isNullOrBlank()) {
                 val decoded = json.decodeFromString<TeleDriveManifest>(rawJson)
                 currentManifest = sanitizeManifest(applyLocalRenames(decoded))
@@ -626,6 +651,7 @@ class DriveRepository @Inject constructor(
             }
         } catch (e: Exception) {
             Log.e("DriveRepo", "Failed to load local manifest: ${e.message}")
+            wasFreshInstallSession = true
             currentManifest = TeleDriveManifest(updatedAt = 0L)
         }
     }
@@ -750,6 +776,11 @@ class DriveRepository @Inject constructor(
         fallbackName: String
     ): String {
         getLocalFileRename(messageId, chatId)?.let { return it }
+        val normalizedChat = if (chatId == 0L) savedMessagesChatId else chatId
+        currentManifest.fileRenames["${normalizedChat}_$messageId"]?.takeIf { it.isNotBlank() }?.let { return it }
+        if (normalizedChat == savedMessagesChatId) {
+            currentManifest.fileRenames["0_$messageId"]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
         if (!splitOriginalName.isNullOrBlank()) {
             return cleanEncryptedFileName(splitOriginalName)
         }
@@ -766,7 +797,9 @@ class DriveRepository @Inject constructor(
     private fun applyLocalRenames(manifest: TeleDriveManifest): TeleDriveManifest {
         val allEntries = manifestPrefs.all
         val updatedFolders = manifest.virtualFolders.toMutableMap()
-        var changed = false
+        val updatedChannelColors = manifest.channelFolderColors.toMutableMap()
+        var foldersChanged = false
+        var channelColorsChanged = false
         allEntries.forEach { (key, value) ->
             if (key.startsWith("rename_") && value is String) {
                 val virtualId = key.removePrefix("rename_")
@@ -779,20 +812,33 @@ class DriveRepository @Inject constructor(
                         val existingTime = maxOf(existing.updatedAt, existing.createdAt)
                         if (renamedAt >= existingTime && (existing.name != newName || existing.updatedAt < renamedAt)) {
                             updatedFolders[virtualId] = existing.copy(name = newName, updatedAt = renamedAt)
-                            changed = true
+                            foldersChanged = true
                         }
                     }
                 }
             } else if (key.startsWith("folder_color_") && value is String) {
                 val folderKey = key.removePrefix("folder_color_")
                 val existing = updatedFolders[folderKey]
-                if (existing != null && existing.colorHex != value) {
+                if (existing != null && existing.colorHex != value.ifBlank { null }) {
                     updatedFolders[folderKey] = existing.copy(colorHex = value.ifBlank { null })
-                    changed = true
+                    foldersChanged = true
+                } else if (!folderKey.startsWith("vf_") && folderKey.toLongOrNull() != null) {
+                    val clean = value.trim()
+                    if (clean.isNotEmpty() && updatedChannelColors[folderKey] == null) {
+                        updatedChannelColors[folderKey] = clean
+                        channelColorsChanged = true
+                    }
                 }
             }
         }
-        return if (changed) manifest.copy(virtualFolders = updatedFolders) else manifest
+        return if (foldersChanged || channelColorsChanged) {
+            manifest.copy(
+                virtualFolders = if (foldersChanged) updatedFolders else manifest.virtualFolders,
+                channelFolderColors = if (channelColorsChanged) updatedChannelColors else manifest.channelFolderColors
+            )
+        } else {
+            manifest
+        }
     }
 
     private fun getResolvedFolderColor(isVirtual: Boolean, virtualId: String?, telegramChatId: Long): String? {
@@ -806,7 +852,7 @@ class DriveRepository @Inject constructor(
         } else if (isVirtual && virtualId != null) {
             currentManifest.virtualFolders[virtualId]?.colorHex?.takeIf { it.isNotBlank() }
         } else {
-            null
+            currentManifest.channelFolderColors[key]?.takeIf { it.isNotBlank() }
         }
         folderColorCache[key] = resolved ?: ""
         return resolved
@@ -820,9 +866,9 @@ class DriveRepository @Inject constructor(
             .putString("folder_color_$key", cleanColor ?: "")
             .apply()
 
+        val nowSec = System.currentTimeMillis() / 1000
         if (folder.isVirtual && folder.virtualId != null) {
             val vid = folder.virtualId
-            val nowSec = System.currentTimeMillis() / 1000
             var updatedFolder: VirtualFolder? = null
             var metaMsgId: Long? = null
             synchronized(manifestLock) {
@@ -853,6 +899,17 @@ class DriveRepository @Inject constructor(
                     ) {}
                 }
             }
+        } else {
+            synchronized(manifestLock) {
+                val updatedColors = currentManifest.channelFolderColors.toMutableMap()
+                if (cleanColor != null) updatedColors[key] = cleanColor else updatedColors.remove(key)
+                currentManifest = currentManifest.copy(
+                    channelFolderColors = updatedColors,
+                    updatedAt = maxOf(currentManifest.updatedAt, nowSec)
+                )
+                saveLocalManifest()
+            }
+            saveCloudManifest()
         }
         _folderColorVersion.value = System.currentTimeMillis()
     }
@@ -886,70 +943,315 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    fun retryManifestSync() {
+        manifestRetryJob?.cancel()
+        manifestRetryJob = null
+        fetchFiles(0L, forceRefresh = true)
+    }
+
+    private fun scheduleManifestRetry(slot: String, chatId: Long, onComplete: () -> Unit) {
+        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+        val attempt = (++manifestRetryAttempt).coerceAtMost(8)
+        val delaySec = when (attempt) {
+            1 -> 5
+            2 -> 15
+            3 -> 30
+            else -> 60
+        }
+        _restoreStatus.value = DriveRestoreStatus.Retrying(attempt, delaySec)
+        manifestRetryJob?.cancel()
+        manifestRetryJob = scope.launch {
+            kotlinx.coroutines.delay(delaySec * 1000L)
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot &&
+                savedMessagesChatId == chatId &&
+                !cloudManifestLoaded
+            ) {
+                fetchCloudManifest(onComplete)
+            }
+        }
+    }
+
+    private suspend fun searchManifestMessagesPaged(
+        slot: String,
+        chatId: Long,
+        query: String,
+        filter: TdApi.SearchMessagesFilter?,
+        maxPages: Int
+    ): Pair<List<TdApi.Message>, Boolean> {
+        val collected = ArrayList<TdApi.Message>()
+        var fromId = 0L
+        var exhausted = false
+        for (page in 0 until maxPages) {
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
+                return collected to false
+            }
+            val req = TdApi.SearchChatMessages()
+            req.chatId = chatId
+            req.query = query
+            req.fromMessageId = fromId
+            req.limit = 100
+            if (filter != null) req.filter = filter
+            val res = withTimeoutOrNull(20_000L) { sendForAccount(slot, req) }
+            val parsed = searchResultMessages(res) ?: return collected to false
+            val (msgs, next) = parsed
+            collected.addAll(msgs)
+            if (msgs.isEmpty() || next == 0L || next == fromId) {
+                exhausted = true
+                break
+            }
+            fromId = next
+        }
+        return collected to exhausted
+    }
+
+    private fun isPrimaryTextManifestMessage(msg: TdApi.Message): Boolean {
+        val content = msg.content as? TdApi.MessageText ?: return false
+        val text = content.text.text
+        return !text.contains(MANIFEST_BACKUP_PREFIX) && (
+            text.contains(MANIFEST_PREFIX) ||
+                (!text.startsWith(VFOLDER_META_PREFIX) && !text.startsWith(FILE_META_PREFIX) && text.contains("\"virtualFolders\""))
+            )
+    }
+
+    private fun isBackupManifestMessage(msg: TdApi.Message): Boolean = when (val content = msg.content) {
+        is TdApi.MessageText -> content.text.text.startsWith(MANIFEST_BACKUP_PREFIX)
+        is TdApi.MessageDocument -> content.caption?.text?.startsWith(MANIFEST_BACKUP_PREFIX) == true
+        else -> false
+    }
+
+    /**
+     * Fetches, downloads, verifies, and merges all cloud manifests for the active account.
+     *
+     * Safety invariants:
+     * - [cloudManifestLoaded] becomes true ONLY AFTER every discovered primary manifest file has
+     *   been downloaded & decoded (or absence is proven by complete search + history scan).
+     * - Never deletes any manifest message during read/recovery.
+     * - On fresh install, also discovers & merges `#TELEDRIVE_MANIFEST_BACKUP_*` read-only if the
+     *   primary manifest is missing or has no trash marks.
+     * - On any incomplete read or decode failure, keeps [cloudManifestLoaded] = false, blocks
+     *   destructive ops & cloud writes, and schedules automatic backoff retry.
+     */
     fun fetchCloudManifest(onComplete: () -> Unit = {}) {
         if (savedMessagesChatId == 0L) {
             onComplete()
             return
         }
         val chatId = savedMessagesChatId
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         scope.launch {
-            val found = LinkedHashMap<Long, TdApi.Message>()
-            // 1. Telegram's search for the manifest tag (text manifests and manifest files). Only a
-            // search that answered every page counts as "read": the manifest can be far older than
-            // the newest messages (Gallery backups), and writing or deleting on a partial read could
-            // replace the folders and the trash kept in the cloud. Not read -> tried again later.
-            var searchComplete = true
-            var fromId = 0L
-            for (page in 0 until 5) {
-                val req = TdApi.SearchChatMessages()
-                req.chatId = chatId
-                req.query = MANIFEST_PREFIX
-                req.fromMessageId = fromId
-                req.limit = 100
-                val res = withTimeoutOrNull(20_000L) { sendTdSuspend(req) }
-                val parsed = searchResultMessages(res)
-                if (parsed == null) {
-                    searchComplete = false
-                    break
+            cloudManifestFetchMutex.withLock {
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot || savedMessagesChatId != chatId) {
+                    return@withLock
                 }
-                val (msgs, next) = parsed
-                msgs.forEach { found[it.id] = it }
-                if (msgs.isEmpty() || next == 0L || next == fromId) break
-                fromId = next
-            }
-            // 2. The newest messages (the search index can lag behind a fresh edit).
-            val history = withTimeoutOrNull(20_000L) { sendTdSuspend(TdApi.GetChatHistory(chatId, 0, 0, 100, false)) } as? TdApi.Messages
-            history?.messages?.forEach { found[it.id] = it }
-            if (searchComplete && chatId == savedMessagesChatId) cloudManifestLoaded = true
-            try {
-                processManifestMessages(found.values.toList())
-            } catch (e: Exception) {
-                Log.e("DriveRepo", "Manifest processing failed: ${e.message}")
-            }
-            // Folder data messages are older than the files inside them, so a history read (newest
-            // first) would meet the files before their folders. Read the folder data first.
-            try {
-                var folderFrom = 0L
-                for (page in 0 until 20) {
-                    val req = TdApi.SearchChatMessages()
-                    req.chatId = chatId
-                    req.query = VFOLDER_META_PREFIX
-                    req.fromMessageId = folderFrom
-                    req.limit = 100
-                    val res = withTimeoutOrNull(20_000L) { sendTdSuspend(req) }
-                    val (msgs, next) = searchResultMessages(res) ?: break
-                    msgs.forEach { msg -> if (msg.chatId == chatId) mapMessageToEntity(chatId, msg) }
-                    if (msgs.isEmpty() || next == 0L || next == folderFrom) break
-                    folderFrom = next
+                manifestRetryJob?.cancel()
+                manifestRetryJob = null
+                _restoreStatus.value = DriveRestoreStatus.Syncing
+
+                // Ensure Saved Messages private chat is materialized in TDLib before searching on fresh installs.
+                withTimeoutOrNull(10_000L) { sendForAccount(slot, TdApi.CreatePrivateChat(chatId, true)) }
+
+                val found = LinkedHashMap<Long, TdApi.Message>()
+                // 1a. General search for primary manifests (text + captions).
+                val (textSearchMsgs, textSearchExhausted) = searchManifestMessagesPaged(
+                    slot = slot,
+                    chatId = chatId,
+                    query = MANIFEST_PREFIX,
+                    filter = null,
+                    maxPages = 10
+                )
+                textSearchMsgs.forEach { found[it.id] = it }
+
+                // 1b. Explicit document-filtered search (Telegram's text search can lag/miss document captions).
+                val (docSearchMsgs, docSearchExhausted) = searchManifestMessagesPaged(
+                    slot = slot,
+                    chatId = chatId,
+                    query = MANIFEST_PREFIX,
+                    filter = TdApi.SearchMessagesFilterDocument(),
+                    maxPages = 10
+                )
+                docSearchMsgs.forEach { found[it.id] = it }
+
+                // 2. Newest 100 messages (search index can lag behind a very recent write).
+                val historyObj = withTimeoutOrNull(20_000L) {
+                    sendForAccount(slot, TdApi.GetChatHistory(chatId, 0, 0, 100, false))
                 }
-            } catch (e: Exception) {
-                Log.w("DriveRepo", "Folder data search failed: ${e.message}")
-            }
-            if (cloudManifestLoaded) {
+                val recentComplete = historyObj is TdApi.Messages
+                (historyObj as? TdApi.Messages)?.messages?.forEach { found[it.id] = it }
+
+                // 3. Fallback bounded history walk when search+recent found 0 primary manifests (e.g. brand-new
+                // TDLib session where server search index missed older manifest files beyond message #100).
+                val hasPrimarySoFar = found.values.any { isManifestFileMessage(it) || isPrimaryTextManifestMessage(it) }
+                var fallbackScanComplete = true
+                if (!hasPrimarySoFar && recentComplete) {
+                    var cursor = (historyObj as? TdApi.Messages)?.messages?.lastOrNull()?.id ?: 0L
+                    var reachedHistoryEnd = cursor == 0L
+                    var pages = 0
+                    while (cursor != 0L && pages < 20) {
+                        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
+                            fallbackScanComplete = false
+                            break
+                        }
+                        val pageObj = withTimeoutOrNull(20_000L) {
+                            sendForAccount(slot, TdApi.GetChatHistory(chatId, cursor, 0, 100, false))
+                        } as? TdApi.Messages
+                        if (pageObj == null) {
+                            fallbackScanComplete = false
+                            break
+                        }
+                        val batch = pageObj.messages.filter { it.id != cursor }
+                        if (batch.isEmpty()) {
+                            reachedHistoryEnd = true
+                            break
+                        }
+                        batch.forEach { msg ->
+                            if (isManifestFileMessage(msg) || isPrimaryTextManifestMessage(msg) || isBackupManifestMessage(msg)) {
+                                found[msg.id] = msg
+                            }
+                        }
+                        if (found.values.any { isManifestFileMessage(it) || isPrimaryTextManifestMessage(it) }) {
+                            break
+                        }
+                        cursor = batch.last().id
+                        pages++
+                    }
+                    // If we scanned 20 pages without hitting end AND without finding any manifest, absence is
+                    // only proven if both server searches also completed cleanly.
+                    if (!reachedHistoryEnd && !textSearchExhausted && !docSearchExhausted) {
+                        fallbackScanComplete = false
+                    }
+                }
+
+                val discoveryComplete = textSearchExhausted && docSearchExhausted && recentComplete && fallbackScanComplete
+
+                val loadedOk = try {
+                    processManifestMessages(
+                        slot = slot,
+                        slotChatId = chatId,
+                        messages = found.values.toList(),
+                        discoveryComplete = discoveryComplete
+                    )
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.e("DriveRepo", "Manifest processing failed: ${e.message}", e)
+                    false
+                }
+
+                if (!loadedOk) {
+                    // Fail safe: never mark cloudManifestLoaded=true, never resurrect deleted folders from
+                    // #TELEDRIVE_VFOLDER_DATA, never write empty manifest, never purge trash.
+                    scheduleManifestRetry(slot, chatId, onComplete)
+                    if (!wasFreshInstallSession) {
+                        // Existing install can still display its local cache offline; fresh install waits for manifest.
+                        onComplete()
+                    }
+                    return@withLock
+                }
+
+                // 4. Prefetch all #TELEDRIVE_VFOLDER_DATA messages in a single batched manifest + DB update
+                // (avoids per-folder JSON serialization and Room wipes during fresh-install restore).
+                prefetchVirtualFolderMetadataBatched(slot, chatId)
+
                 migrateLocalStarsOnce()
                 purgeExpiredTrashItems()
+                maybeScheduleAutoBackup(slot, chatId)
+                onComplete()
             }
-            onComplete()
+        }
+    }
+
+    private suspend fun prefetchVirtualFolderMetadataBatched(slot: String, chatId: Long) {
+        try {
+            val discoveredFolders = ArrayList<Pair<Long, VirtualFolder>>()
+            val recoveredMsgIds = ArrayList<Long>()
+            val recoveredFolderIds = HashSet<String>()
+            var folderFrom = 0L
+            for (page in 0 until 20) {
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+                val req = TdApi.SearchChatMessages()
+                req.chatId = chatId
+                req.query = VFOLDER_META_PREFIX
+                req.fromMessageId = folderFrom
+                req.limit = 100
+                val res = withTimeoutOrNull(20_000L) { sendForAccount(slot, req) }
+                val (msgs, next) = searchResultMessages(res) ?: break
+                msgs.forEach { msg ->
+                    if (msg.chatId != chatId) return@forEach
+                    val text = (msg.content as? TdApi.MessageText)?.text?.text ?: return@forEach
+                    if (!text.startsWith(VFOLDER_META_PREFIX)) return@forEach
+                    val jsonStart = text.indexOf('{')
+                    if (jsonStart == -1) return@forEach
+                    runCatching { json.decodeFromString<VirtualFolder>(text.substring(jsonStart)) }.getOrNull()?.let { vf ->
+                        if (vf.name.startsWith("Recovered_")) {
+                            recoveredMsgIds.add(msg.id)
+                            recoveredFolderIds.add(vf.id)
+                        } else {
+                            discoveredFolders.add(msg.id to vf)
+                        }
+                    }
+                }
+                if (msgs.isEmpty() || next == 0L || next == folderFrom) break
+                folderFrom = next
+            }
+
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+
+            var manifestChanged = false
+            synchronized(manifestLock) {
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+                val nowSec = System.currentTimeMillis() / 1000
+                val updatedDeleted = currentManifest.deletedFolderIds.toMutableMap()
+                val updatedFolders = currentManifest.virtualFolders.toMutableMap()
+                val updatedMetaIds = currentManifest.folderMetadataIds.toMutableMap()
+
+                recoveredFolderIds.forEach { id ->
+                    updatedDeleted[id] = maxOf(updatedDeleted[id] ?: 0L, nowSec)
+                    manifestChanged = true
+                }
+
+                discoveredFolders.forEach { (msgId, vf) ->
+                    val deletedAt = updatedDeleted[vf.id]
+                    if (deletedAt != null && vf.createdAt <= deletedAt) return@forEach
+                    val existing = updatedFolders[vf.id]
+                    val vfEffectiveTime = maxOf(vf.updatedAt, vf.createdAt)
+                    val existingEffectiveTime = if (existing != null) maxOf(existing.updatedAt, existing.createdAt) else -1L
+                    if (existing == null || vfEffectiveTime > existingEffectiveTime) {
+                        updatedFolders[vf.id] = vf
+                        manifestChanged = true
+                    }
+                    if (updatedMetaIds[vf.id] != msgId) {
+                        updatedMetaIds[vf.id] = msgId
+                        manifestChanged = true
+                    }
+                }
+
+                if (manifestChanged) {
+                    currentManifest = ManifestStateLogic.withChecksum(
+                        sanitizeManifest(
+                            applyLocalRenames(
+                                currentManifest.copy(
+                                    virtualFolders = updatedFolders,
+                                    folderMetadataIds = updatedMetaIds,
+                                    deletedFolderIds = updatedDeleted
+                                )
+                            )
+                        )
+                    )
+                    saveLocalManifest()
+                }
+            }
+
+            if (recoveredMsgIds.isNotEmpty() && chatId != 0L) {
+                recoveredMsgIds.distinct().chunked(100).forEach { chunk ->
+                    telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+                }
+            }
+            vfolderPrefetchComplete = true
+            cleanupRecoveredFoldersInDb()
+            syncVirtualFoldersToDb(immediate = true)
+            reconcileTrashStatesInDb()
+        } catch (e: Exception) {
+            Log.w("DriveRepo", "Batched folder data prefetch failed: ${e.message}")
         }
     }
 
@@ -978,107 +1280,232 @@ class DriveRepository @Inject constructor(
         return runCatching { File(path).readText() }.getOrNull()
     }
 
-    private suspend fun processManifestMessages(messages: List<TdApi.Message>) {
-        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
-        val slotChatId = savedMessagesChatId
-        val manifestFiles = messages.filter { isManifestFileMessage(it) }.sortedBy { it.id }
-        val possibleManifests = messages.filter { msg ->
-            val content = msg.content
-            if (content is TdApi.MessageText) {
-                val text = content.text.text
-                // Only use primary #TELEDRIVE_MANIFEST messages (not manual backups) for live sync
-                !text.contains(MANIFEST_BACKUP_PREFIX) && (
-                    text.contains(MANIFEST_PREFIX) ||
-                    (!text.startsWith(VFOLDER_META_PREFIX) && !text.startsWith(FILE_META_PREFIX) && text.contains("\"virtualFolders\""))
-                )
-            } else false
-        }
+    private fun decodeManifestJson(rawText: String): TeleDriveManifest? {
+        val jsonStartIndex = rawText.indexOf('{')
+        if (jsonStartIndex == -1) return null
+        return runCatching {
+            json.decodeFromString<TeleDriveManifest>(rawText.substring(jsonStartIndex).trim())
+        }.onFailure {
+            Log.e("DriveRepo", "Error decoding manifest JSON: ${it.message}")
+        }.getOrNull()
+    }
 
-        if (possibleManifests.isEmpty() && manifestFiles.isEmpty()) {
-            // Always sanitize and sync local manifest + clean up Recovered_ folders even if no manifest message in first batch
-            synchronized(manifestLock) {
-                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
-                currentManifest = sanitizeManifest(applyLocalRenames(currentManifest))
-                saveLocalManifest()
-            }
-            scope.launch {
-                cleanupRecoveredFoldersInDb()
-                syncVirtualFoldersToDb()
-            }
-            return
-        }
+    /**
+     * Read-only discovery of `#TELEDRIVE_MANIFEST_BACKUP_*` messages in Saved Messages for
+     * first-run recovery when primary manifests are missing or lost trash marks. Never deletes anything.
+     */
+    private suspend fun discoverAndDecodeBackupManifests(
+        slot: String,
+        chatId: Long,
+        alreadySeenMessages: List<TdApi.Message>
+    ): List<TeleDriveManifest> {
+        val backupMsgs = LinkedHashMap<Long, TdApi.Message>()
+        alreadySeenMessages.filter { isBackupManifestMessage(it) }.forEach { backupMsgs[it.id] = it }
 
-        // Download newest manifest file before taking manifestLock to avoid blocking lock holders on I/O.
-        val newestFileManifest: TeleDriveManifest? = manifestFiles.lastOrNull()?.let { newest ->
-            val text = readManifestFile(newest, slot)
-            if (text != null) {
-                try {
-                    json.decodeFromString<TeleDriveManifest>(text.substring(text.indexOf('{').coerceAtLeast(0)).trim())
-                } catch (e: Exception) {
-                    Log.e("DriveRepo", "Error decoding manifest file: ${e.message}")
-                    null
+        val (textBackups, _) = searchManifestMessagesPaged(slot, chatId, MANIFEST_BACKUP_PREFIX, null, 5)
+        textBackups.filter { isBackupManifestMessage(it) }.forEach { backupMsgs[it.id] = it }
+
+        val (docBackups, _) = searchManifestMessagesPaged(
+            slot,
+            chatId,
+            MANIFEST_BACKUP_PREFIX,
+            TdApi.SearchMessagesFilterDocument(),
+            5
+        )
+        docBackups.filter { isBackupManifestMessage(it) }.forEach { backupMsgs[it.id] = it }
+
+        if (backupMsgs.isEmpty()) return emptyList()
+        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return emptyList()
+
+        val gate = kotlinx.coroutines.sync.Semaphore(3)
+        return coroutineScope {
+            backupMsgs.values.sortedBy { it.id }.map { msg ->
+                async {
+                    gate.withPermit {
+                        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@withPermit null
+                        val raw = when (val c = msg.content) {
+                            is TdApi.MessageText -> c.text.text
+                            is TdApi.MessageDocument -> readManifestFile(msg, slot)
+                            else -> null
+                        } ?: return@withPermit null
+                        decodeManifestJson(raw)
+                    }
                 }
-            } else null
+            }.awaitAll().filterNotNull()
+        }
+    }
+
+    /**
+     * Downloads, decodes, and merges all discovered primary manifests (and read-only recovery backups
+     * when needed). Returns true ONLY when state is complete & verified so [cloudManifestLoaded] may
+     * safely become true. Never deletes any manifest message here.
+     */
+    private suspend fun processManifestMessages(
+        slot: String,
+        slotChatId: Long,
+        messages: List<TdApi.Message>,
+        discoveryComplete: Boolean
+    ): Boolean {
+        val manifestFiles = messages.filter { isManifestFileMessage(it) }.sortedBy { it.id }
+        val possibleTextManifests = messages.filter { isPrimaryTextManifestMessage(it) }.sortedBy { it.date }
+
+        // 1. Download and decode ALL primary manifest files (bounded concurrency), never only the newest.
+        val decodedFiles = ArrayList<Pair<Long, TeleDriveManifest>>()
+        if (manifestFiles.isNotEmpty()) {
+            val gate = kotlinx.coroutines.sync.Semaphore(3)
+            val fileResults = coroutineScope {
+                manifestFiles.map { msg ->
+                    async {
+                        gate.withPermit {
+                            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
+                                return@withPermit msg.id to null
+                            }
+                            val text = readManifestFile(msg, slot)
+                            val decoded = if (text != null) decodeManifestJson(text) else null
+                            msg.id to decoded
+                        }
+                    }
+                }.awaitAll()
+            }
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return false
+            for ((msgId, parsed) in fileResults) {
+                if (parsed == null) {
+                    // Found a manifest file but could not download or decode it -> incomplete, do NOT proceed!
+                    Log.w("DriveRepo", "Manifest file $msgId could not be downloaded/decoded; aborting manifest load safely")
+                    return false
+                }
+                decodedFiles.add(msgId to parsed)
+            }
         }
 
-        // Abort if the user switched accounts while downloading the manifest file.
-        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
-
-        val discoveredId = possibleManifests
-            .filter { (it.content as? TdApi.MessageText)?.text?.text?.contains(MANIFEST_PREFIX) == true }
-            .maxByOrNull { it.date }?.id ?: 0L
-
-        val decodedTextManifests = possibleManifests.sortedBy { it.date }.mapNotNull { msg ->
-            val content = msg.content as? TdApi.MessageText ?: return@mapNotNull null
-            val text = content.text.text
-            val jsonStartIndex = text.indexOf('{')
-            if (jsonStartIndex == -1) return@mapNotNull null
-            try {
-                json.decodeFromString<TeleDriveManifest>(text.substring(jsonStartIndex).trim())
-            } catch (e: Exception) {
-                Log.e("DriveRepo", "Error decoding manifest: ${e.message}")
-                null
+        // 2. Decode all primary text manifests.
+        val decodedTexts = ArrayList<Pair<Long, TeleDriveManifest>>()
+        var primaryTextDecodeFailed = false
+        for (msg in possibleTextManifests) {
+            val content = msg.content as? TdApi.MessageText ?: continue
+            val parsed = decodeManifestJson(content.text.text)
+            if (parsed != null) {
+                decodedTexts.add(msg.id to parsed)
+            } else if (content.text.text.contains(MANIFEST_PREFIX)) {
+                primaryTextDecodeFailed = true
             }
+        }
+        if (primaryTextDecodeFailed && decodedFiles.none { it.second.stateVersion >= 2 }) {
+            Log.w("DriveRepo", "Primary text manifest failed to decode and no v2 file manifest present; aborting safely")
+            return false
+        }
+
+        // 3. If no primary manifest exists at all, we MUST have proven discoveryComplete (never assume empty on partial search).
+        if (decodedFiles.isEmpty() && decodedTexts.isEmpty() && !discoveryComplete) {
+            Log.w("DriveRepo", "No manifests found and discovery was incomplete; keeping cloudManifestLoaded=false")
+            return false
+        }
+
+        // 4. First-run / missing-trash recovery: read-only scan of #TELEDRIVE_MANIFEST_BACKUP_* messages
+        // (never deletes any manifest or backup message).
+        val primaryHasTrash = decodedFiles.any { (_, m) ->
+            m.trashedFileIds.isNotEmpty() || m.trashedFolderIds.isNotEmpty() ||
+                m.items.values.any { ItemMarksLogic.isTrashed(it) }
+        } || decodedTexts.any { (_, m) ->
+            m.trashedFileIds.isNotEmpty() || m.trashedFolderIds.isNotEmpty() ||
+                m.items.values.any { ItemMarksLogic.isTrashed(it) }
+        }
+        val backupManifests = if (decodedFiles.isEmpty() || (wasFreshInstallSession && !primaryHasTrash)) {
+            discoverAndDecodeBackupManifests(slot, slotChatId, messages)
+        } else {
+            emptyList()
+        }
+
+        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return false
+
+        val hasV2File = decodedFiles.any { it.second.stateVersion >= 2 }
+        val discoveredTextId = if (!hasV2File) {
+            possibleTextManifests
+                .filter { (it.content as? TdApi.MessageText)?.text?.text?.contains(MANIFEST_PREFIX) == true }
+                .maxByOrNull { it.date }?.id ?: 0L
+        } else {
+            0L
         }
 
         var hadRecoveredFolders = false
         var secureIdsToLoad: Set<Long> = emptySet()
+        var summary: ManifestVerificationSummary? = null
         synchronized(manifestLock) {
-            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
-            if (discoveredId != 0L) {
-                manifestMessageId = discoveredId
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return false
+            if (discoveredTextId != 0L) {
+                manifestMessageId = discoveredTextId
+            } else if (hasV2File) {
+                manifestMessageId = 0L
             }
-            var mergedManifest = currentManifest
-            if (newestFileManifest != null) {
-                mergedManifest = mergeManifests(mergedManifest, newestFileManifest)
-            }
-            decodedTextManifests.forEach { m ->
-                mergedManifest = mergeManifests(mergedManifest, m)
-            }
-            val sanitized = sanitizeManifest(applyLocalRenames(mergedManifest))
-            hadRecoveredFolders = sanitized != mergedManifest
+            val mergeResult = ManifestStateLogic.mergeCloudCandidates(
+                local = currentManifest,
+                fileManifests = decodedFiles.map { it.second },
+                textManifests = decodedTexts.map { it.second },
+                backupManifests = backupManifests,
+                savedMessagesChatId = slotChatId
+            )
+            val afterLocalRenames = applyLocalRenames(mergeResult.merged)
+            val sanitized = ManifestStateLogic.withChecksum(sanitizeManifest(afterLocalRenames))
+            hadRecoveredFolders = sanitized.virtualFolders != mergeResult.merged.virtualFolders ||
+                sanitized.deletedFolderIds != mergeResult.merged.deletedFolderIds
             currentManifest = sanitized
+            readPrimaryManifestFileIds = decodedFiles.map { it.first }.toSet()
+            readPrimaryTextManifestIds = decodedTexts.map { it.first }.toSet()
+            // ONLY mark cloudManifestLoaded=true here, AFTER full decode & merge succeeded!
+            cloudManifestLoaded = true
+            manifestRetryAttempt = 0
             saveLocalManifest()
             secureIdsToLoad = sanitized.secureFolderChatIds.toSet()
+            summary = ManifestStateLogic.summarize(
+                manifest = sanitized,
+                checksumVerified = mergeResult.summary.checksumVerified && ManifestStateLogic.verifyChecksum(sanitized),
+                recoveredFromBackups = mergeResult.recoveredFromBackups
+            )
+            folderColorCache.clear()
         }
 
-        if (newestFileManifest != null && slotChatId != 0L) {
-            val older = manifestFiles.dropLast(1).map { it.id }
-            if (older.isNotEmpty()) {
-                older.distinct().chunked(100).forEach { chunk ->
-                    telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotChatId, chunk.toLongArray(), true)) {}
-                }
-            }
+        summary?.let { s ->
+            _restoreStatus.value = DriveRestoreStatus.Verified(
+                summary = s,
+                restoredOnFreshInstall = wasFreshInstallSession
+            )
+            _folderColorVersion.value = System.currentTimeMillis()
         }
 
-        scope.launch {
-            cleanupRecoveredFoldersInDb()
-            syncVirtualFoldersToDb()
-        }
-        if (hadRecoveredFolders && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+        // Note: We intentionally DO NOT delete older manifest files here during read!
+        // Cleanup of superseded primary manifests happens ONLY in writeCloudManifestNow AFTER
+        // a newly merged canonical manifest write is confirmed stored by Telegram.
+        val needsCanonicalPersist = (hadRecoveredFolders || summary?.recoveredFromBackups == true || decodedFiles.size > 1) &&
+            accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
+        if (needsCanonicalPersist) {
             saveCloudManifest()
         }
-        secureIdsToLoad.forEach { chatId -> loadAllDriveItems(chatId) }
+        secureIdsToLoad.forEach { cid -> loadAllDriveItems(cid) }
+        return true
+    }
+
+    /** Queues download & merge of a manifest file discovered late during full Saved Messages history scan. */
+    private fun mergeDiscoveredManifestFileAsync(msg: TdApi.Message) {
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val chatId = savedMessagesChatId
+        if (chatId == 0L || msg.chatId != chatId) return
+        scope.launch {
+            try {
+                val raw = readManifestFile(msg, slot) ?: return@launch
+                val parsed = decodeManifestJson(raw) ?: return@launch
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@launch
+                synchronized(manifestLock) {
+                    if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@launch
+                    currentManifest = mergeManifests(currentManifest, parsed)
+                    readPrimaryManifestFileIds = readPrimaryManifestFileIds + msg.id
+                    saveLocalManifest()
+                }
+                syncVirtualFoldersToDb(immediate = true)
+                reconcileTrashStatesInDb()
+            } catch (e: Exception) {
+                Log.w("DriveRepo", "Late manifest file ${msg.id} merge failed: ${e.message}")
+            }
+        }
     }
 
     private fun sanitizeManifest(manifest: TeleDriveManifest): TeleDriveManifest {
@@ -1123,95 +1550,25 @@ class DriveRepository @Inject constructor(
     }
 
     private fun mergeManifests(base: TeleDriveManifest, other: TeleDriveManifest): TeleDriveManifest {
-        val mergedDeletedIds = base.deletedFolderIds.toMutableMap()
-        other.deletedFolderIds.forEach { (id, delTime) ->
-            val existingDel = mergedDeletedIds[id] ?: 0L
-            if (delTime > existingDel) mergedDeletedIds[id] = delTime
-        }
-
-        val mergedFolders = base.virtualFolders.toMutableMap()
-        other.virtualFolders.forEach { (id, vf) ->
-            if (vf.name.startsWith("Recovered_")) {
-                mergedDeletedIds[id] = maxOf(mergedDeletedIds[id] ?: 0L, System.currentTimeMillis() / 1000)
-                return@forEach
-            }
-            val deletedAt = mergedDeletedIds[id]
-            if (deletedAt == null || vf.createdAt > deletedAt) {
-                val existing = mergedFolders[id]
-                val vfTime = maxOf(vf.updatedAt, vf.createdAt)
-                val existingTime = if (existing != null) maxOf(existing.updatedAt, existing.createdAt) else -1L
-                if (existing == null || vfTime > existingTime) {
-                    mergedFolders[id] = vf
-                }
-            }
-        }
-        mergedFolders.keys.removeIf { id ->
-            val folder = mergedFolders[id]
-            val deletedAt = mergedDeletedIds[id]
-            folder?.name?.startsWith("Recovered_") == true ||
-                (deletedAt != null && (folder?.createdAt ?: 0L) <= deletedAt)
-        }
-        
-        val otherIsNewer = other.updatedAt >= base.updatedAt
-        val mergedMappings = if (otherIsNewer) {
-            base.fileMappings.toMutableMap().apply { putAll(other.fileMappings) }
-        } else {
-            other.fileMappings.toMutableMap().apply { putAll(base.fileMappings) }
-        }
+        val merged = ManifestStateLogic.mergeTwo(
+            base = base,
+            other = other,
+            savedMessagesChatId = savedMessagesChatId,
+            allowLegacyRestore = false
+        )
         val savedId = savedMessagesChatId
-        if (savedId != 0L) {
+        val withPending = if (savedId != 0L && pendingSendMetaMap.isNotEmpty()) {
+            val updatedMappings = merged.fileMappings.toMutableMap()
             pendingSendMetaMap.forEach { (chatAndMsgId, meta) ->
                 if (chatAndMsgId.first == savedId) {
-                    mergedMappings[chatAndMsgId.second.toString()] = meta.virtualFolderId
+                    updatedMappings[chatAndMsgId.second.toString()] = meta.virtualFolderId
                 }
             }
-        }
-        
-        val mergedSecureIds = base.secureFolderChatIds.toMutableSet()
-        mergedSecureIds.addAll(other.secureFolderChatIds)
-        
-        val mergedSplitMasters = base.splitFileMasters.toMutableMap()
-        mergedSplitMasters.putAll(other.splitFileMasters)
-
-        val mergedFolderMetaIds = if (otherIsNewer) {
-            base.folderMetadataIds.toMutableMap().apply { putAll(other.folderMetadataIds) }
+            merged.copy(fileMappings = updatedMappings)
         } else {
-            other.folderMetadataIds.toMutableMap().apply { putAll(base.folderMetadataIds) }
+            merged
         }
-
-        val mergedFileMetaIds = if (otherIsNewer) {
-            base.fileMetadataIds.toMutableMap().apply { putAll(other.fileMetadataIds) }
-        } else {
-            other.fileMetadataIds.toMutableMap().apply { putAll(base.fileMetadataIds) }
-        }
-
-        val mergedItems = ItemMarksLogic.compact(
-            ItemMarksLogic.mergeManifestItems(
-                base.items, base.stateVersion < 2, base.trashedFileIds, base.trashedFolderIds, base.updatedAt,
-                other.items, other.stateVersion < 2, other.trashedFileIds, other.trashedFolderIds, other.updatedAt
-            )
-        )
-        val mergedTrashedFiles = ItemMarksLogic.trashedFiles(mergedItems)
-        val mergedTrashedFolders = ItemMarksLogic.trashedFolders(mergedItems)
-        
-        return sanitizeManifest(
-            applyLocalRenames(
-                base.copy(
-                    updatedAt = maxOf(base.updatedAt, other.updatedAt),
-                    virtualFolders = mergedFolders,
-                    fileMappings = mergedMappings,
-                    secureFolderChatIds = mergedSecureIds,
-                    splitFileMasters = mergedSplitMasters,
-                    folderMetadataIds = mergedFolderMetaIds,
-                    fileMetadataIds = mergedFileMetaIds,
-                    deletedFolderIds = mergedDeletedIds,
-                    trashedFileIds = mergedTrashedFiles,
-                    trashedFolderIds = mergedTrashedFolders,
-                    stateVersion = 2,
-                    items = mergedItems
-                )
-            )
-        )
+        return ManifestStateLogic.withChecksum(sanitizeManifest(applyLocalRenames(withPending)))
     }
 
     fun exportManifestToJson(): String = json.encodeToString(currentManifest)
@@ -1431,6 +1788,7 @@ class DriveRepository @Inject constructor(
             return true
         } else {
             if (currentManifest.trashedFileIds.containsKey("${entity.parentChatId}_${entity.id}")) return false
+            if (entity.parentChatId == savedMessagesChatId && currentManifest.trashedFileIds.containsKey("0_${entity.id}")) return false
             if (currentManifest.trashedFolderIds.containsKey(entity.parentChatId.toString())) return false
 
             if (savedMessagesChatId != 0L && entity.parentChatId != 0L && entity.parentChatId != savedMessagesChatId) {
@@ -1496,7 +1854,7 @@ class DriveRepository @Inject constructor(
                     if (item.isVirtual) item.virtualId?.let { isVirtualFolderOrAncestorTrashed(it) }
                     else currentManifest.trashedFolderIds[item.id.toString()]
                 } else {
-                    derivedFileTrashTime(item.parentChatId, item.id, item.virtualParentId)
+                    derivedFileTrashTime(item.parentChatId, item.id, item.virtualParentId, item.splitGroupId)
                 }
                 if (trashedTime != null && (!item.isTrashed || item.trashedAt != trashedTime)) {
                     trashUpdates.add(DriveDao.TrashStateUpdate(item.id, item.parentChatId, true, trashedTime))
@@ -1567,7 +1925,7 @@ class DriveRepository @Inject constructor(
                     driveDao.cleanupAllZeroChatItems(savedMessagesChatId)
                 }
                 val entities = buildVirtualFolderEntities()
-                driveDao.syncVirtualFolders(entities)
+                driveDao.syncVirtualFolders(entities, allowUntrash = cloudManifestLoaded)
                 reconcileTrashStatesInDb()
             }
             return
@@ -1580,7 +1938,7 @@ class DriveRepository @Inject constructor(
                 driveDao.cleanupAllZeroChatItems(savedMessagesChatId)
             }
             val entities = buildVirtualFolderEntities()
-            driveDao.syncVirtualFolders(entities)
+            driveDao.syncVirtualFolders(entities, allowUntrash = cloudManifestLoaded)
             reconcileTrashStatesInDb()
         }
     }
@@ -1725,10 +2083,18 @@ class DriveRepository @Inject constructor(
     }
 
     /** Trash time of a file from the marks: its own entry, its channel folder or a trashed/deleted folder above it. */
-    private fun derivedFileTrashTime(chatId: Long, messageId: Long, virtualParentId: String?): Long? {
+    private fun derivedFileTrashTime(chatId: Long, messageId: Long, virtualParentId: String?, splitGroupId: String? = null): Long? {
         val chat = if (chatId == 0L) savedMessagesChatId else chatId
-        return currentManifest.trashedFileIds["${chat}_$messageId"]
-            ?: (if (chat != savedMessagesChatId) currentManifest.trashedFolderIds[chat.toString()] else null)
+        val own = currentManifest.trashedFileIds["${chat}_$messageId"]
+            ?: (if (chat == savedMessagesChatId) currentManifest.trashedFileIds["0_$messageId"] else null)
+        if (own != null) return own
+        if (!splitGroupId.isNullOrEmpty()) {
+            val master = currentManifest.splitFileMasters[splitGroupId]
+            master?.partMessageIds?.forEach { partId ->
+                currentManifest.trashedFileIds["${chat}_$partId"]?.let { return it }
+            }
+        }
+        return (if (chat != savedMessagesChatId) currentManifest.trashedFolderIds[chat.toString()] else null)
             ?: isVirtualFolderOrAncestorTrashed(virtualParentId)
     }
 
@@ -1785,31 +2151,62 @@ class DriveRepository @Inject constructor(
     private suspend fun writeCloudManifestNow() {
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val chatId = savedMessagesChatId
-        if (chatId == 0L) return
-        val (manifestJson, curManifestMsgId) = synchronized(manifestLock) {
+        if (chatId == 0L || !cloudManifestLoaded) return
+        val (manifestJson, curManifestMsgId, prevFileIds, prevTextIds) = synchronized(manifestLock) {
             if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
-            json.encodeToString(currentManifest) to manifestMessageId
+            val stamped = ManifestStateLogic.withChecksum(currentManifest)
+            if (stamped.stateChecksum != currentManifest.stateChecksum) {
+                currentManifest = stamped
+            }
+            Quad(
+                json.encodeToString(stamped),
+                manifestMessageId,
+                readPrimaryManifestFileIds,
+                readPrimaryTextManifestIds
+            )
         }
         val text = "$MANIFEST_PREFIX\n\n$manifestJson"
         if (text.length <= MAX_MANIFEST_TEXT) {
             val formatted = TdApi.FormattedText(text, emptyArray())
             if (curManifestMsgId != 0L) {
                 val edited = sendForAccount(slot, TdApi.EditMessageText(chatId, curManifestMsgId, null, TdApi.InputMessageText(formatted, null, true)))
-                if (edited !is TdApi.Error || edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true)) return
+                if (edited !is TdApi.Error || edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true)) {
+                    // Clean up any older superseded primary files/texts now that our canonical text manifest is confirmed.
+                    val obsolete = (prevFileIds + prevTextIds) - curManifestMsgId
+                    if (obsolete.isNotEmpty() && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                        obsolete.chunked(100).forEach { chunk ->
+                            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+                        }
+                        readPrimaryManifestFileIds = emptySet()
+                        readPrimaryTextManifestIds = setOf(curManifestMsgId)
+                    }
+                    maybeScheduleAutoBackup(slot, chatId)
+                    return
+                }
             }
             val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
             if (sent is TdApi.Message && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                 synchronized(manifestLock) {
                     if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                         manifestMessageId = sent.id
+                        readPrimaryManifestFileIds = emptySet()
+                        readPrimaryTextManifestIds = setOf(sent.id)
                         saveLocalManifest()
                     }
                 }
+                val obsolete = (prevFileIds + prevTextIds) - sent.id
+                if (obsolete.isNotEmpty()) {
+                    obsolete.chunked(100).forEach { chunk ->
+                        telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+                    }
+                }
+                maybeScheduleAutoBackup(slot, chatId)
             }
             return
         }
-        // Too long for a text message (4096 characters): store it as a small file instead. Older
-        // manifest files are deleted the next time the manifest is read.
+        // Too long for a text message (4096 characters): store it as a small JSON document.
+        // Older primary manifest files AND obsolete primary text manifests are removed ONLY AFTER
+        // Telegram confirms this new canonical file message was stored.
         val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
         dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 10 * 60_000L }?.forEach { it.delete() }
         val file = File(dir, "$MANIFEST_FILE_PREFIX${System.currentTimeMillis()}.json")
@@ -1821,7 +2218,93 @@ class DriveRepository @Inject constructor(
             TdApi.FormattedText("$MANIFEST_PREFIX file", emptyArray())
         )
         val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
-        if (sent is TdApi.Error) Log.e("DriveRepo", "Manifest file upload failed: ${sent.message}")
+        if (sent is TdApi.Message && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+            val obsolete = (prevFileIds + prevTextIds + setOfNotNull(curManifestMsgId.takeIf { it != 0L })) - sent.id
+            synchronized(manifestLock) {
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                    manifestMessageId = 0L
+                    readPrimaryManifestFileIds = setOf(sent.id)
+                    readPrimaryTextManifestIds = emptySet()
+                    saveLocalManifest()
+                }
+            }
+            if (obsolete.isNotEmpty()) {
+                obsolete.chunked(100).forEach { chunk ->
+                    telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+                }
+            }
+            maybeScheduleAutoBackup(slot, chatId)
+        } else if (sent is TdApi.Error) {
+            Log.e("DriveRepo", "Manifest file upload failed: ${sent.message}")
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    /**
+     * Keeps up to [ManifestStateLogic.AUTO_BACKUP_KEEP_COUNT] rotating automatic manifest backups in
+     * Saved Messages (at most once per 24h when verified state changes). Never deletes user manual backups.
+     */
+    private fun maybeScheduleAutoBackup(slot: String, chatId: Long) {
+        if (!cloudManifestLoaded || chatId == 0L) return
+        if (autoBackupJob?.isActive == true) return
+        val snapshot = synchronized(manifestLock) {
+            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
+            ManifestStateLogic.withChecksum(currentManifest)
+        }
+        val lastAt = manifestPrefs.getLong("auto_manifest_backup_at", 0L)
+        val lastChecksum = manifestPrefs.getString("auto_manifest_backup_checksum", "") ?: ""
+        val nowMs = System.currentTimeMillis()
+        if (!ManifestStateLogic.shouldRunAutoBackup(snapshot, lastAt, lastChecksum, nowMs)) return
+
+        autoBackupJob = scope.launch(Dispatchers.IO) {
+            try {
+                if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@launch
+                val manifestJson = json.encodeToString(snapshot)
+                val folderCount = snapshot.virtualFolders.size
+                val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
+                val file = File(dir, "teledrive_auto_backup_${nowMs}.json")
+                runCatching { file.writeText(manifestJson) }.onFailure { return@launch }
+                val caption = "${ManifestStateLogic.AUTO_BACKUP_PREFIX}$nowMs|folders:$folderCount"
+                val content = TdApi.InputMessageDocument(
+                    TdApi.InputFileLocal(file.absolutePath),
+                    null,
+                    true,
+                    TdApi.FormattedText(caption, emptyArray())
+                )
+                val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
+                if (sent is TdApi.Message && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                    manifestPrefs.edit()
+                        .putLong("auto_manifest_backup_at", nowMs)
+                        .putString("auto_manifest_backup_checksum", snapshot.stateChecksum)
+                        .apply()
+                    // Rotate only automatic backups, preserving newest 3; never touch user manual backups.
+                    val (existingAuto, _) = searchManifestMessagesPaged(
+                        slot = slot,
+                        chatId = chatId,
+                        query = ManifestStateLogic.AUTO_BACKUP_PREFIX,
+                        filter = TdApi.SearchMessagesFilterDocument(),
+                        maxPages = 2
+                    )
+                    val autoIds = existingAuto
+                        .filter { msg ->
+                            val cap = (msg.content as? TdApi.MessageDocument)?.caption?.text.orEmpty()
+                            cap.startsWith(ManifestStateLogic.AUTO_BACKUP_PREFIX)
+                        }
+                        .map { it.id } + sent.id
+                    val toPrune = ManifestStateLogic.selectAutoBackupsToPrune(autoIds)
+                    if (toPrune.isNotEmpty() && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                        toPrune.chunked(100).forEach { chunk ->
+                            telegramClient.sendToSlot(slot, TdApi.DeleteMessages(chatId, chunk.toLongArray(), true)) {}
+                        }
+                    }
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w("DriveRepo", "Auto manifest backup skipped: ${e.message}")
+            }
+        }
     }
 
     /** The parts of every big file in the database (rebuilt by every flow that reads all files). */
@@ -2363,7 +2846,11 @@ class DriveRepository @Inject constructor(
                     val now = System.currentTimeMillis()
                     lastFullSyncTimeMs = now
                     lastChatFetchTimeMs[savedMessagesChatId] = now
-                    fetchCloudManifest { syncFolders { loadAllDriveItems(savedMessagesChatId) } }
+                    scope.launch {
+                        // Materialize Saved Messages chat in TDLib before search/history on fresh installs.
+                        withTimeoutOrNull(10_000L) { sendTdSuspend(TdApi.CreatePrivateChat(result.id, true)) }
+                        fetchCloudManifest { syncFolders { loadAllDriveItems(savedMessagesChatId) } }
+                    }
                 }
             }
         } else {
@@ -2375,7 +2862,7 @@ class DriveRepository @Inject constructor(
                 return
             }
             lastChatFetchTimeMs[targetChatId] = now
-            if (effectiveForce || now - lastFullSync >= 60_000L) {
+            if (effectiveForce || !cloudManifestLoaded || now - lastFullSync >= 60_000L) {
                 lastFullSyncTimeMs = now
                 fetchCloudManifest { syncFolders { loadAllDriveItems(targetChatId) } }
             } else {
@@ -2385,30 +2872,39 @@ class DriveRepository @Inject constructor(
     }
 
     private fun syncFolders(onComplete: () -> Unit = {}) {
-        val chatLists = listOf(TdApi.ChatListMain(), TdApi.ChatListArchive())
-        var listsProcessed = 0
-        chatLists.forEach { chatList ->
-            telegramClient.send(TdApi.GetChats(chatList, 5000)) { result ->
-                if (result is TdApi.Chats) {
-                    if (result.chatIds.isEmpty()) {
-                        listsProcessed++
-                        if (listsProcessed == chatLists.size) onComplete()
-                        return@send
-                    }
-                    var chatsProcessed = 0
-                    result.chatIds.forEach { cid ->
-                        telegramClient.send(TdApi.GetChat(cid)) { chatResult ->
-                            if (chatResult is TdApi.Chat) processDiscoveredFolder(chatResult)
-                            chatsProcessed++
-                            if (chatsProcessed == result.chatIds.size) {
-                                listsProcessed++
-                                if (listsProcessed == chatLists.size) onComplete()
+        val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        scope.launch {
+            val chatLists = listOf(TdApi.ChatListMain(), TdApi.ChatListArchive())
+            // Load chats into TDLib's chat list first so fresh installs never miss channel folders.
+            chatLists.forEach { chatList ->
+                withTimeoutOrNull(15_000L) { sendForAccount(slot, TdApi.LoadChats(chatList, 1000)) }
+            }
+            var listsProcessed = 0
+            val finishLock = Any()
+            fun markListDone() {
+                val allDone = synchronized(finishLock) {
+                    listsProcessed++
+                    listsProcessed == chatLists.size
+                }
+                if (allDone) onComplete()
+            }
+            chatLists.forEach { chatList ->
+                telegramClient.sendToSlot(slot, TdApi.GetChats(chatList, 5000)) { result ->
+                    if (result is TdApi.Chats) {
+                        if (result.chatIds.isEmpty()) {
+                            markListDone()
+                            return@sendToSlot
+                        }
+                        val remaining = java.util.concurrent.atomic.AtomicInteger(result.chatIds.size)
+                        result.chatIds.forEach { cid ->
+                            telegramClient.sendToSlot(slot, TdApi.GetChat(cid)) { chatResult ->
+                                if (chatResult is TdApi.Chat) processDiscoveredFolder(chatResult)
+                                if (remaining.decrementAndGet() == 0) markListDone()
                             }
                         }
+                    } else {
+                        markListDone()
                     }
-                } else {
-                    listsProcessed++
-                    if (listsProcessed == chatLists.size) onComplete()
                 }
             }
         }
@@ -2514,12 +3010,16 @@ class DriveRepository @Inject constructor(
         driveStructureComplete = true
         scope.launch {
             syncVirtualFoldersToDb(immediate = true)
-            loadAllDriveItems(savedMessagesChatId)
+            reconcileTrashStatesInDb()
+            // Avoid redundant second full rescan when VFOLDER metadata was already prefetched before history started.
+            if (!vfolderPrefetchComplete) {
+                loadAllDriveItems(savedMessagesChatId)
+            }
             val chats = driveDao.getAllItemsSync()
                 .filter { it.isFolder && !it.isVirtual && it.id != savedMessagesChatId }
                 .map { it.id }
                 .toSet() + currentManifest.secureFolderChatIds
-            chats.forEach { loadAllDriveItems(it) }
+            chats.filter { preloadedChannelIds.add(it) }.forEach { loadAllDriveItems(it) }
         }
     }
 
@@ -2550,7 +3050,15 @@ class DriveRepository @Inject constructor(
     private fun mapMessageToEntity(chatId: Long, message: TdApi.Message): DriveItemEntity? {
         if (isGalleryBackupMessage(chatId, message)) return null
         if (isVaultMessage(message)) return null
-        if (isManifestFileMessage(message)) return null
+        if (isManifestFileMessage(message)) {
+            if (chatId == savedMessagesChatId &&
+                message.id !in readPrimaryManifestFileIds &&
+                pendingDiscoveredManifestFileIds.add(message.id)
+            ) {
+                mergeDiscoveredManifestFileAsync(message)
+            }
+            return null
+        }
         // The Gallery's trash/favourites state file (Saved Messages) is not a Drive file.
         if (com.awd.teledrive.gallery.GalleryCloudState.isStateMessage(message)) return null
         // The account's Drive key document (Saved Messages) is not a Drive file.
@@ -2566,17 +3074,24 @@ class DriveRepository @Inject constructor(
                     val jsonStartIndex = text.indexOf('{')
                     if (jsonStartIndex != -1) {
                         val m = json.decodeFromString<TeleDriveManifest>(text.substring(jsonStartIndex).trim())
-                        synchronized(manifestLock) {
-                            if (manifestMessageId == 0L || message.id > manifestMessageId) {
-                                manifestMessageId = message.id
+                        val ignoreStaleLegacyText = m.stateVersion < 2 &&
+                            currentManifest.stateVersion >= 2 &&
+                            readPrimaryManifestFileIds.isNotEmpty()
+                        if (!ignoreStaleLegacyText) {
+                            synchronized(manifestLock) {
+                                if (readPrimaryManifestFileIds.isEmpty() && (manifestMessageId == 0L || message.id > manifestMessageId)) {
+                                    manifestMessageId = message.id
+                                }
+                                currentManifest = mergeManifests(currentManifest, m)
                             }
-                            currentManifest = mergeManifests(currentManifest, m)
-                            saveLocalManifest()
+                            scheduleSaveLocalManifest()
+                            syncVirtualFoldersToDb()
                         }
-                        syncVirtualFoldersToDb()
                     }
                 } catch (e: Exception) { }
             } else if (text.startsWith(VFOLDER_META_PREFIX)) {
+                // Never resurrect virtual folders from history before cloud manifest is verified on a fresh install.
+                if (!cloudManifestLoaded && wasFreshInstallSession) return null
                 try {
                     val jsonStartIndex = text.indexOf('{')
                     if (jsonStartIndex != -1) {
@@ -2586,8 +3101,8 @@ class DriveRepository @Inject constructor(
                                 val updatedDel = currentManifest.deletedFolderIds.toMutableMap()
                                 updatedDel[vf.id] = System.currentTimeMillis() / 1000
                                 currentManifest = sanitizeManifest(currentManifest.copy(deletedFolderIds = updatedDel))
-                                saveLocalManifest()
                             }
+                            scheduleSaveLocalManifest()
                             telegramClient.send(TdApi.DeleteMessages(savedMessagesChatId, longArrayOf(message.id), true)) {}
                             return null
                         }
@@ -2599,30 +3114,33 @@ class DriveRepository @Inject constructor(
                             return null
                         }
 
+                        var folderChanged = false
                         synchronized(manifestLock) {
                             val existing = currentManifest.virtualFolders[vf.id]
-                            val updatedFolders = currentManifest.virtualFolders.toMutableMap()
-                            val updatedMetaIds = currentManifest.folderMetadataIds.toMutableMap()
-                            
                             val vfEffectiveTime = maxOf(vf.updatedAt, vf.createdAt)
                             val existingEffectiveTime = if (existing != null) maxOf(existing.updatedAt, existing.createdAt) else -1L
-                            
-                            if (existing == null || vfEffectiveTime > existingEffectiveTime) {
-                                updatedFolders[vf.id] = vf
-                            }
-                            updatedMetaIds[vf.id] = message.id
-                            
-                            currentManifest = sanitizeManifest(
-                                applyLocalRenames(
-                                    currentManifest.copy(
-                                        virtualFolders = updatedFolders,
-                                        folderMetadataIds = updatedMetaIds
+                            val needFolderUpdate = existing == null || vfEffectiveTime > existingEffectiveTime
+                            val needMetaIdUpdate = currentManifest.folderMetadataIds[vf.id] != message.id
+                            if (needFolderUpdate || needMetaIdUpdate) {
+                                val updatedFolders = currentManifest.virtualFolders.toMutableMap()
+                                val updatedMetaIds = currentManifest.folderMetadataIds.toMutableMap()
+                                if (needFolderUpdate) updatedFolders[vf.id] = vf
+                                updatedMetaIds[vf.id] = message.id
+                                currentManifest = sanitizeManifest(
+                                    applyLocalRenames(
+                                        currentManifest.copy(
+                                            virtualFolders = updatedFolders,
+                                            folderMetadataIds = updatedMetaIds
+                                        )
                                     )
                                 )
-                            )
-                            saveLocalManifest()
+                                folderChanged = true
+                            }
                         }
-                        syncVirtualFoldersToDb()
+                        if (folderChanged) {
+                            scheduleSaveLocalManifest()
+                            syncVirtualFoldersToDb()
+                        }
                     }
                 } catch (e: Exception) { }
             } else if (text.startsWith(FILE_META_PREFIX)) {
@@ -2633,12 +3151,17 @@ class DriveRepository @Inject constructor(
                         if (jsonStr.contains("partMessageIds")) {
                             // It's a SplitFileMaster
                             val master = json.decodeFromString<SplitFileMaster>(jsonStr)
+                            var changed = false
                             synchronized(manifestLock) {
-                                val updatedMasters = currentManifest.splitFileMasters.toMutableMap()
-                                updatedMasters[master.groupId] = master.copy(metadataMessageId = message.id)
-                                currentManifest = currentManifest.copy(splitFileMasters = updatedMasters)
-                                saveLocalManifest()
+                                val incoming = master.copy(metadataMessageId = message.id)
+                                if (currentManifest.splitFileMasters[master.groupId] != incoming) {
+                                    val updatedMasters = currentManifest.splitFileMasters.toMutableMap()
+                                    updatedMasters[master.groupId] = incoming
+                                    currentManifest = currentManifest.copy(splitFileMasters = updatedMasters)
+                                    changed = true
+                                }
                             }
+                            if (changed) scheduleSaveLocalManifest()
                         } else {
                             // It's a regular FileMetadata
                             val meta = json.decodeFromString<FileMetadata>(jsonStr)
@@ -2660,11 +3183,11 @@ class DriveRepository @Inject constructor(
                                         fileMappings = updatedMappings,
                                         fileMetadataIds = updatedFileMetaIds
                                     )
-                                    saveLocalManifest()
                                     shouldApplyMeta = true
                                 }
                             }
                             if (shouldApplyMeta) {
+                                scheduleSaveLocalManifest()
                                 if (meta.fileName.isNotBlank() && getLocalFileRename(meta.messageId, chatId) == null) {
                                     saveLocalFileRename(meta.messageId, chatId, meta.fileName)
                                 }
@@ -2899,7 +3422,7 @@ class DriveRepository @Inject constructor(
         }?.let { entity ->
             // In the trash only when a user put it (or a folder above it) there. A file whose folder
             // is not read yet is NOT trashed: it stays hidden until the folder is known.
-            val trashedTime = derivedFileTrashTime(chatId, message.id, entity.virtualParentId)
+            val trashedTime = derivedFileTrashTime(chatId, message.id, entity.virtualParentId, entity.splitGroupId)
             val starred = ItemMarksLogic.isStarred(currentItems()[fileMarkKey(chatId, message.id)])
             entity.copy(isTrashed = trashedTime != null, trashedAt = trashedTime, isStarred = starred)
         }
@@ -2923,9 +3446,9 @@ class DriveRepository @Inject constructor(
         if (text.contains("[TD_SPLIT|") || text.contains("[VF:") || text.contains("[OTIME:") || text.contains("[ENC]") || text.contains(SplitCaption.EMPTY_ZERO_TAG)) return true
         val key = messageId.toString()
         if (currentManifest.fileMappings.containsKey(key) || currentManifest.fileMetadataIds.containsKey(key)) return true
-        if (currentManifest.trashedFileIds.containsKey("${chatId}_$messageId")) return true
+        if (currentManifest.trashedFileIds.containsKey("${chat}_$messageId") || currentManifest.trashedFileIds.containsKey("${chatId}_$messageId")) return true
         if (currentManifest.splitFileMasters.values.any { messageId in it.partMessageIds }) return true
-        if (getLocalFileRename(messageId, chatId) != null) return true
+        if (getLocalFileRename(messageId, chatId) != null || currentManifest.fileRenames.containsKey("${chat}_$messageId")) return true
         if (text.isEmpty()) return false
         if (rawFileName.isNotBlank() && text.equals(rawFileName.trim(), ignoreCase = true)) return true
         return appCaptionFileNamePattern.matches(text)
@@ -6486,6 +7009,17 @@ class DriveRepository @Inject constructor(
             } else if (item is DriveItem.File) {
                 saveLocalFileRename(item.id, item.parentChatId, newName)
                 driveDao.renameItem(item.id, item.parentChatId, newName)
+                val normalizedChat = if (item.parentChatId == 0L) savedMessagesChatId else item.parentChatId
+                synchronized(manifestLock) {
+                    val updatedRenames = currentManifest.fileRenames.toMutableMap()
+                    updatedRenames["${normalizedChat}_${item.id}"] = newName
+                    currentManifest = currentManifest.copy(
+                        fileRenames = updatedRenames,
+                        updatedAt = maxOf(currentManifest.updatedAt, System.currentTimeMillis() / 1000)
+                    )
+                    saveLocalManifest()
+                }
+                saveCloudManifest()
                 if (savedMessagesChatId != 0L && item.splitGroupId == null) {
                     sendFileMetadata(item.id, newName, item.virtualParentId, item.isEncrypted)
                 }
@@ -6736,6 +7270,13 @@ class DriveRepository @Inject constructor(
     fun emptyTrash() {
         val slot = accountDatabaseManager.activeSlotId.value
         scope.launch {
+            if (!cloudManifestLoaded) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.sync_verifying_wait), Toast.LENGTH_LONG).show()
+                }
+                fetchCloudManifest()
+                return@launch
+            }
             val trashedEntities = accountDatabaseManager.getDatabase(slot).driveDao().getTrashedItemsSync()
             if (trashedEntities.isEmpty()) return@launch
             val items = trashedEntities.map { mapEntityToDriveItem(it, emptyList(), emptyList()) }
@@ -6964,6 +7505,13 @@ class DriveRepository @Inject constructor(
      */
     fun permanentlyDeleteItems(items: List<DriveItem>, slot: String = accountDatabaseManager.activeSlotId.value) {
         scope.launch(Dispatchers.IO) {
+            if (!cloudManifestLoaded) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.sync_verifying_wait), Toast.LENGTH_LONG).show()
+                }
+                fetchCloudManifest()
+                return@launch
+            }
             val driveDao = accountDatabaseManager.getDatabase(slot).driveDao()
             if (accountDatabaseManager.activeSlotId.value != slot) return@launch
             var failed = 0

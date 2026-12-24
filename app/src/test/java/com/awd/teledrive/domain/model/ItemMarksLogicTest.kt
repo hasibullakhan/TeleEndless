@@ -155,4 +155,56 @@ class ItemMarksLogicTest {
         assertNull(L.parseChatMessageKey("456"))
         assertNull(L.parseChatMessageKey("vf_1"))
     }
+
+    @Test
+    fun legacyTimestampsInSecondsAndMsNormalizeConsistently() {
+        val secTime = 1_700_000_000L
+        val msTime = 1_700_000_000_000L
+        val fromSec = L.fromLegacyTrash(mapOf("100_1" to secTime), mapOf("vf_sec" to secTime))
+        val fromMs = L.fromLegacyTrash(mapOf("100_1" to msTime), mapOf("vf_sec" to msTime))
+        assertEquals(msTime, fromSec[L.fileKey(100, 1)]?.tr)
+        assertEquals(msTime, fromMs[L.fileKey(100, 1)]?.tr)
+        assertEquals(msTime, fromSec[L.vfKey("vf_sec")]?.tr)
+        // Legacy entries remain protected from automatic purge even when normalized to old epoch ms
+        assertFalse(L.autoDeleteDue(fromSec[L.fileKey(100, 1)], msTime + 90L * 24 * 60 * 60 * 1000))
+    }
+
+    @Test
+    fun zeroChatKeysNormalizeToSavedMessagesChatId() {
+        val legacy = L.fromLegacyTrash(mapOf("0_42" to 1_700_000_100_000L), emptyMap(), savedMessagesChatId = 777L)
+        assertTrue(L.isTrashed(legacy[L.fileKey(777L, 42L)]))
+        assertNull(legacy[L.fileKey(0L, 42L)])
+    }
+
+    @Test
+    fun unprovenOrSameSecondLegacyNeverUntrashesV2Items() {
+        val v2Items = mapOf(
+            L.fileKey(1, 10) to L.trashed(null, 1_700_000_000_000L),
+            L.vfKey("vf_trashed") to L.trashed(null, 1_700_000_000_000L)
+        )
+        // Same-second legacy manifest must NOT un-trash v2 items
+        val sameSec = L.mergeManifestItems(
+            v2Items, false, emptyMap(), emptyMap(), 1_700_000_000L,
+            emptyMap(), true, emptyMap(), emptyMap(), 1_700_000_000L
+        )
+        assertTrue(L.isTrashed(sameSec[L.fileKey(1, 10)]))
+        assertTrue(L.isTrashed(sameSec[L.vfKey("vf_trashed")]))
+
+        // Zero-updatedAt (empty fresh) legacy manifest must NOT un-trash v2 items
+        val zeroTime = L.mergeManifestItems(
+            v2Items, false, emptyMap(), emptyMap(), 1_700_000_000L,
+            emptyMap(), true, emptyMap(), emptyMap(), 0L
+        )
+        assertTrue(L.isTrashed(zeroTime[L.fileKey(1, 10)]))
+        assertTrue(L.isTrashed(zeroTime[L.vfKey("vf_trashed")]))
+
+        // Explicit allowOtherLegacyRestore=false protects v2 even if legacy updatedAt is higher
+        val blocked = L.mergeManifestItems(
+            v2Items, false, emptyMap(), emptyMap(), 1_700_000_000L,
+            emptyMap(), true, emptyMap(), emptyMap(), 1_800_000_000L,
+            allowOtherLegacyRestore = false
+        )
+        assertTrue(L.isTrashed(blocked[L.fileKey(1, 10)]))
+        assertTrue(L.isTrashed(blocked[L.vfKey("vf_trashed")]))
+    }
 }

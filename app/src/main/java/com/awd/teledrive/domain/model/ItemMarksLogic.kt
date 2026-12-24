@@ -109,22 +109,79 @@ object ItemMarksLogic {
     }
 
     /**
+     * Normalizes a Unix epoch timestamp to milliseconds.
+     * Real Unix epoch seconds (2001..5138: 1_000_000_000L..99_999_999_999L) are scaled to ms.
+     * Values already in ms (>= 100_000_000_000L) or small synthetic test numbers (< 1_000_000_000L) stay unchanged.
+     */
+    fun normalizeEpochMs(raw: Long): Long = when {
+        raw <= 0L -> 0L
+        raw in 1_000_000_000L..99_999_999_999L -> raw * 1000L
+        else -> raw
+    }
+
+    /** Converts manifest updatedAt (normally seconds, or ms if already >= 1e11) to milliseconds without overflow. */
+    fun updatedAtToMs(rawSecOrMs: Long): Long = when {
+        rawSecOrMs <= 0L -> 0L
+        rawSecOrMs >= 100_000_000_000L -> rawSecOrMs
+        else -> rawSecOrMs * 1000L
+    }
+
+    /**
      * Trash marks from the plain trash lists of an older manifest. Keys that hold only a message id
      * are left out: the same id exists in many chats, and older versions always wrote the
      * "chatId_messageId" key next to it.
      */
-    fun fromLegacyTrash(trashedFileIds: Map<String, Long>, trashedFolderIds: Map<String, Long>): Map<String, ItemMarks> {
+    fun fromLegacyTrash(
+        trashedFileIds: Map<String, Long>,
+        trashedFolderIds: Map<String, Long>,
+        savedMessagesChatId: Long = 0L
+    ): Map<String, ItemMarks> {
         val out = HashMap<String, ItemMarks>()
         trashedFileIds.forEach { (key, at) ->
-            val (chat, msg) = parseChatMessageKey(key) ?: return@forEach
-            if (at > 0L) out[fileKey(chat, msg)] = ItemMarks(tr = at, lg = true)
+            val (rawChat, msg) = parseChatMessageKey(key) ?: return@forEach
+            val chat = if (rawChat == 0L && savedMessagesChatId != 0L) savedMessagesChatId else rawChat
+            val normalizedAt = normalizeEpochMs(at)
+            if (normalizedAt > 0L) {
+                val markKey = fileKey(chat, msg)
+                val incoming = ItemMarks(tr = normalizedAt, lg = true)
+                out[markKey] = out[markKey]?.let { merge(it, incoming) } ?: incoming
+            }
         }
         trashedFolderIds.forEach { (key, at) ->
-            if (at <= 0L) return@forEach
+            val normalizedAt = normalizeEpochMs(at)
+            if (normalizedAt <= 0L) return@forEach
             when {
-                key.startsWith("vf_") -> out[vfKey(key)] = ItemMarks(tr = at, lg = true)
-                key.toLongOrNull() != null -> out[chatKey(key.toLong())] = ItemMarks(tr = at, lg = true)
+                key.startsWith("vf_") -> {
+                    val markKey = vfKey(key)
+                    val incoming = ItemMarks(tr = normalizedAt, lg = true)
+                    out[markKey] = out[markKey]?.let { merge(it, incoming) } ?: incoming
+                }
+                key.toLongOrNull() != null -> {
+                    val markKey = chatKey(key.toLong())
+                    val incoming = ItemMarks(tr = normalizedAt, lg = true)
+                    out[markKey] = out[markKey]?.let { merge(it, incoming) } ?: incoming
+                }
             }
+        }
+        return out
+    }
+
+    /**
+     * Rewrites legacy/uninitialized "f:0_<msgId>" keys to "f:<savedMessagesChatId>_<msgId>" so keys
+     * created before Saved Messages chat id was known always match after reinstall.
+     */
+    fun normalizeZeroChatKeys(items: Map<String, ItemMarks>, savedMessagesChatId: Long): Map<String, ItemMarks> {
+        if (savedMessagesChatId == 0L || items.isEmpty()) return items
+        val zeroPrefix = "${FILE}0_"
+        if (items.keys.none { it.startsWith(zeroPrefix) }) return items
+        val out = HashMap<String, ItemMarks>(items.size)
+        items.forEach { (k, m) ->
+            val targetKey = if (k.startsWith(zeroPrefix)) {
+                "$FILE${savedMessagesChatId}_${k.removePrefix(zeroPrefix)}"
+            } else {
+                k
+            }
+            out[targetKey] = out[targetKey]?.let { merge(it, m) } ?: m
         }
         return out
     }
@@ -133,25 +190,39 @@ object ItemMarksLogic {
      * Merges the item marks of two manifests. A manifest written by an older version (no marks) only
      * shows a restore by leaving the entry out, so:
      * - an older-version manifest that is NEWER than the other side restores the other side's trash
-     *   entries from before it that it does not list;
+     *   entries from before it that it does not list (only when that legacy side has a proven
+     *   non-zero timestamp and [allowBaseLegacyRestore]/[allowOtherLegacyRestore] permits it);
      * - an older-version manifest that is OLDER than the other side only adds trash entries made after
      *   the other side was written (the other side had seen and removed the rest).
      */
     fun mergeManifestItems(
         baseItems: Map<String, ItemMarks>, baseLegacy: Boolean, baseLegacyFiles: Map<String, Long>, baseLegacyFolders: Map<String, Long>, baseUpdatedAtSec: Long,
-        otherItems: Map<String, ItemMarks>, otherLegacy: Boolean, otherLegacyFiles: Map<String, Long>, otherLegacyFolders: Map<String, Long>, otherUpdatedAtSec: Long
+        otherItems: Map<String, ItemMarks>, otherLegacy: Boolean, otherLegacyFiles: Map<String, Long>, otherLegacyFolders: Map<String, Long>, otherUpdatedAtSec: Long,
+        savedMessagesChatId: Long = 0L,
+        allowBaseLegacyRestore: Boolean = true,
+        allowOtherLegacyRestore: Boolean = true
     ): Map<String, ItemMarks> {
-        val bMs = baseUpdatedAtSec * 1000L
-        val oMs = otherUpdatedAtSec * 1000L
-        var b = if (baseLegacy) fromLegacyTrash(baseLegacyFiles, baseLegacyFolders) else baseItems
-        var o = if (otherLegacy) fromLegacyTrash(otherLegacyFiles, otherLegacyFolders) else otherItems
+        val bMs = updatedAtToMs(baseUpdatedAtSec)
+        val oMs = updatedAtToMs(otherUpdatedAtSec)
+        var b = normalizeZeroChatKeys(
+            if (baseLegacy) fromLegacyTrash(baseLegacyFiles, baseLegacyFolders, savedMessagesChatId) else baseItems,
+            savedMessagesChatId
+        )
+        var o = normalizeZeroChatKeys(
+            if (otherLegacy) fromLegacyTrash(otherLegacyFiles, otherLegacyFolders, savedMessagesChatId) else otherItems,
+            savedMessagesChatId
+        )
         val bLegacyKeys = if (baseLegacy) b.keys.toSet() else emptySet()
         val oLegacyKeys = if (otherLegacy) o.keys.toSet() else emptySet()
-        if (otherLegacy && oMs < bMs) o = o.filter { (k, m) -> k in b || m.tr > bMs }
-        if (baseLegacy && bMs < oMs) b = b.filter { (k, m) -> k in o || m.tr > oMs }
+        if (allowOtherLegacyRestore && otherLegacy && oMs > 0L && oMs < bMs) o = o.filter { (k, m) -> k in b || m.tr > bMs }
+        if (allowBaseLegacyRestore && baseLegacy && bMs > 0L && bMs < oMs) b = b.filter { (k, m) -> k in o || m.tr > oMs }
         var merged = mergeMaps(b, o)
-        if (otherLegacy && oMs >= bMs) merged = legacyRestores(merged, oLegacyKeys, oMs)
-        if (baseLegacy && bMs >= oMs) merged = legacyRestores(merged, bLegacyKeys, bMs)
+        val otherCanRestore = otherLegacy && allowOtherLegacyRestore && oMs > 0L &&
+            (if (!baseLegacy) oMs > bMs else oMs >= bMs)
+        val baseCanRestore = baseLegacy && allowBaseLegacyRestore && bMs > 0L &&
+            (if (!otherLegacy) bMs > oMs else bMs >= oMs)
+        if (otherCanRestore) merged = legacyRestores(merged, oLegacyKeys, oMs)
+        if (baseCanRestore) merged = legacyRestores(merged, bLegacyKeys, bMs)
         return merged
     }
 

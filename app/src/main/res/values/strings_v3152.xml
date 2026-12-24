@@ -32,4 +32,12 @@
     <!-- Secure storage fallback warning (A5/#16) -->
     <string name="secure_storage_fallback_title">Phone secure storage unavailable</string>
     <string name="secure_storage_fallback_msg">Android Keystore could not be opened on this device. Sensitive keys are kept in memory only and will not stay saved after closing the app. Restarting your phone usually fixes this.</string>
+
+    <!-- Cloud manifest restore & verification status -->
+    <string name="sync_verifying_wait">Still verifying your cloud state. Please wait a moment and try again.</string>
+    <string name="restore_syncing_banner">Syncing &amp; verifying your Drive state…</string>
+    <string name="restore_retrying_banner">Could not verify Drive state yet — retrying in %1$ds</string>
+    <string name="restore_retry_now">Retry</string>
+    <string name="restore_verified_summary">Restored %1$d folders, %2$d trashed, %3$d starred — verified</string>
+    <string name="restore_recovered_backup_summary">Recovered from backup: %1$d folders, %2$d trashed, %3$d starred</string>
 </resources>

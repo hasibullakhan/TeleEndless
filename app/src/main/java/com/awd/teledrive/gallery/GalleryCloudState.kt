@@ -160,7 +160,8 @@ class GalleryCloudState @Inject constructor(
         val chatId = telegram.savedMessagesChatId(slot) ?: return false
         val found = LinkedHashMap<Long, TdApi.Message>()
         var fromId = 0L
-        for (page in 0 until 5) {
+        var searchExhausted = false
+        for (page in 0 until 10) {
             val req = TdApi.SearchChatMessages()
             req.chatId = chatId
             req.query = CAPTION_TAG
@@ -171,12 +172,19 @@ class GalleryCloudState @Inject constructor(
             // No answer: older state files may exist that were not seen, so nothing is assumed.
             val res = telegram.send(slot, req) as? TdApi.FoundChatMessages ?: return false
             res.messages.filter { isStateMessage(it) }.forEach { found[it.id] = it }
-            if (res.messages.isEmpty() || res.nextFromMessageId == 0L || res.nextFromMessageId == fromId) break
+            if (res.messages.isEmpty() || res.nextFromMessageId == 0L || res.nextFromMessageId == fromId) {
+                searchExhausted = true
+                break
+            }
             fromId = res.nextFromMessageId
         }
+        if (!searchExhausted) {
+            Log.w(TAG, "state search truncated after 10 pages; leaving loaded=false")
+            return false
+        }
         // The newest messages too: the search index can lag behind a file that was just sent.
-        val recent = telegram.send(slot, TdApi.GetChatHistory(chatId, 0, 0, 100, false)) as? TdApi.Messages
-        recent?.messages?.filter { isStateMessage(it) }?.forEach { found[it.id] = it }
+        val recent = telegram.send(slot, TdApi.GetChatHistory(chatId, 0, 0, 100, false)) as? TdApi.Messages ?: return false
+        recent.messages.filter { isStateMessage(it) }.forEach { found[it.id] = it }
 
         var merged = st.flow.value
         val read = HashSet<Long>()
@@ -186,8 +194,8 @@ class GalleryCloudState @Inject constructor(
             val path = telegram.downloadFile(slot, doc.id, 16, 90_000L) ?: return false
             val parsed = runCatching { json.decodeFromString<GalleryStateDoc>(File(path).readText()) }.getOrNull()
             if (parsed == null) {
-                Log.w(TAG, "unreadable state file ${msg.id} left in place")
-                continue
+                Log.w(TAG, "unreadable state file ${msg.id} left in place; leaving loaded=false")
+                return false
             }
             merged = ItemMarksLogic.mergeMaps(merged, parsed.marks)
             read += msg.id

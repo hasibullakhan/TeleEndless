@@ -116,6 +116,8 @@ class HomeViewModel @Inject constructor(
     private val _isSyncingMetadata = MutableStateFlow(false)
     val isSyncingMetadata = _isSyncingMetadata.asStateFlow()
 
+    val restoreStatus: StateFlow<com.awd.teledrive.domain.model.DriveRestoreStatus> = driveRepository.restoreStatus
+
     /** The whole account's cloud usage: Drive + Gallery + Vault. */
     val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.usage.map { it.totalBytes }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
@@ -698,6 +700,10 @@ class HomeViewModel @Inject constructor(
 
     fun refreshItems() {
         fetchItems(forceRefresh = true)
+    }
+
+    fun retryManifestSync() {
+        driveRepository.retryManifestSync()
     }
 
     private val uploadSubmissionMutex get() = submissionMutex

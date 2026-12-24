@@ -233,8 +233,8 @@ private class SwitchableDriveDao(
     override suspend fun insertItems(items: List<DriveItemEntity>) =
         currentDao().insertItems(items)
 
-    override suspend fun insertItemsPreservingStarred(items: List<DriveItemEntity>) =
-        currentDao().insertItemsPreservingStarred(items)
+    override suspend fun insertItemsPreservingStarred(items: List<DriveItemEntity>, allowUntrash: Boolean) =
+        currentDao().insertItemsPreservingStarred(items, allowUntrash)
 
     override suspend fun updateLocalPathByUniqueId(uniqueId: String, path: String?) =
         currentDao().updateLocalPathByUniqueId(uniqueId, path)
@@ -370,8 +370,8 @@ private class SwitchableDriveDao(
     override suspend fun deleteAllVirtualFolders() =
         currentDao().deleteAllVirtualFolders()
 
-    override suspend fun syncVirtualFolders(entities: List<DriveItemEntity>) =
-        currentDao().syncVirtualFolders(entities)
+    override suspend fun syncVirtualFolders(entities: List<DriveItemEntity>, allowUntrash: Boolean) =
+        currentDao().syncVirtualFolders(entities, allowUntrash)
 
     override fun getCloudFileTypeStats(): Flow<List<DriveDao.FileTypeStat>> =
         manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getCloudFileTypeStats() }
