@@ -1,5 +1,8 @@
 package com.awd.teledrive.domain.model
 
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 
 /**
@@ -56,47 +59,148 @@ object ManifestStateLogic {
             m.channelFolderColors.isNotEmpty() ||
             m.fileRenames.isNotEmpty()
 
-    /** Deterministic SHA-256 hex digest over all canonical Drive state fields (order-independent). */
+    /**
+     * Deterministic SHA-256 hex digest over all canonical Drive state fields (order-independent).
+     * Streams directly through reusable UTF-8 buffers without copying `manifest.items` via
+     * `compact()` or allocating per-entry `String`/`ByteArray` instances.
+     */
     fun computeChecksum(manifest: TeleDriveManifest): String {
         val md = MessageDigest.getInstance("SHA-256")
-        fun feed(s: String) {
-            md.update(s.toByteArray(Charsets.UTF_8))
+        val encoder = Charsets.UTF_8.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        val outBuf = ByteBuffer.allocate(4096)
+        val sb = StringBuilder(256)
+
+        fun feedBuilder() {
+            encoder.reset()
+            val inBuf = CharBuffer.wrap(sb)
+            while (true) {
+                outBuf.clear()
+                val res = encoder.encode(inBuf, outBuf, true)
+                outBuf.flip()
+                if (outBuf.hasRemaining()) {
+                    md.update(outBuf.array(), 0, outBuf.limit())
+                }
+                if (!res.isOverflow) break
+            }
+            while (true) {
+                outBuf.clear()
+                val res = encoder.flush(outBuf)
+                outBuf.flip()
+                if (outBuf.hasRemaining()) {
+                    md.update(outBuf.array(), 0, outBuf.limit())
+                }
+                if (!res.isOverflow) break
+            }
             md.update(0.toByte())
+            sb.setLength(0)
         }
-        val items = if (manifest.stateVersion >= 2) {
-            ItemMarksLogic.compact(manifest.items)
+
+        val itemsSource = if (manifest.stateVersion >= 2) {
+            manifest.items
         } else {
-            ItemMarksLogic.compact(ItemMarksLogic.fromLegacyTrash(manifest.trashedFileIds, manifest.trashedFolderIds))
+            ItemMarksLogic.fromLegacyTrash(manifest.trashedFileIds, manifest.trashedFolderIds)
         }
-        feed("v2")
-        manifest.virtualFolders.keys.sorted().forEach { id ->
-            val vf = manifest.virtualFolders.getValue(id)
-            feed("vf:$id|${vf.name}|${vf.parentId}|${vf.createdAt}|${vf.updatedAt}|${vf.isSecure}|${vf.colorHex.orEmpty()}")
+
+        sb.append("v2")
+        feedBuilder()
+
+        if (manifest.virtualFolders.isNotEmpty()) {
+            val sortedVfKeys = ArrayList(manifest.virtualFolders.keys).apply { sort() }
+            for (id in sortedVfKeys) {
+                val vf = manifest.virtualFolders.getValue(id)
+                sb.append("vf:").append(id)
+                    .append('|').append(vf.name)
+                    .append('|').append(vf.parentId)
+                    .append('|').append(vf.createdAt)
+                    .append('|').append(vf.updatedAt)
+                    .append('|').append(vf.isSecure)
+                    .append('|').append(vf.colorHex.orEmpty())
+                feedBuilder()
+            }
         }
-        manifest.deletedFolderIds.keys.sorted().forEach { id ->
-            feed("del:$id|${manifest.deletedFolderIds.getValue(id)}")
+        if (manifest.deletedFolderIds.isNotEmpty()) {
+            val sortedDelKeys = ArrayList(manifest.deletedFolderIds.keys).apply { sort() }
+            for (id in sortedDelKeys) {
+                sb.append("del:").append(id)
+                    .append('|').append(manifest.deletedFolderIds.getValue(id))
+                feedBuilder()
+            }
         }
-        items.keys.sorted().forEach { k ->
-            val m = items.getValue(k)
-            feed("it:$k|${m.tr}|${m.un}|${m.st}|${m.us}|${m.vf.orEmpty()}|${m.vfAt}|${m.lg}|${m.pg}")
+        if (itemsSource.isNotEmpty()) {
+            val nonEmptyKeys = ArrayList<String>(itemsSource.size)
+            itemsSource.forEach { (k, m) ->
+                if (ItemMarksLogic.isNonEmpty(m)) nonEmptyKeys.add(k)
+            }
+            nonEmptyKeys.sort()
+            for (k in nonEmptyKeys) {
+                val m = itemsSource.getValue(k)
+                sb.append("it:").append(k)
+                    .append('|').append(m.tr)
+                    .append('|').append(m.un)
+                    .append('|').append(m.st)
+                    .append('|').append(m.us)
+                    .append('|').append(m.vf.orEmpty())
+                    .append('|').append(m.vfAt)
+                    .append('|').append(m.lg)
+                    .append('|').append(m.pg)
+                feedBuilder()
+            }
         }
-        manifest.fileMappings.keys.sorted().forEach { k ->
-            feed("fm:$k|${manifest.fileMappings.getValue(k)}")
+        if (manifest.fileMappings.isNotEmpty()) {
+            val sortedFmKeys = ArrayList(manifest.fileMappings.keys).apply { sort() }
+            for (k in sortedFmKeys) {
+                sb.append("fm:").append(k)
+                    .append('|').append(manifest.fileMappings.getValue(k))
+                feedBuilder()
+            }
         }
-        manifest.secureFolderChatIds.sorted().forEach { id ->
-            feed("sec:$id")
+        if (manifest.secureFolderChatIds.isNotEmpty()) {
+            val sortedSecIds = ArrayList(manifest.secureFolderChatIds).apply { sort() }
+            for (id in sortedSecIds) {
+                sb.append("sec:").append(id)
+                feedBuilder()
+            }
         }
-        manifest.splitFileMasters.keys.sorted().forEach { gid ->
-            val sp = manifest.splitFileMasters.getValue(gid)
-            feed("sp:$gid|${sp.originalName}|${sp.totalSize}|${sp.totalParts}|${sp.chatId}|${sp.virtualFolderId.orEmpty()}")
+        if (manifest.splitFileMasters.isNotEmpty()) {
+            val sortedSpKeys = ArrayList(manifest.splitFileMasters.keys).apply { sort() }
+            for (gid in sortedSpKeys) {
+                val sp = manifest.splitFileMasters.getValue(gid)
+                sb.append("sp:").append(gid)
+                    .append('|').append(sp.originalName)
+                    .append('|').append(sp.totalSize)
+                    .append('|').append(sp.totalParts)
+                    .append('|').append(sp.chatId)
+                    .append('|').append(sp.virtualFolderId.orEmpty())
+                feedBuilder()
+            }
         }
-        manifest.channelFolderColors.keys.sorted().forEach { k ->
-            feed("cc:$k|${manifest.channelFolderColors.getValue(k)}")
+        if (manifest.channelFolderColors.isNotEmpty()) {
+            val sortedCcKeys = ArrayList(manifest.channelFolderColors.keys).apply { sort() }
+            for (k in sortedCcKeys) {
+                sb.append("cc:").append(k)
+                    .append('|').append(manifest.channelFolderColors.getValue(k))
+                feedBuilder()
+            }
         }
-        manifest.fileRenames.keys.sorted().forEach { k ->
-            feed("rn:$k|${manifest.fileRenames.getValue(k)}")
+        if (manifest.fileRenames.isNotEmpty()) {
+            val sortedRnKeys = ArrayList(manifest.fileRenames.keys).apply { sort() }
+            for (k in sortedRnKeys) {
+                sb.append("rn:").append(k)
+                    .append('|').append(manifest.fileRenames.getValue(k))
+                feedBuilder()
+            }
         }
-        return md.digest().joinToString("") { "%02x".format(it) }.take(16)
+        val digest = md.digest()
+        val hexChars = "0123456789abcdef"
+        val out = CharArray(16)
+        for (i in 0 until 8) {
+            val v = digest[i].toInt() and 0xFF
+            out[i * 2] = hexChars[v ushr 4]
+            out[i * 2 + 1] = hexChars[v and 0x0F]
+        }
+        return String(out)
     }
 
     /** Returns true if manifest either has no stored checksum (older version) or matches its computed checksum. */

@@ -510,6 +510,100 @@ private class SwitchableDriveDao(
 
     override fun getCloudFileTypeStats(): Flow<List<DriveDao.FileTypeStat>> =
         manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getCloudFileTypeStats() }
+
+    override fun observeActiveFilesRevision(): Flow<DriveDao.TableRevisionSignal> =
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).observeActiveFilesRevision() }
+
+    override fun observeTrashedItemsRevision(): Flow<DriveDao.TableRevisionSignal> =
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).observeTrashedItemsRevision() }
+
+    override fun observeVirtualFolderRevision(virtualParentId: String): Flow<DriveDao.TableRevisionSignal> =
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).observeVirtualFolderRevision(virtualParentId) }
+
+    override fun observeChatRootRevision(parentChatId: Long): Flow<DriveDao.TableRevisionSignal> =
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).observeChatRootRevision(parentChatId) }
+
+    override fun observeStarredRevision(): Flow<DriveDao.TableRevisionSignal> =
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).observeStarredRevision() }
+
+    override suspend fun getActiveNonSplitFolderAggregates(): List<DriveDao.FolderFileAggregateRow> =
+        withDao { it.getActiveNonSplitFolderAggregates() }
+
+    override suspend fun getAllNonSplitFolderAggregates(): List<DriveDao.FolderFileAggregateRow> =
+        withDao { it.getAllNonSplitFolderAggregates() }
+
+    override suspend fun getActiveNonSplitCloudCategoryAggregates(): List<DriveDao.CloudCategoryAggregateRow> =
+        withDao { it.getActiveNonSplitCloudCategoryAggregates() }
+
+    override suspend fun getSplitPartsPage(
+        includeTrashed: Boolean,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<DriveDao.SplitPartStatRow> =
+        withDao { it.getSplitPartsPage(includeTrashed, hasCursor, lastId, lastChatId, limit) }
+
+    override suspend fun getActiveFilesPage(hasCursor: Boolean, lastId: Long, lastChatId: Long, limit: Int): List<DriveItemEntity> =
+        withDao { it.getActiveFilesPage(hasCursor, lastId, lastChatId, limit) }
+
+    override suspend fun getActiveFilesSafeSingleRow(hasCursor: Boolean, lastId: Long, lastChatId: Long): DriveItemEntity? =
+        withDao { it.getActiveFilesSafeSingleRow(hasCursor, lastId, lastChatId) }
+
+    override suspend fun getTrashedItemsPage(hasCursor: Boolean, lastId: Long, lastChatId: Long, limit: Int): List<DriveItemEntity> =
+        withDao { it.getTrashedItemsPage(hasCursor, lastId, lastChatId, limit) }
+
+    override suspend fun getTrashedItemsSafeSingleRow(hasCursor: Boolean, lastId: Long, lastChatId: Long): DriveItemEntity? =
+        withDao { it.getTrashedItemsSafeSingleRow(hasCursor, lastId, lastChatId) }
+
+    override suspend fun getExpiredTrashedItemsPage(
+        cutoffTimestamp: Long,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<DriveItemEntity> =
+        withDao { it.getExpiredTrashedItemsPage(cutoffTimestamp, hasCursor, lastId, lastChatId, limit) }
+
+    override suspend fun getItemsInVirtualFolderPage(
+        virtualParentId: String,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<DriveItemEntity> =
+        withDao { it.getItemsInVirtualFolderPage(virtualParentId, hasCursor, lastId, lastChatId, limit) }
+
+    override suspend fun getItemsInVirtualFolderSafeSingleRow(
+        virtualParentId: String,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long
+    ): DriveItemEntity? =
+        withDao { it.getItemsInVirtualFolderSafeSingleRow(virtualParentId, hasCursor, lastId, lastChatId) }
+
+    override suspend fun getItemsInChatRootPage(
+        parentChatId: Long,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<DriveItemEntity> =
+        withDao { it.getItemsInChatRootPage(parentChatId, hasCursor, lastId, lastChatId, limit) }
+
+    override suspend fun getItemsInChatRootSafeSingleRow(
+        parentChatId: Long,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long
+    ): DriveItemEntity? =
+        withDao { it.getItemsInChatRootSafeSingleRow(parentChatId, hasCursor, lastId, lastChatId) }
+
+    override suspend fun getStarredItemsPage(hasCursor: Boolean, lastId: Long, lastChatId: Long, limit: Int): List<DriveItemEntity> =
+        withDao { it.getStarredItemsPage(hasCursor, lastId, lastChatId, limit) }
+
+    override suspend fun getStarredItemsSafeSingleRow(hasCursor: Boolean, lastId: Long, lastChatId: Long): DriveItemEntity? =
+        withDao { it.getStarredItemsSafeSingleRow(hasCursor, lastId, lastChatId) }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

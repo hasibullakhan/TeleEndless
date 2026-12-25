@@ -10,9 +10,12 @@ import com.awd.teledrive.core.CrashLog
 import kotlinx.coroutines.flow.retryWhen
 import com.awd.teledrive.core.utils.FileUtils
 import com.awd.teledrive.core.utils.SafeFileName
+import com.awd.teledrive.data.local.CursorWindowSafeReader
 import com.awd.teledrive.data.local.DriveDao
 import com.awd.teledrive.data.local.DriveItemEntity
 import com.awd.teledrive.data.remote.TelegramClient
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.encodeToStream
 import com.awd.teledrive.data.secure.EncryptionManager
 import com.awd.teledrive.data.secure.MasterPasswordService
 import com.awd.teledrive.data.secure.SecureSessionManager
@@ -132,16 +135,37 @@ class DriveRepository @Inject constructor(
     private val VFOLDER_META_PREFIX = "#TELEDRIVE_VFOLDER_DATA"
     private val FILE_META_PREFIX = "#TELEDRIVE_FILE_DATA"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    /** Bumped whenever the manifest changes, so the shared drive index (folder trash/moves) follows it. */
+    /** Bumped whenever the manifest changes. */
     private val _manifestVersion = MutableStateFlow(0L)
+    /** Bumped ONLY when folder structure, deleted folders, folder trash marks, or split masters change. */
+    private val _folderStructureVersion = MutableStateFlow(0L)
     // Every manifest change locks `manifestLock` (declared below), never the manifest object itself:
     // each change replaces that object, so locking it let two writers run at once and lose a change.
     @Volatile
-    private var currentManifest = TeleDriveManifest(updatedAt = 0L)
+    private var _currentManifestBacking = TeleDriveManifest(updatedAt = 0L)
+    private var currentManifest: TeleDriveManifest
+        get() = _currentManifestBacking
         set(value) {
-            field = value
+            val prev = _currentManifestBacking
+            _currentManifestBacking = value
             _manifestVersion.value = _manifestVersion.value + 1
+            if (prev.virtualFolders !== value.virtualFolders ||
+                prev.deletedFolderIds !== value.deletedFolderIds ||
+                prev.trashedFolderIds !== value.trashedFolderIds ||
+                prev.splitFileMasters !== value.splitFileMasters ||
+                prev.secureFolderChatIds !== value.secureFolderChatIds
+            ) {
+                _folderStructureVersion.value = _folderStructureVersion.value + 1
+            }
         }
+    /** Updates only the cached stateChecksum on the same manifest snapshot without triggering reactive flows. */
+    private fun updateManifestChecksumSilently(expected: TeleDriveManifest, checksum: String) {
+        synchronized(manifestLock) {
+            if (_currentManifestBacking === expected && _currentManifestBacking.stateChecksum != checksum) {
+                _currentManifestBacking = _currentManifestBacking.copy(stateChecksum = checksum)
+            }
+        }
+    }
     private var manifestMessageId: Long = 0
     /** True once this account's cloud manifest was read and verified in this process. Nothing is written or purged before that. */
     @Volatile private var cloudManifestLoaded = false
@@ -163,8 +187,18 @@ class DriveRepository @Inject constructor(
     private val manifestFileStore by lazy { com.awd.teledrive.data.local.ManifestFileStore(context, json) }
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val manifestDiskDispatcher = Dispatchers.IO.limitedParallelism(1)
-    @Volatile private var manifestDiskFlushJob: kotlinx.coroutines.Job? = null
-    @Volatile private var latestFolderStatsIndex: FolderStatsIndex? = null
+    private val manifestSaveSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val localManifestCoalescer by lazy {
+        LocalManifestSaveCoalescer(
+            scope = scope,
+            dispatcher = manifestDiskDispatcher,
+            coalesceDelayMs = 150L
+        ) { slot, seq, snap ->
+            manifestFileStore.saveIfLatest(slot, seq, snap)
+        }
+    }
+    @Volatile private var lastDeleteMutationAtMs: Long = 0L
+    @Volatile private var latestFolderStatsIndex: FolderStatsLookup? = null
 
     private val trashMutex = kotlinx.coroutines.sync.Mutex()
     private val manifestLock = Any()
@@ -305,6 +339,8 @@ class DriveRepository @Inject constructor(
         private const val FOLDER_MOVE_MAX_PAGES = 1_000
         /** How long a permanent delete waits for Telegram before it counts as not done. */
         private const val DELETE_ANSWER_TIMEOUT_MS = 60_000L
+        /** G1 Option A: commit confirmed permanent delete progress per ~250 items. */
+        private const val EMPTY_TRASH_CHUNK_SIZE = 250
         /**
          * Descriptions of new folder channels. They keep the old name "TeleNest" in brackets because
          * app versions before the rename (3.13.1 and older) only list channels whose description
@@ -705,20 +741,15 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    /**
-     * Persists [currentManifest] atomically to [ManifestFileStore] off-lock (never writing
-     * multi-megabyte JSON into SharedPreferences XML or blocking QueuedWork on main thread, A-04).
-     */
-    private fun saveLocalManifest() {
-        pendingManifestSaveJob?.cancel()
-        pendingManifestSaveJob = null
-        val slot = activeSlot()
-        val (manifestSnap, msgIdSnap, savedChatSnap) = synchronized(manifestLock) {
-            Triple(currentManifest, manifestMessageId, savedMessagesChatId)
-        }
-        // Only tiny scalar IDs remain in SharedPreferences, and only written if changed.
+    private fun manifestPrefsForSlot(slot: String): android.content.SharedPreferences {
+        val clean = slot.ifBlank { "default" }
+        val prefName = if (clean == "default") "teledrive_manifest_store" else "teledrive_manifest_store_$clean"
+        return context.getSharedPreferences(prefName, Context.MODE_PRIVATE)
+    }
+
+    private fun persistManifestScalarPrefs(slot: String, msgIdSnap: Long, savedChatSnap: Long) {
         runCatching {
-            val prefs = manifestPrefs
+            val prefs = manifestPrefsForSlot(slot)
             val needMsgId = prefs.getLong("manifest_message_id", -1L) != msgIdSnap
             val needSavedId = savedChatSnap != 0L && prefs.getLong("saved_messages_chat_id", 0L) != savedChatSnap
             if (needMsgId || needSavedId) {
@@ -728,11 +759,32 @@ class DriveRepository @Inject constructor(
                 editor.apply()
             }
         }
-        manifestDiskFlushJob?.cancel()
-        manifestDiskFlushJob = scope.launch(manifestDiskDispatcher) {
-            manifestFileStore.save(slot, manifestSnap)
-        }
     }
+
+    /**
+     * Persists [currentManifest] atomically to [ManifestFileStore] off-lock via a non-cancelling,
+     * slot-isolated, latest-wins coalesced writer. Captures `(slot, seq, snapshot)` atomically
+     * inside `manifestLock` so account switches or rapid deletes never cross-write or overlap.
+     */
+    private fun saveLocalManifest() {
+        pendingManifestSaveJob?.cancel()
+        pendingManifestSaveJob = null
+        val (slot, seq, manifestSnap, msgIdSnap, savedChatSnap) = synchronized(manifestLock) {
+            val s = activeSlot()
+            val q = manifestSaveSeq.incrementAndGet()
+            SaveSnapshot(s, q, currentManifest, manifestMessageId, savedMessagesChatId)
+        }
+        persistManifestScalarPrefs(slot, msgIdSnap, savedChatSnap)
+        localManifestCoalescer.enqueue(slot, seq, manifestSnap)
+    }
+
+    private data class SaveSnapshot(
+        val slot: String,
+        val seq: Long,
+        val manifest: TeleDriveManifest,
+        val msgId: Long,
+        val savedChatId: Long
+    )
 
     /** Coalesces frequent per-file manifest saves during bulk uploads/moves into a single atomic file write every 1.5s. */
     private fun scheduleSaveLocalManifest() {
@@ -2225,11 +2277,46 @@ class DriveRepository @Inject constructor(
             val m = currentItems(cur).toMutableMap()
             change(m)
             val items = ItemMarksLogic.compact(m)
+            val nextTrashedFolders = ItemMarksLogic.trashedFolders(items)
             currentManifest = cur.copy(
                 stateVersion = 2,
                 items = items,
                 trashedFileIds = ItemMarksLogic.trashedFiles(items),
-                trashedFolderIds = ItemMarksLogic.trashedFolders(items),
+                trashedFolderIds = if (nextTrashedFolders == cur.trashedFolderIds) cur.trashedFolderIds else nextTrashedFolders,
+                updatedAt = maxOf(cur.updatedAt, System.currentTimeMillis() / 1000)
+            )
+            saveLocalManifest()
+        }
+    }
+
+    /**
+     * O(delta) incremental item-marks update: modifies only [keys] in `items`, `trashedFileIds`,
+     * and `trashedFolderIds` without scanning or copying untouched entries. For single-file trash,
+     * `trashedFolderIds` is reused by reference and `_folderStructureVersion` is NOT bumped.
+     */
+    private fun updateItemMarksDelta(
+        keys: Collection<String>,
+        transform: (String, ItemMarks?) -> ItemMarks?
+    ) {
+        if (keys.isEmpty()) return
+        synchronized(manifestLock) {
+            val cur = currentManifest
+            val baseItems = if (cur.stateVersion >= 2) cur.items else currentItems(cur)
+            val baseTrashedFiles = if (cur.stateVersion >= 2) cur.trashedFileIds else ItemMarksLogic.trashedFiles(baseItems)
+            val baseTrashedFolders = if (cur.stateVersion >= 2) cur.trashedFolderIds else ItemMarksLogic.trashedFolders(baseItems)
+            val res = ItemMarksLogic.applyIncrementalDelta(
+                currentItems = baseItems,
+                currentTrashedFiles = baseTrashedFiles,
+                currentTrashedFolders = baseTrashedFolders,
+                keys = keys,
+                transform = transform
+            )
+            if (!res.changed && cur.stateVersion >= 2) return
+            currentManifest = cur.copy(
+                stateVersion = 2,
+                items = res.items,
+                trashedFileIds = res.trashedFileIds,
+                trashedFolderIds = res.trashedFolderIds,
                 updatedAt = maxOf(cur.updatedAt, System.currentTimeMillis() / 1000)
             )
             saveLocalManifest()
@@ -2294,11 +2381,11 @@ class DriveRepository @Inject constructor(
             }
             return
         }
-        // Several changes in a row are written once.
+        // Several changes in a row are coalesced into one cloud upload (2.5s window).
         val requestedSlot = activeSlot()
         cloudSaveJob?.cancel()
         cloudSaveJob = scope.launch {
-            kotlinx.coroutines.delay(800L)
+            kotlinx.coroutines.delay(2_500L)
             try {
                 cloudManifestFetchMutex.withLock {
                     if (activeSlot() != requestedSlot) return@withLock
@@ -2323,26 +2410,53 @@ class DriveRepository @Inject constructor(
         manifestPrefs.edit().putStringSet("confirmed_manifest_inputs", capped).apply()
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private suspend fun writeCloudManifestNow() {
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val chatId = savedMessagesChatId
         if (chatId == 0L || !cloudManifestLoaded) return
         val inputs = mergedFiles
         val corruptToPrune = corruptManifestIdsToPrune
-        val (snapshot, curManifestMsgId, prevFileIds, prevTextIds) = synchronized(manifestLock) {
+        val (rawSnapshot, curManifestMsgId, prevFileIds, prevTextIds) = synchronized(manifestLock) {
             if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
-            val stamped = ManifestStateLogic.withChecksum(currentManifest)
-            if (stamped.stateChecksum != currentManifest.stateChecksum) {
-                currentManifest = stamped
-            }
             Quad(
-                stamped,
+                currentManifest,
                 manifestMessageId,
                 readPrimaryManifestFileIds,
                 readPrimaryTextManifestIds
             )
         }
-        val manifestJson = json.encodeToString(snapshot)
+        // Compute checksum OFF manifestLock and stamp silently so cloud upload never re-triggers UI flows.
+        val computedChecksum = ManifestStateLogic.computeChecksum(rawSnapshot)
+        val snapshot = if (computedChecksum != rawSnapshot.stateChecksum) {
+            updateManifestChecksumSilently(rawSnapshot, computedChecksum)
+            rawSnapshot.copy(stateChecksum = computedChecksum)
+        } else {
+            rawSnapshot
+        }
+
+        // Stream manifest JSON directly to a temp file so large manifests never allocate a multi-MB String + ByteArray.
+        val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
+        // C-01: Never sweep an actively uploading manifest temp file.
+        dir.listFiles()?.filter {
+            it.absolutePath !in activeManifestUploadFiles &&
+                System.currentTimeMillis() - it.lastModified() > 10 * 60_000L
+        }?.forEach { it.delete() }
+        val file = File(dir, "$MANIFEST_FILE_PREFIX${System.currentTimeMillis()}.json")
+        val streamedOk = runCatching {
+            java.io.FileOutputStream(file).use { out ->
+                val bos = java.io.BufferedOutputStream(out, 16 * 1024)
+                json.encodeToStream(snapshot, bos)
+                bos.flush()
+                out.flush()
+            }
+            file.isFile && file.length() > 0L
+        }.getOrDefault(false)
+        if (!streamedOk) {
+            runCatching { file.delete() }
+            return
+        }
+
         suspend fun cleanup(obsolete: Set<Long>) {
             if (activeSlot() != slot || !cloudManifestLoaded || obsolete.isEmpty()) return
             val deleted = deleteMessagesConfirmed(slot, chatId, obsolete.toList())
@@ -2356,58 +2470,63 @@ class DriveRepository @Inject constructor(
                 readPrimaryTextManifestIds = readPrimaryTextManifestIds + remaining.intersect(prevTextIds)
             }
         }
-        val text = "$MANIFEST_PREFIX\n\n$manifestJson"
-        if (text.length <= MAX_MANIFEST_TEXT) {
-            val formatted = TdApi.FormattedText(text, emptyArray())
-            if (curManifestMsgId != 0L) {
-                val edited = sendForAccount(slot, TdApi.EditMessageText(chatId, curManifestMsgId, null, TdApi.InputMessageText(formatted, null, true)))
-                if ((edited is TdApi.Message && edited.sendingState == null && edited.chatId == chatId) ||
-                    (edited is TdApi.Error && edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true))) {
-                    // C-01: Merge receipts on text-manifest path too so superseded inputs are tracked.
-                    val receipts = inputs.filter { it.id in prevFileIds }
-                        .map { it.receipt(curManifestMsgId, snapshot.stateChecksum) }.toSet()
-                    mergeConfirmedManifestReceipts(receipts)
-                    val obsolete = (prevFileIds + prevTextIds + corruptToPrune) - curManifestMsgId
-                    if (obsolete.isNotEmpty() && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
-                        readPrimaryManifestFileIds = emptySet()
-                        readPrimaryTextManifestIds = setOf(curManifestMsgId)
-                        cleanup(obsolete)
-                    }
-                    maybeScheduleAutoBackup(slot, chatId)
-                    return
-                }
-            }
-            val response = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
-            val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
-            if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
-                synchronized(manifestLock) {
-                    if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
-                        manifestMessageId = sent.id
+
+        val maxJsonForText = MAX_MANIFEST_TEXT - MANIFEST_PREFIX.length - 2
+        if (file.length() <= maxJsonForText.toLong()) {
+            val manifestJson = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+            runCatching { file.delete() }
+            if (manifestJson == null) return
+            val text = "$MANIFEST_PREFIX\n\n$manifestJson"
+            if (text.length <= MAX_MANIFEST_TEXT) {
+                val formatted = TdApi.FormattedText(text, emptyArray())
+                if (curManifestMsgId != 0L) {
+                    val edited = sendForAccount(slot, TdApi.EditMessageText(chatId, curManifestMsgId, null, TdApi.InputMessageText(formatted, null, true)))
+                    if ((edited is TdApi.Message && edited.sendingState == null && edited.chatId == chatId) ||
+                        (edited is TdApi.Error && edited.message.contains("MESSAGE_NOT_MODIFIED", ignoreCase = true))) {
                         val receipts = inputs.filter { it.id in prevFileIds }
-                            .map { it.receipt(sent.id, snapshot.stateChecksum) }.toSet()
+                            .map { it.receipt(curManifestMsgId, snapshot.stateChecksum) }.toSet()
                         mergeConfirmedManifestReceipts(receipts)
-                        readPrimaryManifestFileIds = emptySet()
-                        readPrimaryTextManifestIds = setOf(sent.id)
-                        saveLocalManifest()
+                        val obsolete = (prevFileIds + prevTextIds + corruptToPrune) - curManifestMsgId
+                        if (obsolete.isNotEmpty() && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                            readPrimaryManifestFileIds = emptySet()
+                            readPrimaryTextManifestIds = setOf(curManifestMsgId)
+                            cleanup(obsolete)
+                        }
+                        maybeScheduleAutoBackup(slot, chatId)
+                        return
                     }
                 }
-                val obsolete = (prevFileIds + prevTextIds + corruptToPrune) - sent.id
-                cleanup(obsolete)
-                maybeScheduleAutoBackup(slot, chatId)
+                val response = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true)))
+                val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
+                if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                    var msgIdToPersist = 0L
+                    var savedChatToPersist = 0L
+                    synchronized(manifestLock) {
+                        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
+                            manifestMessageId = sent.id
+                            msgIdToPersist = sent.id
+                            savedChatToPersist = savedMessagesChatId
+                            val receipts = inputs.filter { it.id in prevFileIds }
+                                .map { it.receipt(sent.id, snapshot.stateChecksum) }.toSet()
+                            mergeConfirmedManifestReceipts(receipts)
+                            readPrimaryManifestFileIds = emptySet()
+                            readPrimaryTextManifestIds = setOf(sent.id)
+                        }
+                    }
+                    persistManifestScalarPrefs(slot, msgIdToPersist, savedChatToPersist)
+                    val obsolete = (prevFileIds + prevTextIds + corruptToPrune) - sent.id
+                    cleanup(obsolete)
+                    maybeScheduleAutoBackup(slot, chatId)
+                }
+                return
             }
-            return
+            // UTF-16 char length exceeded text limit even though byte size looked close: re-stream to file.
+            val rewritten = runCatching { file.writeText(manifestJson); true }.getOrDefault(false)
+            if (!rewritten) return
         }
         // Too long for a text message (4096 characters): store it as a small JSON document.
         // Older primary manifest files AND obsolete primary text manifests are removed ONLY AFTER
         // Telegram confirms this new canonical file message was stored.
-        val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
-        // C-01: Never sweep an actively uploading manifest temp file.
-        dir.listFiles()?.filter {
-            it.absolutePath !in activeManifestUploadFiles &&
-                System.currentTimeMillis() - it.lastModified() > 10 * 60_000L
-        }?.forEach { it.delete() }
-        val file = File(dir, "$MANIFEST_FILE_PREFIX${System.currentTimeMillis()}.json")
-        runCatching { file.writeText(manifestJson) }.onFailure { return }
         activeManifestUploadFiles.add(file.absolutePath)
         try {
             val content = TdApi.InputMessageDocument(
@@ -2420,9 +2539,11 @@ class DriveRepository @Inject constructor(
             val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
             if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                 val obsolete = (prevFileIds + prevTextIds + corruptToPrune + setOfNotNull(curManifestMsgId.takeIf { it != 0L })) - sent.id
+                var savedChatToPersist = 0L
                 synchronized(manifestLock) {
                     if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
                         manifestMessageId = 0L
+                        savedChatToPersist = savedMessagesChatId
                         val receipts = inputs.filter { it.id in prevFileIds }
                             .map { it.receipt(sent.id, snapshot.stateChecksum) }.toSet()
                         mergeConfirmedManifestReceipts(receipts)
@@ -2432,9 +2553,10 @@ class DriveRepository @Inject constructor(
                         cachedPrimary = primary to snapshot
                         readPrimaryManifestFileIds = setOf(sent.id)
                         readPrimaryTextManifestIds = emptySet()
-                        saveLocalManifest()
                     }
                 }
+                // Persist scalar manifest_message_id=0 without triggering a redundant full JSON re-encode.
+                persistManifestScalarPrefs(slot, 0L, savedChatToPersist)
                 cleanup(obsolete)
                 mergedFiles = mergedFiles.filter { it.id in readPrimaryManifestFileIds }
                 maybeScheduleAutoBackup(slot, chatId)
@@ -2452,28 +2574,62 @@ class DriveRepository @Inject constructor(
     /**
      * Keeps up to [ManifestStateLogic.AUTO_BACKUP_KEEP_COUNT] rotating automatic manifest backups in
      * Saved Messages (at most once per 24h when verified state changes). Never deletes user manual backups.
+     * Deferred completely off the delete hot path so delete never triggers a backup encode/upload burst.
      */
+    @OptIn(ExperimentalSerializationApi::class)
     private fun maybeScheduleAutoBackup(slot: String, chatId: Long) {
         if (!cloudManifestLoaded || chatId == 0L) return
         if (autoBackupJob?.isActive == true) return
-        val snapshot = synchronized(manifestLock) {
-            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return
-            ManifestStateLogic.withChecksum(currentManifest)
-        }
-        val lastAt = manifestPrefs.getLong("auto_manifest_backup_at", 0L)
-        val lastChecksum = manifestPrefs.getString("auto_manifest_backup_checksum", "") ?: ""
+        val prefs = manifestPrefsForSlot(slot)
+        val lastAt = prefs.getLong("auto_manifest_backup_at", 0L)
         val nowMs = System.currentTimeMillis()
-        if (!ManifestStateLogic.shouldRunAutoBackup(snapshot, lastAt, lastChecksum, nowMs)) return
+        // Fast pre-check before touching checksum or allocating anything.
+        if (lastAt > 0L && (nowMs - lastAt) < ManifestStateLogic.AUTO_BACKUP_INTERVAL_MS) return
+
+        val msSinceDelete = nowMs - lastDeleteMutationAtMs
+        val deferMs = if (lastDeleteMutationAtMs > 0L && msSinceDelete in 0L until 30_000L) {
+            (30_000L - msSinceDelete).coerceAtLeast(1_000L)
+        } else {
+            0L
+        }
 
         autoBackupJob = scope.launch(Dispatchers.IO) {
+            var file: File? = null
             try {
+                if (deferMs > 0L) {
+                    kotlinx.coroutines.delay(deferMs)
+                }
+                // Re-check delete quiescence after delay so chained deletes never overlap with auto-backup.
+                if (inFlightDeleteKeys.isNotEmpty() || (System.currentTimeMillis() - lastDeleteMutationAtMs) < 25_000L) {
+                    return@launch
+                }
                 if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@launch
-                val manifestJson = json.encodeToString(snapshot)
+                val rawSnapshot = synchronized(manifestLock) {
+                    if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) return@launch
+                    currentManifest
+                }
+                val checksum = ManifestStateLogic.computeChecksum(rawSnapshot)
+                val snapshot = if (checksum != rawSnapshot.stateChecksum) rawSnapshot.copy(stateChecksum = checksum) else rawSnapshot
+                val freshPrefs = manifestPrefsForSlot(slot)
+                val freshLastAt = freshPrefs.getLong("auto_manifest_backup_at", 0L)
+                val lastChecksum = freshPrefs.getString("auto_manifest_backup_checksum", "") ?: ""
+                val runNowMs = System.currentTimeMillis()
+                if (!ManifestStateLogic.shouldRunAutoBackup(snapshot, freshLastAt, lastChecksum, runNowMs)) return@launch
+
                 val folderCount = snapshot.virtualFolders.size
                 val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
-                val file = File(dir, "teledrive_auto_backup_${nowMs}.json")
-                runCatching { file.writeText(manifestJson) }.onFailure { return@launch }
-                val caption = "${ManifestStateLogic.AUTO_BACKUP_PREFIX}$nowMs|folders:$folderCount"
+                file = File(dir, "teledrive_auto_backup_${runNowMs}.json")
+                val wrote = runCatching {
+                    java.io.FileOutputStream(file).use { out ->
+                        val bos = java.io.BufferedOutputStream(out, 16 * 1024)
+                        json.encodeToStream(snapshot, bos)
+                        bos.flush()
+                        out.flush()
+                    }
+                    file.isFile && file.length() > 0L
+                }.getOrDefault(false)
+                if (!wrote) return@launch
+                val caption = "${ManifestStateLogic.AUTO_BACKUP_PREFIX}$runNowMs|folders:$folderCount"
                 val content = TdApi.InputMessageDocument(
                     TdApi.InputFileLocal(file.absolutePath),
                     null,
@@ -2484,8 +2640,8 @@ class DriveRepository @Inject constructor(
                 val response = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
                 val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
                 if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
-                    manifestPrefs.edit()
-                        .putLong("auto_manifest_backup_at", nowMs)
+                    freshPrefs.edit()
+                        .putLong("auto_manifest_backup_at", runNowMs)
                         .putString("auto_manifest_backup_checksum", snapshot.stateChecksum)
                         .apply()
                     // Rotate only automatic backups, preserving newest 3; never touch user manual backups.
@@ -2513,6 +2669,8 @@ class DriveRepository @Inject constructor(
                 throw ce
             } catch (e: Exception) {
                 Log.w("DriveRepo", "Auto manifest backup skipped: ${e.message}")
+            } finally {
+                runCatching { file?.delete() }
             }
         }
     }
@@ -2574,8 +2732,8 @@ class DriveRepository @Inject constructor(
     private inner class FolderStatsIndex(
         allFiles: List<DriveItemEntity>,
         allFolders: List<DriveItemEntity>,
-        val splits: SplitGroupIndex = latestSplitIndex
-    ) {
+        override val splits: SplitGroupIndex = latestSplitIndex
+    ) : FolderStatsLookup {
         private val filesByVirtualParent: Map<String, List<DriveItemEntity>> =
             allFiles.groupBy { it.virtualParentId ?: "0" }
         private val filesByChatId: Map<Long, List<DriveItemEntity>> =
@@ -2595,7 +2753,7 @@ class DriveRepository @Inject constructor(
         private val virtualStatsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Long>>()
         private val chatStatsCache = java.util.concurrent.ConcurrentHashMap<Long, Pair<Int, Long>>()
 
-        fun getVirtualStats(virtualId: String): Pair<Int, Long> {
+        override fun getVirtualStats(virtualId: String): Pair<Int, Long> {
             virtualStatsCache[virtualId]?.let { return it }
             val descendants = IterativeVirtualFolderTree.collectDescendantsBfs(virtualId, childrenByParent)
             var count = 0
@@ -2616,7 +2774,7 @@ class DriveRepository @Inject constructor(
             return res
         }
 
-        fun getPhysicalStats(chatId: Long): Pair<Int, Long> {
+        override fun getPhysicalStats(chatId: Long): Pair<Int, Long> {
             chatStatsCache[chatId]?.let { return it }
             val files = filesByChatId[chatId].orEmpty()
             val res = files.size to computeLogicalSize(files, splits)
@@ -2625,11 +2783,177 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    private fun isFileContainerInActiveDrive(
+        parentChatId: Long,
+        virtualParentId: String?,
+        allFoldersById: Map<Long, DriveItemEntity>,
+        allVirtualFoldersById: Map<String, DriveItemEntity>
+    ): Boolean {
+        if (savedMessagesChatId != 0L && parentChatId == 0L) return false
+        if (currentManifest.trashedFolderIds.containsKey(parentChatId.toString())) return false
+        if (savedMessagesChatId != 0L && parentChatId != 0L && parentChatId != savedMessagesChatId) {
+            val parentChannel = allFoldersById[parentChatId]
+            if (parentChannel == null || parentChannel.isTrashed) return false
+        } else if (parentChatId != 0L) {
+            val parentChannel = allFoldersById[parentChatId]
+            if (parentChannel != null && parentChannel.isTrashed) return false
+        }
+        val vPid = virtualParentId
+        if (!vPid.isNullOrEmpty() && vPid != "0" && vPid != parentChatId.toString()) {
+            if (isVirtualFolderOrAncestorTrashed(vPid) != null) return false
+            var curParent: String = vPid
+            var visited: MutableSet<String>? = null
+            var depth = 0
+            while (curParent.isNotEmpty() && curParent != "0" && depth < 1000) {
+                if (depth > 0) {
+                    val set = visited ?: HashSet<String>(4).also { set ->
+                        set.add(vPid)
+                        visited = set
+                    }
+                    if (!set.add(curParent)) break
+                }
+                if (curParent.startsWith("vf_")) {
+                    if (currentManifest.deletedFolderIds.containsKey(curParent)) return false
+                    if (currentManifest.trashedFolderIds.containsKey(curParent)) return false
+                    val parentDb = allVirtualFoldersById[curParent]
+                    if (parentDb != null && parentDb.isTrashed) return false
+                    val parentManifest = currentManifest.virtualFolders[curParent]
+                    if (parentManifest == null && parentDb == null) return false
+                    curParent = parentManifest?.parentId ?: parentDb?.virtualParentId ?: "0"
+                } else {
+                    val chatId = curParent.toLongOrNull()
+                    if (chatId != null && chatId != 0L && chatId != savedMessagesChatId) {
+                        if (currentManifest.trashedFolderIds.containsKey(chatId.toString())) return false
+                        val chFolder = allFoldersById[chatId]
+                        if (chFolder != null && chFolder.isTrashed) return false
+                    }
+                    break
+                }
+                depth++
+            }
+        }
+        return true
+    }
+
+    private fun resolveSplitLogicalSize(
+        parentChatId: Long,
+        splitGroupId: String,
+        totalParts: Int,
+        headSize: Long,
+        splits: SplitGroupIndex
+    ): Long {
+        if (totalParts <= 1) return headSize
+        return splits.info(
+            chatId = parentChatId,
+            groupId = splitGroupId,
+            totalParts = totalParts,
+            fallbackSize = headSize,
+            masterSize = currentManifest.splitFileMasters[splitGroupId]?.totalSize,
+            uploadingSize = _splitStatus.value[splitGroupId]?.totalSize
+        ).size
+    }
+
+    private suspend fun loadSplitPartsPaged(
+        dao: DriveDao = driveDao,
+        includeTrashed: Boolean
+    ): List<DriveDao.SplitPartStatRow> = CursorWindowSafeReader.readAllKeysetPaged(
+        idOf = { it.id },
+        chatIdOf = { it.parentChatId },
+        fetchPage = { hasCursor, lastId, lastChatId, limit ->
+            dao.getSplitPartsPage(includeTrashed, hasCursor, lastId, lastChatId, limit)
+        }
+    )
+
+    private suspend fun loadActiveFilesPaged(dao: DriveDao = driveDao): List<DriveItemEntity> =
+        CursorWindowSafeReader.readAllKeysetPaged(
+            idOf = { it.id },
+            chatIdOf = { it.parentChatId },
+            fetchPage = { hasCursor, lastId, lastChatId, limit ->
+                dao.getActiveFilesPage(hasCursor, lastId, lastChatId, limit)
+            },
+            fetchSingleSafeRow = { hasCursor, lastId, lastChatId ->
+                dao.getActiveFilesSafeSingleRow(hasCursor, lastId, lastChatId)
+            }
+        )
+
+    private suspend fun loadTrashedItemsPaged(dao: DriveDao = driveDao): List<DriveItemEntity> =
+        CursorWindowSafeReader.readAllKeysetPaged(
+            idOf = { it.id },
+            chatIdOf = { it.parentChatId },
+            fetchPage = { hasCursor, lastId, lastChatId, limit ->
+                dao.getTrashedItemsPage(hasCursor, lastId, lastChatId, limit)
+            },
+            fetchSingleSafeRow = { hasCursor, lastId, lastChatId ->
+                dao.getTrashedItemsSafeSingleRow(hasCursor, lastId, lastChatId)
+            }
+        )
+
+    private suspend fun loadExpiredTrashedItemsPaged(dao: DriveDao, cutoff: Long): List<DriveItemEntity> =
+        CursorWindowSafeReader.readAllKeysetPaged(
+            idOf = { it.id },
+            chatIdOf = { it.parentChatId },
+            fetchPage = { hasCursor, lastId, lastChatId, limit ->
+                dao.getExpiredTrashedItemsPage(cutoff, hasCursor, lastId, lastChatId, limit)
+            },
+            fetchSingleSafeRow = { hasCursor, lastId, lastChatId ->
+                dao.getTrashedItemsSafeSingleRow(hasCursor, lastId, lastChatId)
+                    ?.takeIf { it.trashedAt != null && it.trashedAt <= cutoff }
+            }
+        )
+
+    private suspend fun loadVirtualFolderPaged(virtualParentId: String, dao: DriveDao = driveDao): List<DriveItemEntity> =
+        CursorWindowSafeReader.readAllKeysetPaged(
+            idOf = { it.id },
+            chatIdOf = { it.parentChatId },
+            fetchPage = { hasCursor, lastId, lastChatId, limit ->
+                dao.getItemsInVirtualFolderPage(virtualParentId, hasCursor, lastId, lastChatId, limit)
+            },
+            fetchSingleSafeRow = { hasCursor, lastId, lastChatId ->
+                dao.getItemsInVirtualFolderSafeSingleRow(virtualParentId, hasCursor, lastId, lastChatId)
+            }
+        ).sortedWith(
+            compareByDescending<DriveItemEntity> { it.isFolder }
+                .thenByDescending { it.createdAt }
+                .thenByDescending { it.id }
+        )
+
+    private suspend fun loadChatRootPaged(parentChatId: Long, dao: DriveDao = driveDao): List<DriveItemEntity> =
+        CursorWindowSafeReader.readAllKeysetPaged(
+            idOf = { it.id },
+            chatIdOf = { it.parentChatId },
+            fetchPage = { hasCursor, lastId, lastChatId, limit ->
+                dao.getItemsInChatRootPage(parentChatId, hasCursor, lastId, lastChatId, limit)
+            },
+            fetchSingleSafeRow = { hasCursor, lastId, lastChatId ->
+                dao.getItemsInChatRootSafeSingleRow(parentChatId, hasCursor, lastId, lastChatId)
+            }
+        ).sortedWith(
+            compareByDescending<DriveItemEntity> { it.isFolder }
+                .thenByDescending { it.createdAt }
+                .thenByDescending { it.id }
+        )
+
+    private suspend fun loadStarredItemsPaged(dao: DriveDao = driveDao): List<DriveItemEntity> =
+        CursorWindowSafeReader.readAllKeysetPaged(
+            idOf = { it.id },
+            chatIdOf = { it.parentChatId },
+            fetchPage = { hasCursor, lastId, lastChatId, limit ->
+                dao.getStarredItemsPage(hasCursor, lastId, lastChatId, limit)
+            },
+            fetchSingleSafeRow = { hasCursor, lastId, lastChatId ->
+                dao.getStarredItemsSafeSingleRow(hasCursor, lastId, lastChatId)
+            }
+        ).sortedWith(
+            compareByDescending<DriveItemEntity> { it.isFolder }
+                .thenByDescending { it.createdAt }
+                .thenByDescending { it.id }
+        )
+
     private fun mapEntityToDriveItem(
         entity: DriveItemEntity,
         allFiles: List<DriveItemEntity>,
         allFolders: List<DriveItemEntity>,
-        statsIndex: FolderStatsIndex? = null
+        statsIndex: FolderStatsLookup? = null
     ): DriveItem {
         return if (entity.isFolder) {
             val (itemCount, totalSize) = if (statsIndex != null) {
@@ -2776,11 +3100,12 @@ class DriveRepository @Inject constructor(
     @OptIn(FlowPreview::class)
     fun getAllAvailableFolders(): Flow<List<DriveItem.Folder>> {
         return combine(
-            driveIndexFlow,
+            foldersMetaFlow,
+            folderStatsAggregateFlow,
             _folderColorVersion
-        ) { index, _ ->
-            index.uniqueAllFolders.mapNotNull { entity ->
-                mapEntityToDriveItem(entity, index.uniqueAllFiles, index.uniqueAllFolders, index.statsIndex) as? DriveItem.Folder
+        ) { meta, statsIndex, _ ->
+            meta.uniqueAllFolders.mapNotNull { entity ->
+                mapEntityToDriveItem(entity, emptyList(), meta.uniqueAllFolders, statsIndex) as? DriveItem.Folder
             }
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
@@ -2788,105 +3113,135 @@ class DriveRepository @Inject constructor(
     @OptIn(FlowPreview::class)
     fun getAllFiles(): Flow<List<DriveItem.File>> {
         return combine(
-            driveDao.getAllFiles(),
-            driveDao.getAllFoldersIncludingTrashedFlow(),
+            driveDao.observeActiveFilesRevision().distinctUntilChanged(),
+            foldersMetaFlow,
             _folderColorVersion
-        ) { entities, allFolders, _ ->
-            val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
-            val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
-                .associateBy { it.virtualId!! }
-            val splits = buildSplitIndex(entities)
-            entities
-                .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                .distinctBy { "${it.parentChatId}_${it.id}" }
-                .map { entity ->
-                    val split = splitInfo(entity, splits)
-                    val size = split?.size ?: entity.size
-                    val validOfflinePath = if (entity.isOffline && !entity.offlinePath.isNullOrEmpty()) {
-                        entity.offlinePath.takeIf { isOfflineFilePresentCached(it) && (split == null || File(it).length() == size) }
-                    } else null
-                    DriveItem.File(
-                        entity.id,
-                        entity.parentChatId,
-                        entity.name,
-                        size,
-                        entity.mimeType,
-                        entity.telegramFileId,
-                        entity.thumbnailPath,
-                        validOfflinePath ?: entity.localPath?.takeIf { split == null },
-                        entity.isStarred,
-                        entity.remoteUniqueId ?: "",
-                        entity.splitGroupId,
-                        entity.totalParts,
-                        entity.virtualParentId,
-                        entity.isEncrypted,
-                        entity.createdAt,
-                        entity.isTrashed,
-                        entity.trashedAt,
-                        entity.isOffline && validOfflinePath != null,
-                        validOfflinePath,
-                        entity.splitGroupId?.let { _splitStatus.value[it]?.done } ?: -1,
-                        entity.splitGroupId?.let { _splitStatus.value[it]?.let { st -> !st.running } } ?: false,
-                        split?.incomplete == true,
-                        split?.partsPresent ?: 0
+        ) { _, meta, _ -> meta }
+            .debounce(80L)
+            .map { meta ->
+                val entities = loadActiveFilesPaged()
+                    .sortedWith(
+                        compareByDescending<DriveItemEntity> { it.createdAt }
+                            .thenByDescending { it.id }
                     )
-                }
-        }.debounce(40).distinctUntilChanged().flowOn(Dispatchers.Default)
+                val allFoldersById = meta.allFoldersById
+                val allVirtualFoldersById = meta.allVirtualFoldersById
+                val splits = buildSplitIndex(entities)
+                entities
+                    .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
+                    .distinctBy { "${it.parentChatId}_${it.id}" }
+                    .map { entity -> mapFileEntityFast(entity, splits) }
+            }
+            .distinctUntilChanged()
+            .retryWhen { error, attempt ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                CrashLog.record("all_files mapping failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+                if (attempt >= VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+                kotlinx.coroutines.delay(VerificationPolicy.flowRetryBackoffMs(attempt))
+                true
+            }
+            .flowOn(Dispatchers.Default)
     }
 
+    @OptIn(FlowPreview::class)
     fun getStarredItems(): Flow<List<DriveItem>> {
         return combine(
-            driveDao.getStarredItems(),
-            driveDao.getAllFiles(),
-            driveDao.getAllFoldersIncludingTrashedFlow(),
+            driveDao.observeStarredRevision().distinctUntilChanged(),
+            foldersMetaFlow,
+            folderStatsAggregateFlow,
             _folderColorVersion
-        ) { entities, allFiles, allFolders, _ ->
-            val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
-            val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
-                .associateBy { it.virtualId!! }
-            val activeFolders = allFolders.filter { isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-            val activeFiles = allFiles
-                .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(activeFiles, activeFolders, buildSplitIndex(allFiles))
-            entities
-                .filter { (it.isFolder || it.partIndex == 0) && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                .distinctBy { if (it.isFolder && it.isVirtual) "vf_${it.virtualId}" else "${it.parentChatId}_${it.id}" }
-                .map { entity ->
-                    mapEntityToDriveItem(entity, activeFiles, activeFolders, statsIndex)
-                }
-        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+        ) { _, meta, statsIndex, _ -> meta to statsIndex }
+            .conflate()
+            .map { (meta, statsIndex) ->
+                val entities = loadStarredItemsPaged()
+                entities
+                    .filter { (it.isFolder || it.partIndex == 0) && isEntityInActiveDrive(it, meta.allFoldersById, meta.allVirtualFoldersById) }
+                    .distinctBy { if (it.isFolder && it.isVirtual) "vf_${it.virtualId}" else "${it.parentChatId}_${it.id}" }
+                    .map { entity ->
+                        if (entity.isFolder) {
+                            mapEntityToDriveItem(entity, emptyList(), meta.uniqueAllFolders, statsIndex)
+                        } else {
+                            mapFileEntityFast(entity, statsIndex.splits)
+                        }
+                    }
+            }
+            .distinctUntilChanged()
+            .retryWhen { error, attempt ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                CrashLog.record("starred mapping failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+                if (attempt >= VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+                kotlinx.coroutines.delay(VerificationPolicy.flowRetryBackoffMs(attempt))
+                true
+            }
+            .flowOn(Dispatchers.Default)
     }
 
+    @OptIn(FlowPreview::class)
     fun getTrashedItemsFlow(): Flow<List<DriveItem>> {
         return combine(
-            driveDao.getTrashedItemsFlow(),
-            driveDao.getAllFilesIncludingTrashedFlow(),
+            driveDao.observeTrashedItemsRevision().distinctUntilChanged(),
             driveDao.getAllFoldersIncludingTrashedFlow(),
             _folderColorVersion
-        ) { entities, allFiles, allFolders, _ ->
-            val uniqueAllFiles = allFiles
-                .filter { it.partIndex == 0 }
-                .distinctBy { "${it.parentChatId}_${it.id}" }
-            val statsIndex = FolderStatsIndex(uniqueAllFiles, allFolders, buildSplitIndex(allFiles))
-            entities
-                .filter { entity ->
-                    if (entity.isFolder) {
-                        if (entity.isVirtual) {
-                            val vid = entity.virtualId ?: return@filter false
-                            !entity.name.startsWith("Recovered_") && !currentManifest.deletedFolderIds.containsKey(vid)
-                        } else {
-                            !(savedMessagesChatId != 0L && entity.parentChatId == 0L && entity.id == 0L)
-                        }
-                    } else {
-                        entity.partIndex == 0 && !(savedMessagesChatId != 0L && entity.parentChatId == 0L)
+        ) { _, allFolders, _ -> allFolders }
+            .conflate()
+            .map { allFolders ->
+                val entities = loadTrashedItemsPaged()
+                    .sortedWith(
+                        compareByDescending<DriveItemEntity> { it.trashedAt ?: 0L }
+                            .thenByDescending { it.id }
+                    )
+                val hasFoldersInTrash = entities.any { it.isFolder }
+                val splitRows = loadSplitPartsPaged(includeTrashed = true)
+                val splits = AggregateFolderStatsIndex.buildSplitIndexFromRows(splitRows)
+                val statsIndex: FolderStatsLookup? = if (hasFoldersInTrash) {
+                    val nonSplitAggs = driveDao.getAllNonSplitFolderAggregates()
+                    val manifestParents = synchronized(manifestLock) {
+                        currentManifest.virtualFolders.mapValues { it.value.parentId }
                     }
+                    AggregateFolderStatsIndex(
+                        nonSplitAggs = nonSplitAggs,
+                        splitRows = splitRows,
+                        allFolders = allFolders,
+                        manifestVirtualFolderParents = manifestParents,
+                        splits = splits,
+                        splitSizeResolver = { chatId, gid, totalParts, headSize ->
+                            resolveSplitLogicalSize(chatId, gid, totalParts, headSize, splits)
+                        }
+                    )
+                } else {
+                    null
                 }
-                .distinctBy { if (it.isFolder && it.isVirtual) "vf_${it.virtualId}" else "${it.parentChatId}_${it.id}" }
-                .map { entity ->
-                    mapEntityToDriveItem(entity, uniqueAllFiles, allFolders, statsIndex)
-                }
-        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+                entities
+                    .filter { entity ->
+                        if (entity.isFolder) {
+                            if (entity.isVirtual) {
+                                val vid = entity.virtualId ?: return@filter false
+                                !entity.name.startsWith("Recovered_") && !currentManifest.deletedFolderIds.containsKey(vid)
+                            } else {
+                                !(savedMessagesChatId != 0L && entity.parentChatId == 0L && entity.id == 0L)
+                            }
+                        } else {
+                            entity.partIndex == 0 && !(savedMessagesChatId != 0L && entity.parentChatId == 0L)
+                        }
+                    }
+                    .distinctBy { if (it.isFolder && it.isVirtual) "vf_${it.virtualId}" else "${it.parentChatId}_${it.id}" }
+                    .map { entity ->
+                        if (entity.isFolder) {
+                            mapEntityToDriveItem(entity, emptyList(), allFolders, statsIndex)
+                        } else {
+                            mapFileEntityFast(entity, splits)
+                        }
+                    }
+            }
+            .distinctUntilChanged()
+            .retryWhen { error, attempt ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                CrashLog.record("trash mapping failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+                if (attempt >= VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+                kotlinx.coroutines.delay(VerificationPolicy.flowRetryBackoffMs(attempt))
+                true
+            }
+            .flowOn(Dispatchers.Default)
     }
 
     fun getOfflineItemsFlow(
@@ -2895,19 +3250,23 @@ class DriveRepository @Inject constructor(
         searchQuery: String = ""
     ): Flow<List<DriveItem>> {
         return combine(
-            driveIndexFlow,
+            driveDao.getOfflineItemsFlow(),
+            foldersMetaFlow,
+            folderStatsAggregateFlow,
             _folderColorVersion
-        ) { index, _ ->
-            val validOfflineFiles = index.uniqueAllFiles.filter { entity ->
+        ) { offlineEntities, meta, statsIndex, _ ->
+            val validOfflineFiles = offlineEntities.filter { entity ->
+                if (entity.isFolder || entity.partIndex != 0) return@filter false
+                if (!isEntityInActiveDrive(entity, meta.allFoldersById, meta.allVirtualFoldersById)) return@filter false
                 if (!entity.isOffline || entity.offlinePath.isNullOrEmpty()) return@filter false
-                val split = splitInfo(entity, index.statsIndex.splits)
+                val split = splitInfo(entity, statsIndex.splits)
                 val expectedSize = split?.size ?: entity.size
                 isOfflineFilePresentCached(entity.offlinePath) && (split == null || File(entity.offlinePath).length() == expectedSize)
-            }
-            val offlineFoldersAll = index.uniqueAllFolders.filter { it.isOffline }
-            val offlineStatsIndex = FolderStatsIndex(validOfflineFiles, offlineFoldersAll, index.statsIndex.splits)
+            }.distinctBy { "${it.parentChatId}_${it.id}" }
+            val offlineFoldersAll = meta.uniqueAllFolders.filter { it.isOffline }
+            val offlineStatsIndex = FolderStatsIndex(validOfflineFiles, offlineFoldersAll, statsIndex.splits)
             val (visibleFolders, visibleFiles) = OfflineHierarchyHelper.visibleOfflineEntities(
-                allActiveFolders = index.uniqueAllFolders,
+                allActiveFolders = meta.uniqueAllFolders,
                 validOfflineFiles = validOfflineFiles,
                 currentFolderId = folderId,
                 currentVirtualFolderId = virtualParentId,
@@ -2943,15 +3302,6 @@ class DriveRepository @Inject constructor(
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
-    @OptIn(FlowPreview::class)
-    private class DriveIndex(
-        val allFoldersById: Map<Long, DriveItemEntity>,
-        val allVirtualFoldersById: Map<String, DriveItemEntity>,
-        val uniqueAllFolders: List<DriveItemEntity>,
-        val uniqueAllFiles: List<DriveItemEntity>,
-        val statsIndex: FolderStatsIndex
-    )
-
     private class FoldersMetaSnapshot(
         val allFoldersById: Map<Long, DriveItemEntity>,
         val allVirtualFoldersById: Map<String, DriveItemEntity>,
@@ -2959,15 +3309,15 @@ class DriveRepository @Inject constructor(
     )
 
     /**
-     * Lightweight folder-only index (~56 rows instead of entire file table) used by [getItems] so
-     * opening/leaving a folder never waits on or re-triggers from whole-table `driveDao.getAllFiles()`
-     * invalidations during copy/move jobs (Part B).
+     * Lightweight folder-only index (~56 rows instead of entire file table) keyed on
+     * [_folderStructureVersion] so 1-file trash/restore/star mutations do NOT re-trigger
+     * folder hierarchy rebuilds or wide queries.
      */
     @OptIn(FlowPreview::class)
     private val foldersMetaFlow: Flow<FoldersMetaSnapshot> by lazy {
         combine(
             driveDao.getAllFoldersIncludingTrashedFlow(),
-            _manifestVersion
+            _folderStructureVersion
         ) { folders, _ -> folders }
             .map { allFolders ->
                 val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
@@ -3000,30 +3350,61 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    /**
+     * CursorWindow-safe folder statistics index built exclusively from SQL `GROUP BY` aggregates
+     * (~60 tiny rows) + narrow split-part rows. Zero calls to wide `driveDao.getAllFiles()`.
+     */
     @OptIn(FlowPreview::class)
-    private val driveIndexFlow: Flow<DriveIndex> by lazy {
+    private val folderStatsAggregateFlow: Flow<AggregateFolderStatsIndex> by lazy {
         combine(
-            driveDao.getAllFiles(),
-            driveDao.getAllFoldersIncludingTrashedFlow(),
-            _manifestVersion
-        ) { files, folders, _ -> files to folders }
+            driveDao.observeActiveFilesRevision().distinctUntilChanged(),
+            foldersMetaFlow
+        ) { _, meta -> meta }
             .debounce { if (activeMoveCopyJobs.isEmpty()) 150L else 1_200L }
-            .map { (allFiles, allFolders) ->
-                val allFoldersById = allFolders.filter { !it.isVirtual }.associateBy { it.id }
-                val allVirtualFoldersById = allFolders.filter { it.isVirtual && it.virtualId != null }
-                    .associateBy { it.virtualId!! }
-                val activeFolders = allFolders.filter { isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                val uniqueAllFolders = deduplicateFolderEntities(activeFolders)
-                val uniqueAllFiles = allFiles
-                    .filter { it.partIndex == 0 && isEntityInActiveDrive(it, allFoldersById, allVirtualFoldersById) }
-                    .distinctBy { "${it.parentChatId}_${it.id}" }
-                val stats = FolderStatsIndex(uniqueAllFiles, uniqueAllFolders, buildSplitIndex(allFiles))
+            .map { meta ->
+                val rawAggs = driveDao.getActiveNonSplitFolderAggregates()
+                val activeAggs = rawAggs.filter { row ->
+                    isFileContainerInActiveDrive(
+                        row.parentChatId,
+                        row.virtualParentId,
+                        meta.allFoldersById,
+                        meta.allVirtualFoldersById
+                    )
+                }
+                val rawSplits = loadSplitPartsPaged(includeTrashed = false)
+                val activeSplits = rawSplits.filter { row ->
+                    !row.isTrashed &&
+                        !currentManifest.trashedFileIds.containsKey("${row.parentChatId}_${row.id}") &&
+                        !(row.parentChatId == savedMessagesChatId && currentManifest.trashedFileIds.containsKey("0_${row.id}")) &&
+                        isFileContainerInActiveDrive(
+                            row.parentChatId,
+                            row.virtualParentId,
+                            meta.allFoldersById,
+                            meta.allVirtualFoldersById
+                        )
+                }
+                val splits = AggregateFolderStatsIndex.buildSplitIndexFromRows(activeSplits)
+                latestSplitIndex = splits
+                val manifestParents = synchronized(manifestLock) {
+                    currentManifest.virtualFolders.mapValues { it.value.parentId }
+                }
+                val stats = AggregateFolderStatsIndex(
+                    nonSplitAggs = activeAggs,
+                    splitRows = activeSplits,
+                    allFolders = meta.uniqueAllFolders,
+                    manifestVirtualFolderParents = manifestParents,
+                    splits = splits,
+                    splitSizeResolver = { chatId, gid, totalParts, headSize ->
+                        resolveSplitLogicalSize(chatId, gid, totalParts, headSize, splits)
+                    }
+                )
                 latestFolderStatsIndex = stats
-                DriveIndex(allFoldersById, allVirtualFoldersById, uniqueAllFolders, uniqueAllFiles, stats)
+                stats
             }
             .retryWhen { error, attempt ->
                 if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
-                Log.e("DriveRepo", "Index mapping failed (attempt=${attempt + 1})", error)
+                CrashLog.record("folder_stats failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+                Log.e("DriveRepo", "Aggregate stats mapping failed (attempt=${attempt + 1})", error)
                 if (attempt >= VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
                 kotlinx.coroutines.delay(VerificationPolicy.flowRetryBackoffMs(attempt))
                 true
@@ -3036,18 +3417,22 @@ class DriveRepository @Inject constructor(
     fun getItems(chatId: Long?, virtualParentId: String = "0", searchQuery: String = ""): Flow<List<DriveItem>> {
         val targetChatId = chatId ?: savedMessagesChatId
         val isVirtualView = virtualParentId.isNotEmpty() && virtualParentId != "0"
-        val rawFlow = when {
+        val folderQueryFlow: Flow<List<DriveItemEntity>> = when {
             searchQuery.isNotEmpty() -> driveDao.searchGlobal(searchQuery)
-            isVirtualView -> driveDao.getItemsInVirtualFolderFlow(virtualParentId)
-            targetChatId != 0L -> driveDao.getItemsInChatRootFlow(targetChatId)
+                .conflate()
+                .coalesceAfterFirst { if (activeMoveCopyJobs.isEmpty()) 0L else 280L }
+            isVirtualView -> driveDao.observeVirtualFolderRevision(virtualParentId)
+                .distinctUntilChanged()
+                .conflate()
+                .coalesceAfterFirst { if (activeMoveCopyJobs.isEmpty()) 0L else 280L }
+                .map { loadVirtualFolderPaged(virtualParentId) }
+            targetChatId != 0L -> driveDao.observeChatRootRevision(targetChatId)
+                .distinctUntilChanged()
+                .conflate()
+                .coalesceAfterFirst { if (activeMoveCopyJobs.isEmpty()) 0L else 280L }
+                .map { loadChatRootPaged(targetChatId) }
             else -> kotlinx.coroutines.flow.flowOf(emptyList())
         }
-
-        // Keep folder stats warming in the background without blocking or forcing folder file listings
-        // to re-map on every single Room write during active Copy/Move jobs (Part B).
-        val folderQueryFlow = rawFlow
-            .conflate()
-            .coalesceAfterFirst { if (activeMoveCopyJobs.isEmpty()) 0L else 280L }
 
         return combine(
             folderQueryFlow,
@@ -7458,10 +7843,11 @@ class DriveRepository @Inject constructor(
             return
         }
         val now = System.currentTimeMillis()
+        lastDeleteMutationAtMs = now
         val slot = accountDatabaseManager.activeSlotId.value
         scope.launch(Dispatchers.IO) {
             traceDelete("trash start", items)
-            CrashLog.record(DeleteStageDiagnostics.formatBreadcrumb("trash_start", requested = items.size))
+            CrashLog.recordDurableDeleteStage(DeleteStageDiagnostics.formatBreadcrumb("trash_start", requested = items.size))
             try {
                 trashMutex.withLock {
                     if (slot != accountDatabaseManager.activeSlotId.value) {
@@ -7477,7 +7863,8 @@ class DriveRepository @Inject constructor(
                     }
                     trashLocked(items, now, slot)
                 }
-                CrashLog.record(DeleteStageDiagnostics.formatBreadcrumb("trash_done", requested = items.size, deleted = items.size))
+                lastDeleteMutationAtMs = System.currentTimeMillis()
+                CrashLog.recordDurableDeleteStage(DeleteStageDiagnostics.formatBreadcrumb("trash_done", requested = items.size, deleted = items.size))
                 _lastDeleteOutcome.value = DeleteOutcome(
                     operation = "trash",
                     kind = DeleteOutcomeKind.SUCCESS,
@@ -7489,7 +7876,7 @@ class DriveRepository @Inject constructor(
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.e("DriveRepo", "Trash failed", e)
-                CrashLog.record(DeleteStageDiagnostics.formatBreadcrumb("trash_err", requested = items.size, failed = items.size, extra = e.javaClass.simpleName))
+                CrashLog.recordDurableDeleteStage(DeleteStageDiagnostics.formatBreadcrumb("trash_err", requested = items.size, failed = items.size, extra = e.javaClass.simpleName))
                 _lastDeleteOutcome.value = DeleteOutcome(
                     operation = "trash",
                     kind = DeleteOutcomeKind.PARTIAL,
@@ -7628,9 +8015,11 @@ class DriveRepository @Inject constructor(
         )
 
         if (slot != accountDatabaseManager.activeSlotId.value) return
-        updateItemMarks { m ->
-            trashedFiles.keys.forEach { k -> legacyFileKeyToMark(k)?.let { key -> m[key] = ItemMarksLogic.trashed(m[key], now) } }
-            trashedFolders.keys.forEach { k -> legacyFolderKeyToMark(k)?.let { key -> m[key] = ItemMarksLogic.trashed(m[key], now) } }
+        val markKeys = LinkedHashSet<String>(trashedFiles.size + trashedFolders.size)
+        trashedFiles.keys.forEach { k -> legacyFileKeyToMark(k)?.let { markKeys.add(it) } }
+        trashedFolders.keys.forEach { k -> legacyFolderKeyToMark(k)?.let { markKeys.add(it) } }
+        updateItemMarksDelta(markKeys) { _, existing ->
+            ItemMarksLogic.trashed(existing, now)
         }
         saveCloudManifest(localAlreadySaved = true)
     }
@@ -7821,13 +8210,21 @@ class DriveRepository @Inject constructor(
                 currentManifest = currentManifest.copy(fileMappings = updatedMappings)
             }
         }
-        updateItemMarks { m ->
-            orphanRootFiles.forEach { (msgId, chatId) ->
-                val key = fileMarkKey(chatId, msgId)
-                m[key] = ItemMarksLogic.placed(m[key], "0", restoredAt)
+        val orphanKeys = HashSet<String>(orphanRootFiles.size)
+        orphanRootFiles.forEach { (msgId, chatId) -> orphanKeys.add(fileMarkKey(chatId, msgId)) }
+        val restoreKeys = LinkedHashSet<String>(orphanKeys.size + restoredFileKeys.size + restoredFolderKeys.size)
+        restoreKeys.addAll(orphanKeys)
+        restoredFileKeys.forEach { k -> legacyFileKeyToMark(k)?.let { restoreKeys.add(it) } }
+        restoredFolderKeys.forEach { k -> legacyFolderKeyToMark(k)?.let { restoreKeys.add(it) } }
+        updateItemMarksDelta(restoreKeys) { key, existing ->
+            var cur = existing
+            if (key in orphanKeys) {
+                cur = ItemMarksLogic.placed(cur, "0", restoredAt)
             }
-            restoredFileKeys.forEach { k -> legacyFileKeyToMark(k)?.let { key -> if (m.containsKey(key)) m[key] = ItemMarksLogic.restored(m[key], restoredAt) } }
-            restoredFolderKeys.forEach { k -> legacyFolderKeyToMark(k)?.let { key -> if (m.containsKey(key)) m[key] = ItemMarksLogic.restored(m[key], restoredAt) } }
+            if (cur != null) {
+                cur = ItemMarksLogic.restored(cur, restoredAt)
+            }
+            cur
         }
         saveCloudManifest(localAlreadySaved = true)
     }
@@ -7846,6 +8243,7 @@ class DriveRepository @Inject constructor(
             )
             return
         }
+        lastDeleteMutationAtMs = System.currentTimeMillis()
         scope.launch(Dispatchers.IO) {
             try {
                 if (!cloudManifestLoaded) {
@@ -7861,9 +8259,12 @@ class DriveRepository @Inject constructor(
                     fetchCloudManifest()
                     return@launch
                 }
-                val trashedEntities = accountDatabaseManager.getDatabase(slot).driveDao().getTrashedItemsSync()
+                val dao = accountDatabaseManager.getDatabase(slot).driveDao()
+                val trashedEntities = loadTrashedItemsPaged(dao)
                 if (trashedEntities.isEmpty()) return@launch
-                CrashLog.record(DeleteStageDiagnostics.formatBreadcrumb("empty_trash_load", requested = trashedEntities.size))
+                CrashLog.recordDurableDeleteStage(
+                    DeleteStageDiagnostics.formatBreadcrumb("empty_trash_load", requested = trashedEntities.size)
+                )
                 val items = trashedEntities.map { mapEntityToDriveItem(it, emptyList(), emptyList()) }
                 permanentlyDeleteItemsInternal(items, slot, operationName = "empty_trash")
             } finally {
@@ -7882,13 +8283,14 @@ class DriveRepository @Inject constructor(
             val items = currentItems()
             // Only what a user put in the trash with this version (with its own time) is deleted
             // automatically. Entries taken over from older versions stay until the user deletes them.
-            val expiredEntities = accountDatabaseManager.getDatabase(slot).driveDao().getExpiredTrashedItemsSync(cutoff).filter { e ->
+            val dao = accountDatabaseManager.getDatabase(slot).driveDao()
+            val expiredEntities = loadExpiredTrashedItemsPaged(dao, cutoff).filter { e ->
                 val key = entityMarkKey(e) ?: return@filter false
                 ItemMarksLogic.autoDeleteDue(items[key], cutoff)
             }
             if (expiredEntities.isNotEmpty()) {
-                val items = expiredEntities.map { mapEntityToDriveItem(it, emptyList(), emptyList()) }
-                permanentlyDeleteItems(items, slot)
+                val expiredItems = expiredEntities.map { mapEntityToDriveItem(it, emptyList(), emptyList()) }
+                permanentlyDeleteItems(expiredItems, slot)
             }
         } catch (e: Exception) {
             Log.e("DriveRepo", "Error purging expired trash items: ${e.message}")
@@ -8176,7 +8578,10 @@ class DriveRepository @Inject constructor(
         operationName: String
     ) {
         traceDelete("permanent delete", items)
-        CrashLog.record(DeleteStageDiagnostics.formatBreadcrumb("perm_start", requested = items.size, extra = operationName))
+        lastDeleteMutationAtMs = System.currentTimeMillis()
+        CrashLog.recordDurableDeleteStage(
+            DeleteStageDiagnostics.formatBreadcrumb("perm_start", requested = items.size, extra = operationName)
+        )
         if (!cloudManifestLoaded) {
             _lastDeleteOutcome.value = DeleteOutcome(
                 operation = operationName,
@@ -8222,125 +8627,139 @@ class DriveRepository @Inject constructor(
 
             var deletedCount = 0
             var failedCount = 0
+            var anyManifestChanged = false
             val permissionDeniedChannels = ArrayList<String>()
             val retryItems = ArrayList<DriveItem>()
-            val deletedFiles = ArrayList<DeletedFile>()
 
+            // G1 Option A: Process permanent file deletes in bounded 250-item chunks, committing
+            // confirmed Room + local manifest progress after EACH chunk so 2,964-item Empty Trash
+            // stays bounded in memory and preserves durable progress if interrupted.
             val selected = items.filterIsInstance<DriveItem.File>()
-            val rowsByChatAndGroup = loadSplitRowsForDelete(driveDao, selected)
-
-            val groupedByChat = selected.groupBy { it.parentChatId }
-            var chatIdx = 0
-            for ((chat, files) in groupedByChat) {
-                chatIdx++
-                if (accountDatabaseManager.activeSlotId.value != slot) return@withLock
-                val singles = files.filter { it.splitGroupId == null }
-                val gone = deleteMessagesConfirmed(slot, chat, singles.map { it.id })
-                for (f in singles) {
-                    if (f.id in gone) {
-                        f.offlinePath?.let { runCatching { File(it).delete() } }
-                        deletedFiles += DeletedFile(f.id, chat, null, f.remoteUniqueId)
-                        deletedCount++
-                    } else {
-                        failedCount++
-                        retryItems.add(f)
+            val fileChunks = selected.chunked(EMPTY_TRASH_CHUNK_SIZE)
+            try {
+                for ((chunkIdx, fileChunk) in fileChunks.withIndex()) {
+                    if (accountDatabaseManager.activeSlotId.value != slot) break
+                    val rowsByChatAndGroup = loadSplitRowsForDelete(driveDao, fileChunk)
+                    val chunkDeletedFiles = ArrayList<DeletedFile>(fileChunk.size)
+                    val groupedByChat = fileChunk.groupBy { it.parentChatId }
+                    for ((chat, files) in groupedByChat) {
+                        if (accountDatabaseManager.activeSlotId.value != slot) break
+                        val singles = files.filter { it.splitGroupId == null }
+                        val gone = deleteMessagesConfirmed(slot, chat, singles.map { it.id })
+                        for (f in singles) {
+                            if (f.id in gone) {
+                                f.offlinePath?.let { runCatching { File(it).delete() } }
+                                chunkDeletedFiles += DeletedFile(f.id, chat, null, f.remoteUniqueId)
+                                deletedCount++
+                            } else {
+                                failedCount++
+                                retryItems.add(f)
+                            }
+                        }
+                        for ((group, members) in files.filter { it.splitGroupId != null }.groupBy { it.splitGroupId!! }) {
+                            if (accountDatabaseManager.activeSlotId.value != slot) break
+                            val parts = rowsByChatAndGroup[chat to group].orEmpty()
+                            val found = splitMessageIds(slot, chat, group, parts)
+                            if (found != null && deleteSplitMessages(slot, chat, found.first, found.second)) {
+                                val ids = found.second
+                                members.forEach { it.offlinePath?.let { path -> runCatching { File(path).delete() } } }
+                                val firstUnique = members.firstOrNull()?.remoteUniqueId.orEmpty()
+                                ids.forEach { chunkDeletedFiles += DeletedFile(it, chat, group, firstUnique) }
+                                deletedCount++
+                            } else {
+                                failedCount++
+                                retryItems.addAll(members)
+                            }
+                        }
                     }
-                }
-                for ((group, members) in files.filter { it.splitGroupId != null }.groupBy { it.splitGroupId!! }) {
-                    if (accountDatabaseManager.activeSlotId.value != slot) return@withLock
-                    val parts = rowsByChatAndGroup[chat to group].orEmpty()
-                    val found = splitMessageIds(slot, chat, group, parts)
-                    if (found != null && deleteSplitMessages(slot, chat, found.first, found.second)) {
-                        val ids = found.second
-                        members.forEach { it.offlinePath?.let { path -> runCatching { File(path).delete() } } }
-                        val firstUnique = members.firstOrNull()?.remoteUniqueId.orEmpty()
-                        ids.forEach { deletedFiles += DeletedFile(it, chat, group, firstUnique) }
-                        deletedCount++
-                    } else {
-                        failedCount++
-                        retryItems.addAll(members)
+                    if (chunkDeletedFiles.isNotEmpty() && accountDatabaseManager.activeSlotId.value == slot) {
+                        forgetDeletedFiles(slot, chunkDeletedFiles, scheduleCloudSave = false)
+                        anyManifestChanged = true
+                        lastDeleteMutationAtMs = System.currentTimeMillis()
                     }
-                }
-                if (groupedByChat.size > 1 || singles.size >= 100) {
-                    CrashLog.record(
-                        DeleteStageDiagnostics.formatBreadcrumb(
-                            "perm_files",
-                            requested = selected.size,
-                            deleted = deletedCount,
-                            failed = failedCount,
-                            chunkIndex = chatIdx,
-                            chunkTotal = groupedByChat.size
+                    if (fileChunks.size > 1 || fileChunk.size >= 100) {
+                        CrashLog.recordDurableDeleteStage(
+                            DeleteStageDiagnostics.formatBreadcrumb(
+                                "perm_chunk",
+                                requested = selected.size,
+                                deleted = deletedCount,
+                                failed = failedCount,
+                                chunkIndex = chunkIdx + 1,
+                                chunkTotal = fileChunks.size
+                            )
                         )
-                    )
+                    }
+                    kotlinx.coroutines.yield()
                 }
-            }
-            if (accountDatabaseManager.activeSlotId.value != slot) return@withLock
-            var anyManifestChanged = false
-            if (deletedFiles.isNotEmpty()) {
-                forgetDeletedFiles(slot, deletedFiles, scheduleCloudSave = false)
-                anyManifestChanged = true
-            }
+                if (accountDatabaseManager.activeSlotId.value != slot) return@withLock
 
-            // A-02: Permanent channel folder deletion checks creator rights before DeleteChat.
-            val physicalFolders = items.filterIsInstance<DriveItem.Folder>()
-                .filter { !it.isVirtual && !it.isCreating && it.telegramChatId != 0L }
-            val deletedPhysicalChatIds = ArrayList<Long>()
-            for (folder in physicalFolders) {
-                val canDelete = checkChannelDeletePermission(slot, folder.telegramChatId)
-                if (accountDatabaseManager.activeSlotId.value != slot) return@withLock
-                if (canDelete == false) {
-                    Log.w("DriveRepo", "Channel folder delete denied (not creator): ${folder.telegramChatId}")
-                    permissionDeniedChannels.add(folder.name)
-                    failedCount++
-                    continue
-                }
-                val answer = withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) { sendForAccount(slot, TdApi.DeleteChat(folder.telegramChatId)) }
-                if (accountDatabaseManager.activeSlotId.value != slot) return@withLock
-                if (answer !is TdApi.Ok) {
-                    val err = answer as? TdApi.Error
-                    val isPermErr = err != null && (err.code == 403 || err.message.contains("ADMIN", ignoreCase = true) ||
-                        err.message.contains("RIGHT", ignoreCase = true) || err.message.contains("CREATOR", ignoreCase = true))
-                    if (isPermErr) {
+                // A-02: Permanent channel folder deletion checks creator rights before DeleteChat.
+                val physicalFolders = items.filterIsInstance<DriveItem.Folder>()
+                    .filter { !it.isVirtual && !it.isCreating && it.telegramChatId != 0L }
+                val deletedPhysicalChatIds = ArrayList<Long>()
+                for (folder in physicalFolders) {
+                    val canDelete = checkChannelDeletePermission(slot, folder.telegramChatId)
+                    if (accountDatabaseManager.activeSlotId.value != slot) break
+                    if (canDelete == false) {
+                        Log.w("DriveRepo", "Channel folder delete denied (not creator): ${folder.telegramChatId}")
                         permissionDeniedChannels.add(folder.name)
+                        failedCount++
+                        continue
+                    }
+                    val answer = withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) { sendForAccount(slot, TdApi.DeleteChat(folder.telegramChatId)) }
+                    if (accountDatabaseManager.activeSlotId.value != slot) break
+                    if (answer !is TdApi.Ok) {
+                        val err = answer as? TdApi.Error
+                        val isPermErr = err != null && (err.code == 403 || err.message.contains("ADMIN", ignoreCase = true) ||
+                            err.message.contains("RIGHT", ignoreCase = true) || err.message.contains("CREATOR", ignoreCase = true))
+                        if (isPermErr) {
+                            permissionDeniedChannels.add(folder.name)
+                        } else {
+                            retryItems.add(folder)
+                        }
+                        Log.w("DriveRepo", "Folder delete not confirmed by Telegram: $answer")
+                        failedCount++
+                        continue
+                    }
+                    deletedCount++
+                    deletedPhysicalChatIds.add(folder.telegramChatId)
+                    driveDao.deleteItemsByChat(folder.telegramChatId)
+                    driveDao.deleteItemCompletely(folder.telegramChatId, folder.parentChatId)
+                }
+                if (deletedPhysicalChatIds.isNotEmpty() && accountDatabaseManager.activeSlotId.value == slot) {
+                    val keysToRemove = LinkedHashSet<String>()
+                    val curItems = synchronized(manifestLock) { currentItems() }
+                    deletedPhysicalChatIds.forEach { cid ->
+                        keysToRemove.add(ItemMarksLogic.chatKey(cid))
+                        val prefix = "${ItemMarksLogic.FILE}${cid}_"
+                        curItems.keys.forEach { k -> if (k.startsWith(prefix)) keysToRemove.add(k) }
+                    }
+                    updateItemMarksDelta(keysToRemove) { _, _ -> null }
+                    anyManifestChanged = true
+                    lastDeleteMutationAtMs = System.currentTimeMillis()
+                }
+
+                val virtualFolders = items.filterIsInstance<DriveItem.Folder>().filter { it.isVirtual }
+                for (folder in virtualFolders) {
+                    if (accountDatabaseManager.activeSlotId.value != slot) break
+                    val vid = folder.virtualId
+                    val ok = if (vid != null) deleteVirtualFolderIterative(slot, vid) else false
+                    if (ok) {
+                        deletedCount++
+                        anyManifestChanged = true
+                        lastDeleteMutationAtMs = System.currentTimeMillis()
                     } else {
+                        failedCount++
                         retryItems.add(folder)
                     }
-                    Log.w("DriveRepo", "Folder delete not confirmed by Telegram: $answer")
-                    failedCount++
-                    continue
                 }
-                deletedCount++
-                deletedPhysicalChatIds.add(folder.telegramChatId)
-                driveDao.deleteItemsByChat(folder.telegramChatId)
-                driveDao.deleteItemCompletely(folder.telegramChatId, folder.parentChatId)
-            }
-            if (deletedPhysicalChatIds.isNotEmpty()) {
-                // Single manifest+marks update for all deleted channel folders (eliminates double saveLocalManifest, A-04).
-                updateItemMarks { m ->
-                    deletedPhysicalChatIds.forEach { cid ->
-                        m.remove(ItemMarksLogic.chatKey(cid))
-                        m.keys.removeIf { it.startsWith("${ItemMarksLogic.FILE}${cid}_") }
-                    }
-                }
-                anyManifestChanged = true
-            }
-
-            val virtualFolders = items.filterIsInstance<DriveItem.Folder>().filter { it.isVirtual }
-            for (folder in virtualFolders) {
-                val vid = folder.virtualId
-                val ok = if (vid != null) deleteVirtualFolderIterative(slot, vid) else false
-                if (ok) {
-                    deletedCount++
-                    anyManifestChanged = true
-                } else {
-                    failedCount++
-                    retryItems.add(folder)
+            } finally {
+                if (anyManifestChanged && accountDatabaseManager.activeSlotId.value == slot) {
+                    saveCloudManifest(localAlreadySaved = true)
                 }
             }
 
-            if (anyManifestChanged && accountDatabaseManager.activeSlotId.value == slot) {
-                saveCloudManifest(localAlreadySaved = true)
-            }
+            if (accountDatabaseManager.activeSlotId.value != slot) return@withLock
 
             val kind = when {
                 failedCount == 0 -> DeleteOutcomeKind.SUCCESS
@@ -8370,7 +8789,7 @@ class DriveRepository @Inject constructor(
                 isPermanent = true
             )
             _lastDeleteOutcome.value = outcome
-            CrashLog.record(
+            CrashLog.recordDurableDeleteStage(
                 DeleteStageDiagnostics.formatBreadcrumb(
                     "perm_end",
                     requested = items.size,
@@ -8495,6 +8914,7 @@ class DriveRepository @Inject constructor(
     /**
      * Removes files that Telegram confirmed as deleted from the manifest, marks, and Room in a
      * single manifest snapshot + atomic write (A-04), and schedules bounded off-main preview purge (A-06).
+     * Uses O(delta) incremental marks and copy-on-change map updates so unrelated structures are never copied.
      */
     private suspend fun forgetDeletedFiles(
         slot: String,
@@ -8506,32 +8926,51 @@ class DriveRepository @Inject constructor(
         val metadataIdsToDelete = ArrayList<Long>()
         synchronized(manifestLock) {
             val cur = currentManifest
-            val updatedFileMetaIds = cur.fileMetadataIds.toMutableMap()
-            val updatedFileMappings = cur.fileMappings.toMutableMap()
-            val updatedSplitMasters = cur.splitFileMasters.toMutableMap()
-            val updatedItems = currentItems(cur).toMutableMap()
+            var updatedFileMetaIds: MutableMap<String, Long>? = null
+            var updatedFileMappings: MutableMap<String, String>? = null
+            var updatedSplitMasters: MutableMap<String, SplitFileMaster>? = null
+            val keysToRemove = ArrayList<String>(files.size)
 
             files.forEach { file ->
                 val isSavedFile = (file.chatId == slotSavedChatId && slotSavedChatId != 0L) || file.chatId == 0L
+                val idStr = file.id.toString()
                 if (isSavedFile) {
-                    updatedFileMetaIds.remove(file.id.toString())?.let { metadataIdsToDelete.add(it) }
-                    updatedFileMappings.remove(file.id.toString())
+                    if (cur.fileMetadataIds.containsKey(idStr)) {
+                        val map = updatedFileMetaIds ?: cur.fileMetadataIds.toMutableMap().also { updatedFileMetaIds = it }
+                        map.remove(idStr)?.let { metadataIdsToDelete.add(it) }
+                    }
+                    if (cur.fileMappings.containsKey(idStr)) {
+                        val map = updatedFileMappings ?: cur.fileMappings.toMutableMap().also { updatedFileMappings = it }
+                        map.remove(idStr)
+                    }
                 }
                 file.splitGroupId?.let { gid ->
-                    updatedSplitMasters.remove(gid)?.metadataMessageId?.let { metadataIdsToDelete.add(it) }
+                    if (cur.splitFileMasters.containsKey(gid)) {
+                        val map = updatedSplitMasters ?: cur.splitFileMasters.toMutableMap().also { updatedSplitMasters = it }
+                        map.remove(gid)?.metadataMessageId?.let { metadataIdsToDelete.add(it) }
+                    }
                 }
-                updatedItems.remove(fileMarkKey(file.chatId, file.id))
+                keysToRemove.add(fileMarkKey(file.chatId, file.id))
             }
 
-            val compacted = ItemMarksLogic.compact(updatedItems)
+            val baseItems = if (cur.stateVersion >= 2) cur.items else currentItems(cur)
+            val baseTrashedFiles = if (cur.stateVersion >= 2) cur.trashedFileIds else ItemMarksLogic.trashedFiles(baseItems)
+            val baseTrashedFolders = if (cur.stateVersion >= 2) cur.trashedFolderIds else ItemMarksLogic.trashedFolders(baseItems)
+            val delta = ItemMarksLogic.applyIncrementalDelta(
+                currentItems = baseItems,
+                currentTrashedFiles = baseTrashedFiles,
+                currentTrashedFolders = baseTrashedFolders,
+                keys = keysToRemove
+            ) { _, _ -> null }
+
             currentManifest = cur.copy(
                 stateVersion = 2,
-                fileMetadataIds = updatedFileMetaIds,
-                fileMappings = updatedFileMappings,
-                splitFileMasters = updatedSplitMasters,
-                items = compacted,
-                trashedFileIds = ItemMarksLogic.trashedFiles(compacted),
-                trashedFolderIds = ItemMarksLogic.trashedFolders(compacted),
+                fileMetadataIds = updatedFileMetaIds ?: cur.fileMetadataIds,
+                fileMappings = updatedFileMappings ?: cur.fileMappings,
+                splitFileMasters = updatedSplitMasters ?: cur.splitFileMasters,
+                items = delta.items,
+                trashedFileIds = delta.trashedFileIds,
+                trashedFolderIds = delta.trashedFolderIds,
                 updatedAt = maxOf(cur.updatedAt, System.currentTimeMillis() / 1000)
             )
         }
@@ -8640,50 +9079,69 @@ class DriveRepository @Inject constructor(
 
         if (accountDatabaseManager.activeSlotId.value != slot) return false
 
-        // Single batched manifest + marks + metadata cleanup + DB transaction for the entire tree (A-04).
+        // Single batched manifest + incremental marks + metadata cleanup + DB transaction for the entire tree (A-04).
         if (deletedVirtualIds.isNotEmpty() || allDeletedFiles.isNotEmpty()) {
             val nowSec = System.currentTimeMillis() / 1000
             synchronized(manifestLock) {
                 val cur = currentManifest
                 val updatedFolders = cur.virtualFolders.toMutableMap()
                 val updatedMetaIds = cur.folderMetadataIds.toMutableMap()
-                val updatedFileMetaIds = cur.fileMetadataIds.toMutableMap()
-                val updatedFileMappings = cur.fileMappings.toMutableMap()
-                val updatedSplitMasters = cur.splitFileMasters.toMutableMap()
+                var updatedFileMetaIds: MutableMap<String, Long>? = null
+                var updatedFileMappings: MutableMap<String, String>? = null
+                var updatedSplitMasters: MutableMap<String, SplitFileMaster>? = null
                 val updatedDeletedIds = cur.deletedFolderIds.toMutableMap()
-                val updatedItems = currentItems(cur).toMutableMap()
+                val keysToRemove = ArrayList<String>(deletedVirtualIds.size + allDeletedFiles.size)
 
                 for (vid in deletedVirtualIds) {
                     updatedFolders.remove(vid)
                     updatedMetaIds.remove(vid)?.let { metadataIdsToDelete.add(it) }
                     updatedDeletedIds[vid] = nowSec
-                    updatedItems.remove(ItemMarksLogic.vfKey(vid))
+                    keysToRemove.add(ItemMarksLogic.vfKey(vid))
                 }
                 for (df in allDeletedFiles) {
                     val isSaved = (df.chatId == slotSavedChatId && slotSavedChatId != 0L) || df.chatId == 0L
+                    val idStr = df.id.toString()
                     if (isSaved) {
-                        updatedFileMetaIds.remove(df.id.toString())?.let { metadataIdsToDelete.add(it) }
-                        updatedFileMappings.remove(df.id.toString())
+                        if (cur.fileMetadataIds.containsKey(idStr)) {
+                            val map = updatedFileMetaIds ?: cur.fileMetadataIds.toMutableMap().also { updatedFileMetaIds = it }
+                            map.remove(idStr)?.let { metadataIdsToDelete.add(it) }
+                        }
+                        if (cur.fileMappings.containsKey(idStr)) {
+                            val map = updatedFileMappings ?: cur.fileMappings.toMutableMap().also { updatedFileMappings = it }
+                            map.remove(idStr)
+                        }
                     }
                     df.splitGroupId?.let { gid ->
-                        updatedSplitMasters.remove(gid)?.metadataMessageId?.let { metadataIdsToDelete.add(it) }
+                        if (cur.splitFileMasters.containsKey(gid)) {
+                            val map = updatedSplitMasters ?: cur.splitFileMasters.toMutableMap().also { updatedSplitMasters = it }
+                            map.remove(gid)?.metadataMessageId?.let { metadataIdsToDelete.add(it) }
+                        }
                     }
-                    updatedItems.remove(fileMarkKey(df.chatId, df.id))
+                    keysToRemove.add(fileMarkKey(df.chatId, df.id))
                     dbIdsByChat.getOrPut(df.chatId) { ArrayList() }.add(df.id)
                 }
 
-                val compacted = ItemMarksLogic.compact(updatedItems)
+                val baseItems = if (cur.stateVersion >= 2) cur.items else currentItems(cur)
+                val baseTrashedFiles = if (cur.stateVersion >= 2) cur.trashedFileIds else ItemMarksLogic.trashedFiles(baseItems)
+                val baseTrashedFolders = if (cur.stateVersion >= 2) cur.trashedFolderIds else ItemMarksLogic.trashedFolders(baseItems)
+                val delta = ItemMarksLogic.applyIncrementalDelta(
+                    currentItems = baseItems,
+                    currentTrashedFiles = baseTrashedFiles,
+                    currentTrashedFolders = baseTrashedFolders,
+                    keys = keysToRemove
+                ) { _, _ -> null }
+
                 currentManifest = cur.copy(
                     stateVersion = 2,
                     virtualFolders = updatedFolders,
                     folderMetadataIds = updatedMetaIds,
-                    fileMetadataIds = updatedFileMetaIds,
-                    fileMappings = updatedFileMappings,
-                    splitFileMasters = updatedSplitMasters,
+                    fileMetadataIds = updatedFileMetaIds ?: cur.fileMetadataIds,
+                    fileMappings = updatedFileMappings ?: cur.fileMappings,
+                    splitFileMasters = updatedSplitMasters ?: cur.splitFileMasters,
                     deletedFolderIds = updatedDeletedIds,
-                    items = compacted,
-                    trashedFileIds = ItemMarksLogic.trashedFiles(compacted),
-                    trashedFolderIds = ItemMarksLogic.trashedFolders(compacted),
+                    items = delta.items,
+                    trashedFileIds = delta.trashedFileIds,
+                    trashedFolderIds = delta.trashedFolderIds,
                     updatedAt = maxOf(cur.updatedAt, nowSec)
                 )
             }
@@ -11679,36 +12137,53 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    fun getCloudFileTypeStats(): Flow<List<DriveDao.FileTypeStat>> = getAllFiles().map { files ->
-        val sizeByCategory = mutableMapOf<String, Long>()
-        val countByCategory = mutableMapOf<String, Int>()
-        val processedGroups = mutableSetOf<String>()
-
-        files.forEach { file ->
-            // getAllFiles already gives one item per big file with its whole size.
-            val fileLogicalSize = if (file.splitGroupId == null) {
-                file.size
-            } else if (processedGroups.add(file.parentChatId.toString() + "|" + file.splitGroupId)) {
-                file.size
-            } else {
-                null
+    @OptIn(FlowPreview::class)
+    fun getCloudFileTypeStats(): Flow<List<DriveDao.FileTypeStat>> {
+        return combine(
+            driveDao.observeActiveFilesRevision().distinctUntilChanged(),
+            foldersMetaFlow,
+            _folderColorVersion
+        ) { _, meta, _ -> meta }
+            .debounce(150L)
+            .map { meta ->
+                val activeCatAggs = driveDao.getActiveNonSplitCloudCategoryAggregates().filter { row ->
+                    isFileContainerInActiveDrive(
+                        row.parentChatId,
+                        row.virtualParentId,
+                        meta.allFoldersById,
+                        meta.allVirtualFoldersById
+                    )
+                }
+                val activeSplitRows = loadSplitPartsPaged(includeTrashed = false).filter { row ->
+                    !row.isTrashed &&
+                        !currentManifest.trashedFileIds.containsKey("${row.parentChatId}_${row.id}") &&
+                        !(row.parentChatId == savedMessagesChatId && currentManifest.trashedFileIds.containsKey("0_${row.id}")) &&
+                        isFileContainerInActiveDrive(
+                            row.parentChatId,
+                            row.virtualParentId,
+                            meta.allFoldersById,
+                            meta.allVirtualFoldersById
+                        )
+                }
+                val splits = AggregateFolderStatsIndex.buildSplitIndexFromRows(activeSplitRows)
+                CloudCategoryStatsComputer.compute(
+                    nonSplitCategoryAggs = activeCatAggs,
+                    activeSplitHeadRows = activeSplitRows,
+                    splitSizeResolver = { head ->
+                        resolveSplitLogicalSize(head.parentChatId, head.splitGroupId, head.totalParts, head.size, splits)
+                    },
+                    categoryClassifier = ::classifyCloudFileCategory
+                )
             }
-
-            if (fileLogicalSize != null) {
-                val category = classifyCloudFileCategory(file.mimeType, file.name)
-                sizeByCategory[category] = (sizeByCategory[category] ?: 0L) + fileLogicalSize.coerceAtLeast(0L)
-                countByCategory[category] = (countByCategory[category] ?: 0) + 1
+            .distinctUntilChanged()
+            .retryWhen { error, attempt ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                CrashLog.record("cloud_stats failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+                if (attempt >= VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+                kotlinx.coroutines.delay(VerificationPolicy.flowRetryBackoffMs(attempt))
+                true
             }
-        }
-
-        val orderedCategories = listOf("Images", "Videos", "Audio", "Documents", "APKs", "Others")
-        orderedCategories.map { category ->
-            DriveDao.FileTypeStat(
-                category = category,
-                totalSize = sizeByCategory[category] ?: 0L,
-                count = countByCategory[category] ?: 0
-            )
-        }
+            .flowOn(Dispatchers.Default)
     }
 
     fun getTotalStorageUsed(): Flow<Long> = getCloudFileTypeStats().map { stats ->

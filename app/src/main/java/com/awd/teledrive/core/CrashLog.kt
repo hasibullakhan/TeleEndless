@@ -17,15 +17,19 @@ import java.util.concurrent.TimeUnit
 object CrashLog {
     private const val MAX_CHARS = 48_000
     private const val MAX_BREADCRUMBS = 64
+    private const val MAX_DELETE_STAGES = 16
     private const val MAX_EXIT_TRACE_BYTES = 8 * 1024
     private const val FLUSH_DEBOUNCE_MS = 1_200L
     private const val FILE = "last_crash.txt"
     private const val TD_FILE = "last_td_error.txt"
     private const val EXIT_TRACE_FILE = "last_exit_trace.txt"
+    private const val DELETE_STAGE_FILE = "delete_stage.txt"
     private const val TRAIL = "events.txt"
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val events = ArrayDeque<String>(MAX_BREADCRUMBS)
+    private val deleteStageLock = Any()
+    private val deleteStages = ArrayDeque<String>(MAX_DELETE_STAGES)
     private var flushScheduled = false
     private var directory: File? = null
     @Volatile private var lastExitSummary: String = ""
@@ -186,7 +190,12 @@ object CrashLog {
         val safe = sanitizeBreadcrumb(event)
         if (safe.isEmpty()) return
         if (events.size >= MAX_BREADCRUMBS) events.removeFirst()
-        events.addLast("${System.currentTimeMillis()} $safe ${heapSummary()}")
+        val line = if (safe.contains("heap=")) {
+            "${System.currentTimeMillis()} $safe"
+        } else {
+            "${System.currentTimeMillis()} $safe ${heapSummary()}"
+        }
+        events.addLast(line)
         val dir = directory ?: return
         if (flushScheduled) return
         flushScheduled = true
@@ -205,6 +214,59 @@ object CrashLog {
                 }
             }
         }, FLUSH_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+    }
+
+    /**
+     * Immediately persists a sanitized delete-stage breadcrumb to `delete_stage.txt` with
+     * `FileOutputStream` + `fd.sync()` so rapid process death after a delete stage never loses
+     * the last completed stage (unlike the 1200ms-debounced `events.txt` ring).
+     * Never performs blocking disk IO on Android's main thread.
+     */
+    fun recordDurableDeleteStage(event: String, overrideDir: File? = null) {
+        val safe = sanitizeBreadcrumb(event)
+        if (safe.isEmpty()) return
+        record(safe)
+        val line = if (safe.contains("heap=")) {
+            "${System.currentTimeMillis()} $safe"
+        } else {
+            "${System.currentTimeMillis()} $safe ${heapSummary()}"
+        }
+        val payload = synchronized(deleteStageLock) {
+            if (deleteStages.size >= MAX_DELETE_STAGES) deleteStages.removeFirst()
+            deleteStages.addLast(line)
+            deleteStages.joinToString("\n")
+        }
+        val dir = overrideDir ?: synchronized(this) { directory } ?: return
+        val writeBlock = {
+            synchronized(deleteStageLock) {
+                runCatching {
+                    dir.mkdirs()
+                    val target = File(dir, DELETE_STAGE_FILE)
+                    val tmp = File(dir, "$DELETE_STAGE_FILE.tmp")
+                    val bytes = payload.toByteArray(Charsets.UTF_8)
+                    java.io.FileOutputStream(tmp).use { out ->
+                        out.write(bytes)
+                        out.flush()
+                        runCatching { out.fd.sync() }
+                    }
+                    if (!tmp.renameTo(target)) {
+                        target.delete()
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
+                        }
+                    }
+                }
+            }
+        }
+        val isMainThread = runCatching {
+            android.os.Looper.getMainLooper()?.thread == Thread.currentThread()
+        }.getOrDefault(false)
+        if (isMainThread) {
+            worker.execute { writeBlock() }
+        } else {
+            writeBlock()
+        }
     }
 
     @Synchronized
@@ -264,6 +326,12 @@ object CrashLog {
                 appendLine(tdErr)
                 appendLine()
             }
+            val delStages = readFile(DELETE_STAGE_FILE)
+            if (delStages.isNotEmpty()) {
+                appendLine("=== Durable Delete Stages (${delStages.lines().count { it.isNotBlank() }}) ===")
+                appendLine(delStages)
+                appendLine()
+            }
             appendLine("=== Recent Sanitized Breadcrumbs (${trail.lines().count { it.isNotBlank() }}) ===")
             appendLine(trail.ifBlank { "(none)" })
         }
@@ -286,11 +354,12 @@ object CrashLog {
         val log = snapshot().ifBlank { readFile(TRAIL) }.lines().filter { it.isNotBlank() }
         val trace = readFile(FILE)
         val tdErr = readFile(TD_FILE)
+        val delStages = readFile(DELETE_STAGE_FILE).lines().filter { it.isNotBlank() }.takeLast(6).joinToString("\n")
         val exit = log.lastOrNull { it.startsWith("start ") }.orEmpty().ifBlank { lastExitSummary }
         val recent = log.takeLast(14).joinToString("\n")
         val crash = if (trace.length > 1350) trace.take(650) + "\n…\n" + trace.takeLast(700) else trace
         val tdClip = if (tdErr.length > 500) tdErr.take(500) else tdErr
-        listOf(exit, crash, tdClip, readFile("at_crash").takeLast(420), recent)
+        listOf(exit, crash, tdClip, delStages, readFile("at_crash").takeLast(420), recent)
             .filter { it.isNotBlank() }
             .joinToString("\n")
             .trim()
@@ -299,9 +368,10 @@ object CrashLog {
 
     fun clear(context: Context) {
         val dir = File(context.noBackupFilesDir, "crash_log")
-        listOf(FILE, "$FILE.1", "$FILE.2", "at_crash", TD_FILE, EXIT_TRACE_FILE)
+        listOf(FILE, "$FILE.1", "$FILE.2", "at_crash", TD_FILE, EXIT_TRACE_FILE, DELETE_STAGE_FILE)
             .forEach { runCatching { File(dir, it).delete() } }
         lastExitSummary = ""
+        synchronized(deleteStageLock) { deleteStages.clear() }
         synchronized(this) { events.clear() }
         worker.execute { runCatching { File(dir, TRAIL).delete() } }
     }

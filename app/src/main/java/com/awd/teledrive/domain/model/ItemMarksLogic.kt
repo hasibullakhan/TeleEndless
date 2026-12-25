@@ -253,10 +253,103 @@ object ItemMarksLogic {
         return out
     }
 
-    /** Drops marks that no longer say anything (never starred, not in the trash, no own place). */
-    fun compact(items: Map<String, ItemMarks>): Map<String, ItemMarks> = items.filterValues { m ->
+    /** True when [m] carries any durable mark (trash, restore, star, unstar, placement, or purge). */
+    fun isNonEmpty(m: ItemMarks): Boolean =
         m.tr != 0L || m.st != 0L || m.us != 0L || m.vfAt != 0L || m.pg != 0L ||
             // A restore only matters while an older trash entry could still arrive from another copy.
             m.un != 0L
+
+    /** Drops marks that no longer say anything (never starred, not in the trash, no own place). */
+    fun compact(items: Map<String, ItemMarks>): Map<String, ItemMarks> = items.filterValues(::isNonEmpty)
+
+    data class IncrementalMarksResult(
+        val items: Map<String, ItemMarks>,
+        val trashedFileIds: Map<String, Long>,
+        val trashedFolderIds: Map<String, Long>,
+        val changed: Boolean,
+        val folderMarkChanged: Boolean
+    )
+
+    /**
+     * Applies [transform] only to [keys] and incrementally updates [currentItems],
+     * [currentTrashedFiles], and [currentTrashedFolders] without scanning or rebuilding
+     * untouched entries. Unmodified maps are returned by reference with zero allocations.
+     */
+    fun applyIncrementalDelta(
+        currentItems: Map<String, ItemMarks>,
+        currentTrashedFiles: Map<String, Long>,
+        currentTrashedFolders: Map<String, Long>,
+        keys: Collection<String>,
+        transform: (String, ItemMarks?) -> ItemMarks?
+    ): IncrementalMarksResult {
+        if (keys.isEmpty()) {
+            return IncrementalMarksResult(
+                items = currentItems,
+                trashedFileIds = currentTrashedFiles,
+                trashedFolderIds = currentTrashedFolders,
+                changed = false,
+                folderMarkChanged = false
+            )
+        }
+        var nextItems: HashMap<String, ItemMarks>? = null
+        var nextTrashedFiles: HashMap<String, Long>? = null
+        var nextTrashedFolders: HashMap<String, Long>? = null
+        var changed = false
+        var folderMarkChanged = false
+
+        for (key in keys) {
+            val existing = (nextItems ?: currentItems)[key]
+            val rawUpdated = transform(key, existing)
+            val normalized = rawUpdated?.takeIf(::isNonEmpty)
+            if (normalized == existing) continue
+
+            changed = true
+            val itemsMap = nextItems ?: HashMap(currentItems).also { nextItems = it }
+            if (normalized == null) {
+                itemsMap.remove(key)
+            } else {
+                itemsMap[key] = normalized
+            }
+
+            when {
+                key.startsWith(FILE) -> {
+                    val plainKey = key.removePrefix(FILE)
+                    val newTrashAt = if (isTrashed(normalized)) normalized!!.tr else null
+                    val existingTrashAt = (nextTrashedFiles ?: currentTrashedFiles)[plainKey]
+                    if (newTrashAt != existingTrashAt) {
+                        val tfMap = nextTrashedFiles ?: HashMap(currentTrashedFiles).also { nextTrashedFiles = it }
+                        if (newTrashAt == null) tfMap.remove(plainKey) else tfMap[plainKey] = newTrashAt
+                    }
+                }
+                key.startsWith(VFOLDER) -> {
+                    folderMarkChanged = true
+                    val plainKey = key.removePrefix(VFOLDER)
+                    val newTrashAt = if (isTrashed(normalized)) normalized!!.tr else null
+                    val existingTrashAt = (nextTrashedFolders ?: currentTrashedFolders)[plainKey]
+                    if (newTrashAt != existingTrashAt) {
+                        val tfdMap = nextTrashedFolders ?: HashMap(currentTrashedFolders).also { nextTrashedFolders = it }
+                        if (newTrashAt == null) tfdMap.remove(plainKey) else tfdMap[plainKey] = newTrashAt
+                    }
+                }
+                key.startsWith(CHAT) -> {
+                    folderMarkChanged = true
+                    val plainKey = key.removePrefix(CHAT)
+                    val newTrashAt = if (isTrashed(normalized)) normalized!!.tr else null
+                    val existingTrashAt = (nextTrashedFolders ?: currentTrashedFolders)[plainKey]
+                    if (newTrashAt != existingTrashAt) {
+                        val tfdMap = nextTrashedFolders ?: HashMap(currentTrashedFolders).also { nextTrashedFolders = it }
+                        if (newTrashAt == null) tfdMap.remove(plainKey) else tfdMap[plainKey] = newTrashAt
+                    }
+                }
+            }
+        }
+
+        return IncrementalMarksResult(
+            items = nextItems ?: currentItems,
+            trashedFileIds = nextTrashedFiles ?: currentTrashedFiles,
+            trashedFolderIds = nextTrashedFolders ?: currentTrashedFolders,
+            changed = changed,
+            folderMarkChanged = folderMarkChanged
+        )
     }
 }

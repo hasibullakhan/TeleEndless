@@ -137,8 +137,12 @@ class HomeViewModel @Inject constructor(
         _listReloadTrigger.value = _listReloadTrigger.value + 1
     }
 
-    /** Bounded LRU cache of recent folder listings for instant Back navigation + background refresh. */
-    private val folderContentCache = FolderContentLruCache(maxEntries = 24)
+    /** Triple-capped LRU cache of recent folder listings (12 entries / 4,000 items / 4 MB) for instant Back navigation. */
+    private val folderContentCache = FolderContentLruCache(
+        maxEntries = 12,
+        maxTotalItems = 4_000,
+        maxEstimatedBytes = 4L * 1024L * 1024L
+    )
     private var fetchItemsJob: kotlinx.coroutines.Job? = null
 
     val pausedMoves = driveRepository.pausedMoves
@@ -164,9 +168,23 @@ class HomeViewModel @Inject constructor(
 
     /** The whole account's cloud usage: Drive + Gallery + Vault. */
     val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.usage.map { it.totalBytes }
+        .retryWhen { error, attempt ->
+            if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+            com.awd.teledrive.core.CrashLog.record("home_storage_flow failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+            if (attempt >= com.awd.teledrive.data.repository.VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+            kotlinx.coroutines.delay(com.awd.teledrive.data.repository.VerificationPolicy.flowRetryBackoffMs(attempt))
+            true
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
     val allFolders: StateFlow<List<DriveItem.Folder>> = driveRepository.getAllAvailableFolders()
+        .retryWhen { error, attempt ->
+            if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+            com.awd.teledrive.core.CrashLog.record("home_folders_flow failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+            if (attempt >= com.awd.teledrive.data.repository.VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+            kotlinx.coroutines.delay(com.awd.teledrive.data.repository.VerificationPolicy.flowRetryBackoffMs(attempt))
+            true
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val activeTransfers: StateFlow<List<TransferInfo>> = transferRepository.transfers
@@ -842,25 +860,41 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    private fun invalidateCacheForDelete(clearAll: Boolean = false) {
+        if (clearAll) {
+            folderContentCache.clear()
+            return
+        }
+        val nav = _navState.value
+        val curKey = folderContentKey(nav.section, nav.folderId, nav.virtualFolderId)
+        folderContentCache.evictMatching { key ->
+            key == curKey || key.startsWith("${HomeSection.TRASH.name}_") || key.startsWith("${HomeSection.HOME.name}_root_")
+        }
+    }
+
     fun deleteItems(itemsToDelete: List<DriveItem>) {
+        invalidateCacheForDelete()
         viewModelScope.launch {
             driveRepository.moveToTrash(itemsToDelete)
         }
     }
 
     fun permanentlyDeleteItems(itemsToDelete: List<DriveItem>) {
+        invalidateCacheForDelete()
         viewModelScope.launch {
             driveRepository.permanentlyDeleteItems(itemsToDelete)
         }
     }
 
     fun restoreItemsFromTrash(itemsToRestore: List<DriveItem>) {
+        invalidateCacheForDelete(clearAll = true)
         viewModelScope.launch {
             driveRepository.restoreFromTrash(itemsToRestore)
         }
     }
 
     fun emptyTrash() {
+        invalidateCacheForDelete(clearAll = true)
         viewModelScope.launch {
             driveRepository.emptyTrash()
         }
@@ -981,28 +1015,113 @@ data class FolderContent(
 fun folderContentKey(section: HomeSection, folderId: Long?, virtualId: String): String =
     "${section.name}_${folderId ?: "root"}_$virtualId"
 
-/** Bounded thread-safe LRU cache of recent [FolderContent] snapshots for instant Back navigation. */
-class FolderContentLruCache(private val maxEntries: Int = 24) {
-    private val map = object : LinkedHashMap<String, FolderContent>(maxEntries + 1, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FolderContent>?): Boolean =
-            size > maxEntries
-    }
+/**
+ * Triple-capped thread-safe LRU cache of recent [FolderContent] snapshots for instant Back
+ * navigation without letting heavy browsing across 2,663-file folders or 2,964-item Trash
+ * bloat the 256 MB Android heap.
+ */
+class FolderContentLruCache(
+    private val maxEntries: Int = 12,
+    private val maxTotalItems: Int = 4_000,
+    private val maxEstimatedBytes: Long = 4L * 1024L * 1024L
+) {
+    private data class CachedEntry(
+        val content: FolderContent,
+        val itemCount: Int,
+        val estimatedBytes: Long
+    )
+
+    private val map = LinkedHashMap<String, CachedEntry>(maxEntries.coerceAtLeast(1) + 1, 0.75f, true)
+    private var currentTotalItems: Int = 0
+    private var currentTotalBytes: Long = 0L
 
     @Synchronized
-    fun get(key: String): FolderContent? = map[key]
+    fun get(key: String): FolderContent? = map[key]?.content
 
     @Synchronized
     fun put(key: String, value: FolderContent) {
-        map[key] = value
+        val count = value.items.size
+        val bytes = estimateBytes(value)
+        removeLocked(key)
+        // Skip caching single giant snapshots that exceed the item or byte budget.
+        if (count > maxTotalItems || bytes > maxEstimatedBytes) return
+        map[key] = CachedEntry(value, count, bytes)
+        currentTotalItems += count
+        currentTotalBytes += bytes
+        trimToBudgetLocked()
+    }
+
+    @Synchronized
+    fun evictMatching(predicate: (String) -> Boolean) {
+        val it = map.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (predicate(e.key)) {
+                currentTotalItems = (currentTotalItems - e.value.itemCount).coerceAtLeast(0)
+                currentTotalBytes = (currentTotalBytes - e.value.estimatedBytes).coerceAtLeast(0L)
+                it.remove()
+            }
+        }
     }
 
     @Synchronized
     fun clear() {
         map.clear()
+        currentTotalItems = 0
+        currentTotalBytes = 0L
     }
 
     @Synchronized
     fun size(): Int = map.size
+
+    @Synchronized
+    fun totalItems(): Int = currentTotalItems
+
+    @Synchronized
+    fun totalEstimatedBytes(): Long = currentTotalBytes
+
+    private fun removeLocked(key: String) {
+        val removed = map.remove(key) ?: return
+        currentTotalItems = (currentTotalItems - removed.itemCount).coerceAtLeast(0)
+        currentTotalBytes = (currentTotalBytes - removed.estimatedBytes).coerceAtLeast(0L)
+    }
+
+    private fun trimToBudgetLocked() {
+        val it = map.entries.iterator()
+        while (it.hasNext() &&
+            (map.size > maxEntries || currentTotalItems > maxTotalItems || currentTotalBytes > maxEstimatedBytes)
+        ) {
+            val eldest = it.next()
+            currentTotalItems = (currentTotalItems - eldest.value.itemCount).coerceAtLeast(0)
+            currentTotalBytes = (currentTotalBytes - eldest.value.estimatedBytes).coerceAtLeast(0L)
+            it.remove()
+        }
+    }
+
+    companion object {
+        fun estimateBytes(content: FolderContent): Long {
+            var bytes = 256L + content.key.length * 2L
+            for (item in content.items) {
+                bytes += when (item) {
+                    is DriveItem.File -> 320L +
+                        (item.name.length +
+                            item.mimeType.length +
+                            (item.thumbnailPath?.length ?: 0) +
+                            (item.localPath?.length ?: 0) +
+                            item.remoteUniqueId.length +
+                            (item.splitGroupId?.length ?: 0) +
+                            (item.virtualParentId?.length ?: 0) +
+                            (item.offlinePath?.length ?: 0)) * 2L
+                    is DriveItem.Folder -> 256L +
+                        (item.name.length +
+                            (item.virtualId?.length ?: 0) +
+                            (item.virtualParentId?.length ?: 0) +
+                            (item.colorHex?.length ?: 0)) * 2L
+                }
+            }
+            return bytes
+        }
+    }
 }
 
 /**

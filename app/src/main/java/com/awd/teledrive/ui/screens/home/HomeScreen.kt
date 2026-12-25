@@ -1035,8 +1035,11 @@ fun HomeContent(
         isFabVisible = true
         val savedPos = folderScrollPositions[(if (isGridView) "grid_" else "list_") + currentFolderKey]
         if (savedPos != null && items.isEmpty()) return@LaunchedEffect // wait for the folder's items
-        val (index, offset) = savedPos ?: Pair(0, 0)
-        if (isGridView) gridState.scrollToItem(index, offset) else listState.scrollToItem(index, offset)
+        val (rawIndex, rawOffset) = savedPos ?: Pair(0, 0)
+        val maxIndex = (items.size - 1).coerceAtLeast(0)
+        val clampedIndex = rawIndex.coerceIn(0, maxIndex)
+        val clampedOffset = if (clampedIndex == rawIndex) rawOffset.coerceAtLeast(0) else 0
+        if (isGridView) gridState.scrollToItem(clampedIndex, clampedOffset) else listState.scrollToItem(clampedIndex, clampedOffset)
         scrollMemory.restoredKey = currentFolderKey
     }
 

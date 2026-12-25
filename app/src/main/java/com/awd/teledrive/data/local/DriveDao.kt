@@ -422,4 +422,354 @@ interface DriveDao {
         GROUP BY category
     """)
     fun getCloudFileTypeStats(): Flow<List<FileTypeStat>>
+
+    // ---- CursorWindow-safe narrow projections, 1-row revision signals & keyset-paged reads ----
+
+    data class TableRevisionSignal(
+        val rowCount: Int,
+        val totalSize: Long,
+        val trashedCount: Int,
+        val starredCount: Int,
+        val maxCreatedAt: Long,
+        val metaLengthSum: Long
+    )
+
+    data class FolderFileAggregateRow(
+        val parentChatId: Long,
+        val virtualParentId: String?,
+        val fileCount: Int,
+        val totalSize: Long
+    )
+
+    data class CloudCategoryAggregateRow(
+        val parentChatId: Long,
+        val virtualParentId: String?,
+        val category: String,
+        val fileCount: Int,
+        val totalSize: Long
+    )
+
+    data class SplitPartStatRow(
+        val id: Long,
+        val parentChatId: Long,
+        val virtualParentId: String?,
+        val splitGroupId: String,
+        val partIndex: Int,
+        val totalParts: Int,
+        val size: Long,
+        val isTrashed: Boolean,
+        val mimeType: String,
+        val nameExt: String
+    )
+
+    @Query("""
+        SELECT COUNT(*) AS rowCount,
+               COALESCE(SUM(size), 0) AS totalSize,
+               0 AS trashedCount,
+               COALESCE(SUM(CASE WHEN isStarred = 1 THEN 1 ELSE 0 END), 0) AS starredCount,
+               COALESCE(MAX(createdAt), 0) AS maxCreatedAt,
+               COALESCE(SUM(LENGTH(name) + LENGTH(COALESCE(thumbnailPath, '')) + LENGTH(COALESCE(localPath, '')) + LENGTH(COALESCE(offlinePath, ''))), 0) AS metaLengthSum
+        FROM drive_items
+        WHERE isFolder = 0 AND isTrashed = 0
+    """)
+    fun observeActiveFilesRevision(): Flow<TableRevisionSignal>
+
+    @Query("""
+        SELECT COUNT(*) AS rowCount,
+               COALESCE(SUM(size), 0) AS totalSize,
+               COUNT(*) AS trashedCount,
+               0 AS starredCount,
+               COALESCE(MAX(COALESCE(trashedAt, createdAt)), 0) AS maxCreatedAt,
+               COALESCE(SUM(LENGTH(name) + LENGTH(COALESCE(thumbnailPath, '')) + LENGTH(COALESCE(localPath, '')) + LENGTH(COALESCE(offlinePath, ''))), 0) AS metaLengthSum
+        FROM drive_items
+        WHERE isTrashed = 1
+    """)
+    fun observeTrashedItemsRevision(): Flow<TableRevisionSignal>
+
+    @Query("""
+        SELECT COUNT(*) AS rowCount,
+               COALESCE(SUM(size), 0) AS totalSize,
+               0 AS trashedCount,
+               COALESCE(SUM(CASE WHEN isStarred = 1 THEN 1 ELSE 0 END), 0) AS starredCount,
+               COALESCE(MAX(createdAt), 0) AS maxCreatedAt,
+               COALESCE(SUM(LENGTH(name) + LENGTH(COALESCE(thumbnailPath, '')) + LENGTH(COALESCE(localPath, '')) + LENGTH(COALESCE(offlinePath, ''))), 0) AS metaLengthSum
+        FROM drive_items
+        WHERE isTrashed = 0 AND virtualParentId = :virtualParentId
+    """)
+    fun observeVirtualFolderRevision(virtualParentId: String): Flow<TableRevisionSignal>
+
+    @Query("""
+        SELECT COUNT(*) AS rowCount,
+               COALESCE(SUM(size), 0) AS totalSize,
+               0 AS trashedCount,
+               COALESCE(SUM(CASE WHEN isStarred = 1 THEN 1 ELSE 0 END), 0) AS starredCount,
+               COALESCE(MAX(createdAt), 0) AS maxCreatedAt,
+               COALESCE(SUM(LENGTH(name) + LENGTH(COALESCE(thumbnailPath, '')) + LENGTH(COALESCE(localPath, '')) + LENGTH(COALESCE(offlinePath, ''))), 0) AS metaLengthSum
+        FROM drive_items
+        WHERE isTrashed = 0 AND parentChatId = :parentChatId
+          AND (virtualParentId IS NULL OR virtualParentId = '0' OR virtualParentId = CAST(:parentChatId AS TEXT))
+    """)
+    fun observeChatRootRevision(parentChatId: Long): Flow<TableRevisionSignal>
+
+    @Query("""
+        SELECT COUNT(*) AS rowCount,
+               COALESCE(SUM(size), 0) AS totalSize,
+               0 AS trashedCount,
+               COUNT(*) AS starredCount,
+               COALESCE(MAX(createdAt), 0) AS maxCreatedAt,
+               COALESCE(SUM(LENGTH(name) + LENGTH(COALESCE(thumbnailPath, '')) + LENGTH(COALESCE(localPath, '')) + LENGTH(COALESCE(offlinePath, ''))), 0) AS metaLengthSum
+        FROM drive_items
+        WHERE isStarred = 1 AND isTrashed = 0
+    """)
+    fun observeStarredRevision(): Flow<TableRevisionSignal>
+
+    @Query("""
+        SELECT parentChatId,
+               virtualParentId,
+               COUNT(*) AS fileCount,
+               COALESCE(SUM(CASE WHEN size > 0 THEN size ELSE 0 END), 0) AS totalSize
+        FROM drive_items
+        WHERE isFolder = 0 AND isTrashed = 0 AND partIndex = 0 AND splitGroupId IS NULL
+        GROUP BY parentChatId, virtualParentId
+    """)
+    suspend fun getActiveNonSplitFolderAggregates(): List<FolderFileAggregateRow>
+
+    @Query("""
+        SELECT parentChatId,
+               virtualParentId,
+               COUNT(*) AS fileCount,
+               COALESCE(SUM(CASE WHEN size > 0 THEN size ELSE 0 END), 0) AS totalSize
+        FROM drive_items
+        WHERE isFolder = 0 AND partIndex = 0 AND splitGroupId IS NULL
+        GROUP BY parentChatId, virtualParentId
+    """)
+    suspend fun getAllNonSplitFolderAggregates(): List<FolderFileAggregateRow>
+
+    @Query("""
+        SELECT parentChatId,
+               virtualParentId,
+               CASE
+                   WHEN LOWER(mimeType) LIKE 'image/%' THEN 'Images'
+                   WHEN LOWER(SUBSTR(name, -4)) IN ('.jpg', '.png', '.gif', '.bmp', '.svg', '.dng', '.raw', '.ico', '.tif') THEN 'Images'
+                   WHEN LOWER(SUBSTR(name, -5)) IN ('.jpeg', '.webp', '.heic', '.heif', '.tiff') THEN 'Images'
+                   WHEN LOWER(mimeType) LIKE 'video/%' THEN 'Videos'
+                   WHEN LOWER(SUBSTR(name, -4)) IN ('.mp4', '.mkv', '.avi', '.mov', '.flv', '.3gp', '.m4v', '.mpg', '.wmv') THEN 'Videos'
+                   WHEN LOWER(SUBSTR(name, -5)) IN ('.webm', '.mpeg') OR LOWER(SUBSTR(name, -3)) = '.ts' THEN 'Videos'
+                   WHEN LOWER(mimeType) LIKE 'audio/%' THEN 'Audio'
+                   WHEN LOWER(SUBSTR(name, -4)) IN ('.mp3', '.wav', '.aac', '.ogg', '.m4a', '.wma', '.amr') THEN 'Audio'
+                   WHEN LOWER(SUBSTR(name, -5)) IN ('.flac', '.opus', '.alac', '.aiff') THEN 'Audio'
+                   WHEN LOWER(mimeType) LIKE '%android.package-archive%' THEN 'APKs'
+                   WHEN LOWER(SUBSTR(name, -4)) = '.apk' OR LOWER(SUBSTR(name, -5)) IN ('.xapk', '.apks', '.apkm') THEN 'APKs'
+                   WHEN LOWER(mimeType) LIKE 'application/pdf%' OR LOWER(mimeType) LIKE 'text/%' THEN 'Documents'
+                   WHEN LOWER(mimeType) LIKE '%document%' OR LOWER(mimeType) LIKE '%sheet%' OR LOWER(mimeType) LIKE '%presentation%' THEN 'Documents'
+                   WHEN LOWER(mimeType) LIKE '%msword%' OR LOWER(mimeType) LIKE '%excel%' OR LOWER(mimeType) LIKE '%powerpoint%' THEN 'Documents'
+                   WHEN LOWER(SUBSTR(name, -4)) IN ('.pdf', '.doc', '.xls', '.ppt', '.txt', '.csv', '.rtf', '.odt', '.ods', '.odp', '.xml') THEN 'Documents'
+                   WHEN LOWER(SUBSTR(name, -5)) IN ('.docx', '.xlsx', '.pptx', '.epub', '.json') OR LOWER(SUBSTR(name, -3)) = '.md' THEN 'Documents'
+                   ELSE 'Others'
+               END AS category,
+               COUNT(*) AS fileCount,
+               COALESCE(SUM(CASE WHEN size > 0 THEN size ELSE 0 END), 0) AS totalSize
+        FROM drive_items
+        WHERE isFolder = 0 AND isTrashed = 0 AND partIndex = 0 AND splitGroupId IS NULL
+        GROUP BY parentChatId, virtualParentId, category
+    """)
+    suspend fun getActiveNonSplitCloudCategoryAggregates(): List<CloudCategoryAggregateRow>
+
+    @Query("""
+        SELECT id, parentChatId, virtualParentId, splitGroupId, partIndex, totalParts, size, isTrashed,
+               SUBSTR(mimeType, 1, 128) AS mimeType,
+               SUBSTR(name, MAX(1, LENGTH(name) - 16)) AS nameExt
+        FROM drive_items
+        WHERE isFolder = 0 AND splitGroupId IS NOT NULL
+          AND (:includeTrashed = 1 OR isTrashed = 0)
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT :limit
+    """)
+    suspend fun getSplitPartsPage(
+        includeTrashed: Boolean,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<SplitPartStatRow>
+
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isFolder = 0 AND isTrashed = 0
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT :limit
+    """)
+    suspend fun getActiveFilesPage(hasCursor: Boolean, lastId: Long, lastChatId: Long, limit: Int): List<DriveItemEntity>
+
+    @Query("""
+        SELECT id, SUBSTR(name, 1, 512) AS name, size, SUBSTR(mimeType, 1, 128) AS mimeType,
+               telegramFileId, parentChatId, isFolder, isStarred,
+               NULL AS thumbnailPath, NULL AS localPath, createdAt, thumbnailFileId,
+               SUBSTR(COALESCE(remoteUniqueId, ''), 1, 256) AS remoteUniqueId,
+               NULL AS thumbnailRemoteUniqueId,
+               SUBSTR(splitGroupId, 1, 128) AS splitGroupId,
+               partIndex, totalParts, isVirtual,
+               SUBSTR(virtualId, 1, 128) AS virtualId,
+               SUBSTR(virtualParentId, 1, 128) AS virtualParentId,
+               isSecure, isEncrypted, isTrashed, trashedAt, isOffline, NULL AS offlinePath
+        FROM drive_items
+        WHERE isFolder = 0 AND isTrashed = 0
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT 1
+    """)
+    suspend fun getActiveFilesSafeSingleRow(hasCursor: Boolean, lastId: Long, lastChatId: Long): DriveItemEntity?
+
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isTrashed = 1
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT :limit
+    """)
+    suspend fun getTrashedItemsPage(hasCursor: Boolean, lastId: Long, lastChatId: Long, limit: Int): List<DriveItemEntity>
+
+    @Query("""
+        SELECT id, SUBSTR(name, 1, 512) AS name, size, SUBSTR(mimeType, 1, 128) AS mimeType,
+               telegramFileId, parentChatId, isFolder, isStarred,
+               NULL AS thumbnailPath, NULL AS localPath, createdAt, thumbnailFileId,
+               SUBSTR(COALESCE(remoteUniqueId, ''), 1, 256) AS remoteUniqueId,
+               NULL AS thumbnailRemoteUniqueId,
+               SUBSTR(splitGroupId, 1, 128) AS splitGroupId,
+               partIndex, totalParts, isVirtual,
+               SUBSTR(virtualId, 1, 128) AS virtualId,
+               SUBSTR(virtualParentId, 1, 128) AS virtualParentId,
+               isSecure, isEncrypted, isTrashed, trashedAt, isOffline, NULL AS offlinePath
+        FROM drive_items
+        WHERE isTrashed = 1
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT 1
+    """)
+    suspend fun getTrashedItemsSafeSingleRow(hasCursor: Boolean, lastId: Long, lastChatId: Long): DriveItemEntity?
+
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isTrashed = 1 AND trashedAt IS NOT NULL AND trashedAt <= :cutoffTimestamp
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT :limit
+    """)
+    suspend fun getExpiredTrashedItemsPage(
+        cutoffTimestamp: Long,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<DriveItemEntity>
+
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isTrashed = 0 AND virtualParentId = :virtualParentId
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT :limit
+    """)
+    suspend fun getItemsInVirtualFolderPage(
+        virtualParentId: String,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<DriveItemEntity>
+
+    @Query("""
+        SELECT id, SUBSTR(name, 1, 512) AS name, size, SUBSTR(mimeType, 1, 128) AS mimeType,
+               telegramFileId, parentChatId, isFolder, isStarred,
+               NULL AS thumbnailPath, NULL AS localPath, createdAt, thumbnailFileId,
+               SUBSTR(COALESCE(remoteUniqueId, ''), 1, 256) AS remoteUniqueId,
+               NULL AS thumbnailRemoteUniqueId,
+               SUBSTR(splitGroupId, 1, 128) AS splitGroupId,
+               partIndex, totalParts, isVirtual,
+               SUBSTR(virtualId, 1, 128) AS virtualId,
+               SUBSTR(virtualParentId, 1, 128) AS virtualParentId,
+               isSecure, isEncrypted, isTrashed, trashedAt, isOffline, NULL AS offlinePath
+        FROM drive_items
+        WHERE isTrashed = 0 AND virtualParentId = :virtualParentId
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT 1
+    """)
+    suspend fun getItemsInVirtualFolderSafeSingleRow(
+        virtualParentId: String,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long
+    ): DriveItemEntity?
+
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isTrashed = 0 AND parentChatId = :parentChatId
+          AND (virtualParentId IS NULL OR virtualParentId = '0' OR virtualParentId = CAST(:parentChatId AS TEXT))
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT :limit
+    """)
+    suspend fun getItemsInChatRootPage(
+        parentChatId: Long,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long,
+        limit: Int
+    ): List<DriveItemEntity>
+
+    @Query("""
+        SELECT id, SUBSTR(name, 1, 512) AS name, size, SUBSTR(mimeType, 1, 128) AS mimeType,
+               telegramFileId, parentChatId, isFolder, isStarred,
+               NULL AS thumbnailPath, NULL AS localPath, createdAt, thumbnailFileId,
+               SUBSTR(COALESCE(remoteUniqueId, ''), 1, 256) AS remoteUniqueId,
+               NULL AS thumbnailRemoteUniqueId,
+               SUBSTR(splitGroupId, 1, 128) AS splitGroupId,
+               partIndex, totalParts, isVirtual,
+               SUBSTR(virtualId, 1, 128) AS virtualId,
+               SUBSTR(virtualParentId, 1, 128) AS virtualParentId,
+               isSecure, isEncrypted, isTrashed, trashedAt, isOffline, NULL AS offlinePath
+        FROM drive_items
+        WHERE isTrashed = 0 AND parentChatId = :parentChatId
+          AND (virtualParentId IS NULL OR virtualParentId = '0' OR virtualParentId = CAST(:parentChatId AS TEXT))
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT 1
+    """)
+    suspend fun getItemsInChatRootSafeSingleRow(
+        parentChatId: Long,
+        hasCursor: Boolean,
+        lastId: Long,
+        lastChatId: Long
+    ): DriveItemEntity?
+
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isStarred = 1 AND isTrashed = 0
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT :limit
+    """)
+    suspend fun getStarredItemsPage(hasCursor: Boolean, lastId: Long, lastChatId: Long, limit: Int): List<DriveItemEntity>
+
+    @Query("""
+        SELECT id, SUBSTR(name, 1, 512) AS name, size, SUBSTR(mimeType, 1, 128) AS mimeType,
+               telegramFileId, parentChatId, isFolder, isStarred,
+               NULL AS thumbnailPath, NULL AS localPath, createdAt, thumbnailFileId,
+               SUBSTR(COALESCE(remoteUniqueId, ''), 1, 256) AS remoteUniqueId,
+               NULL AS thumbnailRemoteUniqueId,
+               SUBSTR(splitGroupId, 1, 128) AS splitGroupId,
+               partIndex, totalParts, isVirtual,
+               SUBSTR(virtualId, 1, 128) AS virtualId,
+               SUBSTR(virtualParentId, 1, 128) AS virtualParentId,
+               isSecure, isEncrypted, isTrashed, trashedAt, isOffline, NULL AS offlinePath
+        FROM drive_items
+        WHERE isStarred = 1 AND isTrashed = 0
+          AND (:hasCursor = 0 OR id > :lastId OR (id = :lastId AND parentChatId > :lastChatId))
+        ORDER BY id ASC, parentChatId ASC
+        LIMIT 1
+    """)
+    suspend fun getStarredItemsSafeSingleRow(hasCursor: Boolean, lastId: Long, lastChatId: Long): DriveItemEntity?
 }

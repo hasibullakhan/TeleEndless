@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.drinkless.tdlib.TdApi
@@ -38,6 +39,12 @@ class StarredViewModel @Inject constructor(
                 is DriveItem.Folder -> secureActive || !item.isSecure
             }
         }
+    }.retryWhen { error, attempt ->
+        if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+        com.awd.teledrive.core.CrashLog.record("starred_vm_flow failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+        if (attempt >= com.awd.teledrive.data.repository.VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+        kotlinx.coroutines.delay(com.awd.teledrive.data.repository.VerificationPolicy.flowRetryBackoffMs(attempt))
+        true
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _isGridView = MutableStateFlow(false)

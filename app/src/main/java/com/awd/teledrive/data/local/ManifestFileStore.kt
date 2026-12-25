@@ -4,10 +4,17 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import com.awd.teledrive.domain.model.TeleDriveManifest
-import kotlinx.serialization.encodeToString
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Atomic file-backed persistence for [TeleDriveManifest] (A-04 / C-03).
@@ -17,13 +24,18 @@ import java.io.FileOutputStream
  * on every delete/mark mutation).
  *
  * Durability guarantees:
- * 1. Writes to `<slot>.json.tmp`, calls `fd.sync()`, backs up previous valid file to `.bak`,
+ * 1. Streams JSON directly into a unique `<slot>.json.<id>.tmp` via `encodeToStream` (never
+ *    holding a full UTF-16 String + UTF-8 ByteArray copy simultaneously on the 256 MB heap),
+ *    calls `fd.sync()`, verifies non-zero length, rotates previous valid file to `.bak`,
  *    and atomically renames `.tmp` -> `.json`.
- * 2. One-time lossless migration from legacy `SharedPreferences("teledrive_manifest_<slot>")`
+ * 2. Monotonic per-slot sequence guard ([saveIfLatest]) prevents stale or overlapping snapshots
+ *    from overwriting a newer manifest on disk.
+ * 3. One-time lossless migration from legacy `SharedPreferences("teledrive_manifest_<slot>")`
  *    key `manifest_json`: only clears `manifest_json` from `SharedPreferences` AFTER the atomic
  *    file write is verified readable on disk.
- * 3. Automatic fallback read: tries `.json` -> `.bak` -> legacy `SharedPreferences` `manifest_json`.
+ * 4. Automatic fallback read: tries `.json` -> `.bak` -> legacy `SharedPreferences` `manifest_json`.
  */
+@OptIn(ExperimentalSerializationApi::class)
 class ManifestFileStore(
     private val baseDir: File,
     private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -32,6 +44,19 @@ class ManifestFileStore(
         File(context.noBackupFilesDir, "drive_manifests"),
         json
     )
+
+    private val lastWrittenSeqBySlot = ConcurrentHashMap<String, Long>()
+    private val tempCounter = AtomicLong(0L)
+    private val encodeCounter = AtomicLong(0L)
+    private val lastBytesWritten = AtomicLong(0L)
+
+    /** Diagnostic counter of actual streaming disk encodes performed by this store. */
+    val totalDiskEncodes: Long
+        get() = encodeCounter.get()
+
+    /** Byte size of the most recent successful manifest write. */
+    val lastWrittenByteCount: Long
+        get() = lastBytesWritten.get()
 
     data class LoadResult(
         val manifest: TeleDriveManifest?,
@@ -93,41 +118,77 @@ class ManifestFileStore(
         }
     }
 
-    /** Atomically writes [manifest] to disk with `fd.sync()` and `.bak` rotation. */
+    /** Atomically writes [manifest] to disk with streaming encode, `fd.sync()`, and `.bak` rotation. */
     fun save(slot: String, manifest: TeleDriveManifest): Boolean {
         synchronized(slotLock(slot)) {
             return writeAtomicLocked(slot, manifest)
         }
     }
 
+    /**
+     * Monotonically-guarded atomic save: skips the write if a snapshot with sequence >= [seq]
+     * has already been persisted for [slot], preventing out-of-order stale snapshots from
+     * overwriting newer delete state.
+     */
+    fun saveIfLatest(slot: String, seq: Long, manifest: TeleDriveManifest): Boolean {
+        val key = safeSlotName(slot)
+        synchronized(slotLock(slot)) {
+            val prevSeq = lastWrittenSeqBySlot[key] ?: 0L
+            if (seq <= prevSeq) return false
+            val ok = writeAtomicLocked(slot, manifest)
+            if (ok) {
+                lastWrittenSeqBySlot[key] = seq
+            }
+            return ok
+        }
+    }
+
     /** Deletes persisted manifest files for [slot] (e.g., on account reset/logout). */
     fun delete(slot: String) {
+        val safe = safeSlotName(slot)
         synchronized(slotLock(slot)) {
+            lastWrittenSeqBySlot.remove(safe)
             runCatching { manifestFile(slot).delete() }
             runCatching { backupFile(slot).delete() }
-            runCatching { File(baseDir, "manifest_${safeSlotName(slot)}.json.tmp").delete() }
+            runCatching {
+                val prefix = "manifest_${safe}.json"
+                baseDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith(prefix) && f.name.endsWith(".tmp")) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
         }
     }
 
     private fun writeAtomicLocked(slot: String, manifest: TeleDriveManifest): Boolean {
+        var tmp: File? = null
         return try {
             baseDir.mkdirs()
-            val encoded = json.encodeToString(manifest)
-            val bytes = encoded.toByteArray(Charsets.UTF_8)
             val target = manifestFile(slot)
             val bak = backupFile(slot)
-            val tmp = File(baseDir, "${target.name}.tmp")
+            val writeId = tempCounter.incrementAndGet()
+            tmp = File(baseDir, "${target.name}.$writeId.tmp")
 
             FileOutputStream(tmp).use { out ->
-                out.write(bytes)
+                val bos = BufferedOutputStream(out, STREAM_BUFFER_BYTES)
+                json.encodeToStream(manifest, bos)
+                bos.flush()
                 out.flush()
                 runCatching { out.fd.sync() }
+            }
+            encodeCounter.incrementAndGet()
+
+            val expectedLength = tmp.length()
+            if (!tmp.isFile || expectedLength <= 0L) {
+                runCatching { tmp.delete() }
+                return false
             }
 
             // Preserve previous valid primary as single .bak before replacing.
             if (target.isFile && target.length() > 0L) {
                 runCatching {
-                    val bakTmp = File(baseDir, "${bak.name}.tmp")
+                    val bakTmp = File(baseDir, "${bak.name}.$writeId.tmp")
                     target.copyTo(bakTmp, overwrite = true)
                     if (!bakTmp.renameTo(bak)) {
                         bak.delete()
@@ -146,8 +207,13 @@ class ManifestFileStore(
                     tmp.delete()
                 }
             }
-            target.isFile && target.length() == bytes.size.toLong()
+            val verified = target.isFile && target.length() == expectedLength
+            if (verified) {
+                lastBytesWritten.set(expectedLength)
+            }
+            verified
         } catch (e: Exception) {
+            runCatching { tmp?.delete() }
             runCatching { Log.e(TAG, "Atomic manifest save failed for slot=$slot: ${e.message}") }
             false
         }
@@ -156,7 +222,9 @@ class ManifestFileStore(
     private fun readAndDecode(file: File): TeleDriveManifest? {
         if (!file.isFile || file.length() <= 0L) return null
         return try {
-            decode(file.readText(Charsets.UTF_8))
+            BufferedInputStream(FileInputStream(file), STREAM_BUFFER_BYTES).use { bis ->
+                json.decodeFromStream<TeleDriveManifest>(bis)
+            }
         } catch (e: Exception) {
             runCatching { Log.w(TAG, "Failed to read manifest file ${file.name}: ${e.message}") }
             null
@@ -174,9 +242,10 @@ class ManifestFileStore(
 
     companion object {
         private const val TAG = "ManifestFileStore"
+        private const val STREAM_BUFFER_BYTES = 16 * 1024
         const val LEGACY_MANIFEST_KEY = "manifest_json"
         private const val LEGACY_ZERO_PRUNED_KEY = "legacy_zero_keys_pruned_v1"
-        private val slotLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        private val slotLocks = ConcurrentHashMap<String, Any>()
 
         fun safeSlotName(slot: String): String {
             val cleaned = slot.ifBlank { "default" }.replace(Regex("[^a-zA-Z0-9._-]"), "_")
