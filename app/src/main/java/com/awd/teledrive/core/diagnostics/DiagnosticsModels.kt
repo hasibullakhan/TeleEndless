@@ -140,6 +140,8 @@ data class OperationSummary(
     val destKind: LocationKind = LocationKind.UNKNOWN,
     val itemCount: Int = 0,
     val totalBytes: Long = 0L,
+    /** Confirmed completed bytes (-1L when omitted by legacy callers). */
+    val confirmedBytes: Long = -1L,
     val successCount: Int = 0,
     val failCount: Int = 0,
     val skipCount: Int = 0,

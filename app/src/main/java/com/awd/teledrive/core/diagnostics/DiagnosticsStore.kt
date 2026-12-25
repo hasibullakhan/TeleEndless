@@ -1082,10 +1082,18 @@ class DiagnosticsStore(
         append("|fail=").append(s.failCount)
         if (s.skipCount > 0) append("|skip=").append(s.skipCount)
         if (s.conflictCount > 0) append("|conflict=").append(s.conflictCount)
+        val effectiveConfirmedBytes = when {
+            s.confirmedBytes >= 0L -> s.confirmedBytes
+            s.outcome == OpOutcome.OK && s.successCount > 0 -> s.totalBytes
+            else -> 0L
+        }
         append("|bytes=").append(s.totalBytes)
+        if (effectiveConfirmedBytes != s.totalBytes || s.outcome != OpOutcome.OK) {
+            append("|ok_bytes=").append(effectiveConfirmedBytes)
+        }
         append("|size_bkt=").append(DiagnosticsBuckets.bytesBucket(s.totalBytes))
-        append("|ips=").append(DiagnosticsBuckets.itemsPerSecString(s.successCount.coerceAtLeast(s.itemCount), s.durationMs))
-        if (s.totalBytes > 0L) append("|mbps=").append(DiagnosticsBuckets.mbPerSecString(s.totalBytes, s.durationMs))
+        append("|ips=").append(DiagnosticsBuckets.itemsPerSecString(s.successCount, s.durationMs))
+        if (s.totalBytes > 0L) append("|mbps=").append(DiagnosticsBuckets.mbPerSecString(effectiveConfirmedBytes, s.durationMs))
         if (s.retryCount > 0) append("|retry=").append(s.retryCount).append("|backoff_ms=").append(s.retryBackoffTotalMs)
         if (s.rateLimit429Count > 0) append("|rl429=").append(s.rateLimit429Count).append("|rl_wait_s=").append(s.rateLimitWaitTotalSec)
         if (s.timeoutCount > 0) append("|timeouts=").append(s.timeoutCount)

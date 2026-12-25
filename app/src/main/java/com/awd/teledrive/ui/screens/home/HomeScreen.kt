@@ -3522,25 +3522,64 @@ private fun HomeTransferBatchCard(
     onRequestCancel: () -> Unit
 ) {
     val context = LocalContext.current
-    val title = if (summary.totalCount == 1 && !summary.singleFileName.isNullOrBlank()) {
-        stringResource(
+    val isPreparing = summary.terminalPhase == com.awd.teledrive.data.repository.OperationPhase.PREPARING
+    val title = when {
+        isPreparing -> if (summary.totalCount > 0) {
+            stringResource(R.string.progress_preparing_download_count, summary.totalCount)
+        } else {
+            stringResource(R.string.progress_preparing_download)
+        }
+        summary.isTerminal -> when (summary.terminalPhase) {
+            com.awd.teledrive.data.repository.OperationPhase.CANCELLED -> stringResource(
+                if (summary.isDownload) R.string.transfer_banner_download_cancelled else R.string.transfer_banner_upload_cancelled,
+                summary.completedCount,
+                summary.totalCount
+            )
+            com.awd.teledrive.data.repository.OperationPhase.FAILED -> stringResource(
+                if (summary.isDownload) R.string.transfer_banner_download_failed else R.string.transfer_banner_upload_failed,
+                summary.completedCount,
+                summary.totalCount
+            )
+            else -> stringResource(
+                if (summary.isDownload) R.string.transfer_banner_downloaded_count else R.string.transfer_banner_uploaded_count,
+                summary.completedCount,
+                summary.totalCount
+            )
+        }
+        summary.totalCount == 1 && !summary.singleFileName.isNullOrBlank() -> stringResource(
             if (summary.isDownload) R.string.transfer_banner_downloading_single else R.string.transfer_banner_uploading_single,
             summary.singleFileName
         )
-    } else {
-        stringResource(
+        else -> stringResource(
             if (summary.isDownload) R.string.transfer_banner_downloading_count else R.string.transfer_banner_uploading_count,
             summary.completedCount,
             summary.totalCount
         )
     }
+    val issueParts = buildList {
+        if (summary.failedCount > 0) add(stringResource(R.string.transfer_banner_status_failed, summary.failedCount))
+        if (summary.cancelledCount > 0) add(stringResource(R.string.transfer_banner_status_cancelled, summary.cancelledCount))
+        if (summary.skippedCount > 0) add(stringResource(R.string.transfer_banner_status_skipped, summary.skippedCount))
+    }
+    val issueSuffix = if (issueParts.isNotEmpty()) " · ${issueParts.joinToString(" · ")}" else ""
     val tapHint = stringResource(R.string.transfer_banner_tap_hint)
-    val subtitle = if (summary.totalBytes > 0L) {
-        val doneText = android.text.format.Formatter.formatShortFileSize(context, summary.transferredBytes)
-        val totalText = android.text.format.Formatter.formatShortFileSize(context, summary.totalBytes)
-        stringResource(R.string.transfer_banner_bytes_progress, doneText, totalText, summary.percentage, tapHint)
-    } else {
-        stringResource(R.string.transfer_banner_pct_progress, summary.percentage, tapHint)
+    val subtitle = when {
+        isPreparing -> summary.singleFileName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.progress_calculating_size)
+        summary.totalBytes > 0L -> {
+            val doneText = android.text.format.Formatter.formatShortFileSize(context, summary.transferredBytes)
+            val totalText = android.text.format.Formatter.formatShortFileSize(context, summary.totalBytes)
+            if (summary.isTerminal) {
+                "$doneText / $totalText · ${summary.percentage}%$issueSuffix"
+            } else {
+                "$doneText / $totalText · ${summary.percentage}%$issueSuffix · $tapHint"
+            }
+        }
+        summary.isIndeterminate -> "${stringResource(R.string.progress_calculating_size)}$issueSuffix · $tapHint"
+        else -> if (summary.isTerminal) {
+            "${summary.percentage}%$issueSuffix"
+        } else {
+            "${summary.percentage}%$issueSuffix · $tapHint"
+        }
     }
     val cancelCd = stringResource(
         if (summary.isDownload) R.string.transfer_cancel_downloads_cd else R.string.transfer_cancel_uploads_cd
@@ -3585,31 +3624,45 @@ private fun HomeTransferBatchCard(
                         color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
                     )
                 }
-                IconButton(
-                    onClick = onRequestCancel,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag(cancelTestTag)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = cancelCd,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(18.dp)
-                    )
+                if (!summary.isTerminal && !isPreparing) {
+                    IconButton(
+                        onClick = onRequestCancel,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag(cancelTestTag)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = cancelCd,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(4.dp))
-            LinearProgressIndicator(
-                progress = { summary.progressFraction },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(end = 8.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp)),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant
-            )
+            if (summary.isIndeterminate || isPreparing) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { summary.progressFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            }
         }
     }
 }
@@ -3619,12 +3672,13 @@ private fun HomeBackgroundOpsBanner(
     opsFlow: StateFlow<List<TransferRepository.BackgroundOpProgress>>?,
     onCancelOp: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val activeOps = opsFlow?.collectAsState()?.value.orEmpty()
     var pendingCancelOp by remember { mutableStateOf<TransferRepository.BackgroundOpProgress?>(null) }
 
     LaunchedEffect(activeOps) {
         val target = pendingCancelOp
-        if (target != null && activeOps.none { it.opId == target.opId }) {
+        if (target != null && activeOps.none { it.opId == target.opId && !it.isTerminal }) {
             pendingCancelOp = null
         }
     }
@@ -3636,38 +3690,89 @@ private fun HomeBackgroundOpsBanner(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             activeOps.forEach { op ->
-                val pct = (op.progressFraction * 100f).toInt().coerceIn(0, 100)
-                val title = when (op.kind) {
-                    TransferRepository.BackgroundOpKind.COPY ->
-                        stringResource(R.string.bg_op_copying_banner_title, op.completed, op.total, pct)
-                    else ->
-                        stringResource(R.string.bg_op_moving_banner_title, op.completed, op.total, pct)
+                val isCopy = op.kind == TransferRepository.BackgroundOpKind.COPY
+                val isPreparing = op.phase == com.awd.teledrive.data.repository.OperationPhase.PREPARING
+                val pct = op.percentage
+                val title = when {
+                    isPreparing -> if (op.preparingScannedCount > 0) {
+                        stringResource(
+                            if (isCopy) R.string.progress_preparing_copy_count else R.string.progress_preparing_move_count,
+                            op.preparingScannedCount
+                        )
+                    } else {
+                        stringResource(if (isCopy) R.string.progress_preparing_copy else R.string.progress_preparing_move)
+                    }
+                    op.phase == com.awd.teledrive.data.repository.OperationPhase.CANCELLED -> stringResource(
+                        if (isCopy) R.string.bg_op_copy_cancelled else R.string.bg_op_move_cancelled,
+                        op.completed,
+                        op.total
+                    )
+                    op.phase == com.awd.teledrive.data.repository.OperationPhase.FAILED -> stringResource(
+                        if (isCopy) R.string.bg_op_copy_failed else R.string.bg_op_move_failed,
+                        op.completed,
+                        op.total
+                    )
+                    op.isTerminal -> stringResource(
+                        if (isCopy) R.string.bg_op_copied_done else R.string.bg_op_moved_done,
+                        op.completed,
+                        op.total,
+                        pct
+                    )
+                    op.isIndeterminate -> stringResource(
+                        if (isCopy) R.string.bg_op_copying_count_only else R.string.bg_op_moving_count_only,
+                        op.completed,
+                        op.total
+                    )
+                    isCopy -> stringResource(R.string.bg_op_copying_banner_title, op.completed, op.total, pct)
+                    else -> stringResource(R.string.bg_op_moving_banner_title, op.completed, op.total, pct)
                 }
+                val bytesPart = if (!isPreparing && op.totalBytes > 0L) {
+                    val doneText = android.text.format.Formatter.formatShortFileSize(context, op.completedBytes)
+                    val totalText = android.text.format.Formatter.formatShortFileSize(context, op.totalBytes)
+                    "$doneText / $totalText"
+                } else ""
+                val issuePart = buildList {
+                    if (op.failedCount > 0) add(stringResource(R.string.transfer_banner_status_failed, op.failedCount))
+                    if (op.cancelledCount > 0) add(stringResource(R.string.transfer_banner_status_cancelled, op.cancelledCount))
+                    if (op.skippedCount > 0) add(stringResource(R.string.transfer_banner_status_skipped, op.skippedCount))
+                }.joinToString(" · ")
                 val speedEtaPart = buildString {
-                    if (op.itemsPerSec >= 0.05f) {
-                        append(String.format(java.util.Locale.US, "%.1f/s", op.itemsPerSec))
+                    if (!op.isTerminal && !isPreparing) {
+                        if (op.itemsPerSec >= 0.05f) {
+                            append(String.format(java.util.Locale.US, "%.1f/s", op.itemsPerSec))
+                        }
+                        if (op.etaSeconds > 0) {
+                            if (isNotEmpty()) append(" · ")
+                            val m = op.etaSeconds / 60
+                            val s = op.etaSeconds % 60
+                            append(if (m > 0) "ETA ${m}m ${s}s" else "ETA ${s}s")
+                        }
                     }
-                    if (op.etaSeconds > 0) {
+                    if (issuePart.isNotEmpty()) {
                         if (isNotEmpty()) append(" · ")
-                        val m = op.etaSeconds / 60
-                        val s = op.etaSeconds % 60
-                        append(if (m > 0) "ETA ${m}m ${s}s" else "ETA ${s}s")
-                    }
-                    if (op.skippedCount > 0) {
-                        if (isNotEmpty()) append(" · ")
-                        append("${op.skippedCount} skipped")
+                        append(issuePart)
                     }
                 }
                 val baseSubtitle = when {
+                    isPreparing -> if (op.destLabel.isNotBlank()) {
+                        stringResource(R.string.bg_op_to_folder_subtitle, op.destLabel)
+                    } else {
+                        stringResource(R.string.progress_calculating_size)
+                    }
                     op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
                     op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
                     op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
+                    op.isTerminal -> bytesPart.ifBlank {
+                        if (op.destLabel.isNotBlank()) "To ${op.destLabel}" else ""
+                    }
+                    bytesPart.isNotEmpty() && op.currentFileName.isNotBlank() -> "$bytesPart · ${op.currentFileName}"
+                    bytesPart.isNotEmpty() -> bytesPart
                     op.currentFileName.isNotBlank() -> op.currentFileName
                     op.destLabel.isNotBlank() -> stringResource(R.string.bg_op_to_folder_subtitle, op.destLabel)
                     else -> stringResource(R.string.bg_op_background_subtitle)
                 }
                 val subtitle = if (speedEtaPart.isNotEmpty() && !op.waitingForNetwork && op.waitingFloodSec <= 0) {
-                    "$baseSubtitle · $speedEtaPart"
+                    if (baseSubtitle.isNotBlank()) "$baseSubtitle · $speedEtaPart" else speedEtaPart
                 } else {
                     baseSubtitle
                 }
@@ -3685,7 +3790,7 @@ private fun HomeBackgroundOpsBanner(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(
-                                imageVector = if (op.kind == TransferRepository.BackgroundOpKind.COPY) {
+                                imageVector = if (isCopy) {
                                     Icons.Default.ContentCopy
                                 } else {
                                     Icons.AutoMirrored.Filled.DriveFileMove
@@ -3704,39 +3809,55 @@ private fun HomeBackgroundOpsBanner(
                                     overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
-                                )
+                                if (subtitle.isNotBlank()) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
+                                    )
+                                }
                             }
-                            IconButton(
-                                onClick = { pendingCancelOp = op },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("home_bg_op_cancel_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = stringResource(R.string.bg_op_cancel_cd),
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                            if (!op.isTerminal && !isPreparing) {
+                                IconButton(
+                                    onClick = { pendingCancelOp = op },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("home_bg_op_cancel_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = stringResource(R.string.bg_op_cancel_cd),
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                         Spacer(Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            progress = { op.progressFraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = 8.dp)
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
+                        if (op.isIndeterminate || isPreparing) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 8.dp)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { op.progressFraction },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 8.dp)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        }
                     }
                 }
             }

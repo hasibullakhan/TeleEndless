@@ -276,19 +276,22 @@ class MoveCopyJobsTest {
     }
 
     @Test
-    fun displayCompletedCount_countsOneByOneAcrossAwaitingDeleteAndHoldsBeforeFinalDelete() {
+    fun displayCompletedCount_countsStrictlyConfirmedDoneOnly_andTracksSizePercentageSeparately() {
         val total = 30
-        fun makeJob(done: Int, awaitingDelete: Int): MoveCopyJob {
+        fun makeJob(done: Int, awaitingDelete: Int, skipped: Int = 0): MoveCopyJob {
             val items = (1..total).map { i ->
                 val state = when {
                     i <= done -> MoveCopyItemState.DONE
-                    i <= done + awaitingDelete -> MoveCopyItemState.COPIED_AWAITING_DELETE
+                    i <= done + skipped -> MoveCopyItemState.SKIPPED
+                    i <= done + skipped + awaitingDelete -> MoveCopyItemState.COPIED_AWAITING_DELETE
                     else -> MoveCopyItemState.PENDING
                 }
-                sampleItem(sourceChatId = 100L, sourceMessageId = i.toLong(), state = state)
+                sampleItem(sourceChatId = 100L, sourceMessageId = i.toLong(), state = state).copy(
+                    size = if (i == 1) 1_000L else 10L
+                )
             }
             return MoveCopyJob(
-                jobId = "mc_smooth",
+                jobId = "mc_confirmed_only",
                 slot = "default",
                 isCopy = false,
                 destChatId = 200L,
@@ -299,24 +302,29 @@ class MoveCopyJobsTest {
             )
         }
 
-        // Counts smoothly 1, 2, ..., 24 while awaiting batch delete of 25
+        // COPIED_AWAITING_DELETE is NOT counted as done until source delete is confirmed (P4/Q3).
         assertEquals(0, makeJob(done = 0, awaitingDelete = 0).displayCompletedCount)
-        assertEquals(1, makeJob(done = 0, awaitingDelete = 1).displayCompletedCount)
-        assertEquals(2, makeJob(done = 0, awaitingDelete = 2).displayCompletedCount)
-        assertEquals(24, makeJob(done = 0, awaitingDelete = 24).displayCompletedCount)
+        assertEquals(0, makeJob(done = 0, awaitingDelete = 24).displayCompletedCount)
+        // Internal crash-loop progressUnits still tracks copied-awaiting-delete so resume knows work happened.
+        assertEquals(24, makeJob(done = 0, awaitingDelete = 24).progressUnits)
 
-        // When batch delete of 25 finishes, count seamlessly stays at 25 (no jump!)
-        assertEquals(25, makeJob(done = 0, awaitingDelete = 25).displayCompletedCount)
-        assertEquals(25, makeJob(done = 25, awaitingDelete = 0).displayCompletedCount)
-        assertEquals(26, makeJob(done = 25, awaitingDelete = 1).displayCompletedCount)
+        // Once 1 huge file (1000B out of 1290B total) is confirmed DONE, count=1/30 while sizePercentage=77%!
+        val jOneHuge = makeJob(done = 1, awaitingDelete = 0)
+        assertEquals(1, jOneHuge.displayCompletedCount)
+        assertEquals(77, jOneHuge.sizePercentage)
 
-        // When all 30 are copied but final 5 deletes are still running, hold at 29 until final delete confirms
-        assertEquals(29, makeJob(done = 25, awaitingDelete = 5).displayCompletedCount)
-        assertFalse(makeJob(done = 25, awaitingDelete = 5).isComplete)
+        // Skipped items are NEVER counted as done and terminal partial job never fakes 100%.
+        val jPartial = makeJob(done = 28, awaitingDelete = 0, skipped = 2)
+        assertEquals(28, jPartial.displayCompletedCount)
+        assertEquals(2, jPartial.skippedCount)
+        assertTrue(jPartial.isComplete)
+        assertTrue(jPartial.sizePercentage < 100)
 
-        // Once all 30 are DONE, reaches 30 / 30
-        assertEquals(30, makeJob(done = 30, awaitingDelete = 0).displayCompletedCount)
-        assertTrue(makeJob(done = 30, awaitingDelete = 0).isComplete)
+        // Clean 30/30 completion reaches 100%.
+        val jClean = makeJob(done = 30, awaitingDelete = 0)
+        assertEquals(30, jClean.displayCompletedCount)
+        assertTrue(jClean.isComplete)
+        assertEquals(100, jClean.sizePercentage)
     }
 
     @Test

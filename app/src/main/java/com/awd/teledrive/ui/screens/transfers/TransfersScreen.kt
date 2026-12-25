@@ -222,9 +222,11 @@ private fun PausedMoveCopyRecoveryCard(
     modifier: Modifier = Modifier
 ) {
     val verb = if (job.isCopy) "Copy paused" else "Move paused"
-    val progress = if (job.totalCount > 0) {
-        (job.completedCount.toFloat() / job.totalCount.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val progress = when {
+        job.isComplete && job.skippedCount == 0 && job.doneCount == job.totalCount -> 1f
+        job.totalBytes > 0L -> (job.doneBytes.toFloat() / job.totalBytes.toFloat()).coerceIn(0f, 0.99f)
+        else -> 0f
+    }
     val reasonText = job.pauseReason.ifBlank {
         "Interrupted before completion. Already-copied files are safe at the destination."
     }
@@ -319,28 +321,64 @@ private fun ActiveMoveCopyJobCard(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val isCopy = op.kind == TransferRepository.BackgroundOpKind.COPY
-    val pct = (op.progressFraction * 100f).toInt().coerceIn(0, 100)
+    val isPreparing = op.phase == com.awd.teledrive.data.repository.OperationPhase.PREPARING
+    val pct = op.percentage
     val statusLine = buildString {
-        append(if (isCopy) "Copying" else "Moving")
-        append(" ${op.completed}/${op.total} ($pct%)")
-        if (op.itemsPerSec >= 0.05f) {
-            append(String.format(java.util.Locale.US, " · %.1f/s", op.itemsPerSec))
+        when {
+            isPreparing -> {
+                append(if (isCopy) "Preparing copy…" else "Preparing move…")
+                if (op.preparingScannedCount > 0) append(" (${op.preparingScannedCount} files)")
+            }
+            op.phase == com.awd.teledrive.data.repository.OperationPhase.CANCELLED -> {
+                append(if (isCopy) "Copy cancelled" else "Move cancelled")
+                append(" · ${op.completed}/${op.total}")
+            }
+            op.phase == com.awd.teledrive.data.repository.OperationPhase.FAILED -> {
+                append(if (isCopy) "Copy failed" else "Move failed")
+                append(" · ${op.completed}/${op.total}")
+            }
+            op.isTerminal -> {
+                append(if (isCopy) "Copied" else "Moved")
+                append(" ${op.completed}/${op.total} ($pct%)")
+            }
+            else -> {
+                append(if (isCopy) "Copying" else "Moving")
+                if (op.isIndeterminate) {
+                    append(" ${op.completed}/${op.total}")
+                } else {
+                    append(" ${op.completed}/${op.total} ($pct%)")
+                }
+            }
         }
-        if (op.etaSeconds > 0) {
-            val m = op.etaSeconds / 60
-            val s = op.etaSeconds % 60
-            append(if (m > 0) " · ETA ${m}m ${s}s" else " · ETA ${s}s")
+        if (!isPreparing && !op.isTerminal) {
+            if (op.itemsPerSec >= 0.05f) {
+                append(String.format(java.util.Locale.US, " · %.1f/s", op.itemsPerSec))
+            }
+            if (op.etaSeconds > 0) {
+                val m = op.etaSeconds / 60
+                val s = op.etaSeconds % 60
+                append(if (m > 0) " · ETA ${m}m ${s}s" else " · ETA ${s}s")
+            }
         }
-        if (op.skippedCount > 0) {
-            append(" · ${op.skippedCount} skipped")
-        }
+        if (op.failedCount > 0) append(" · ${op.failedCount} failed")
+        if (op.cancelledCount > 0) append(" · ${op.cancelledCount} cancelled")
+        if (op.skippedCount > 0) append(" · ${op.skippedCount} skipped")
     }
+    val bytesPart = if (!isPreparing && op.totalBytes > 0L) {
+        val doneText = android.text.format.Formatter.formatShortFileSize(context, op.completedBytes)
+        val totalText = android.text.format.Formatter.formatShortFileSize(context, op.totalBytes)
+        "$doneText / $totalText"
+    } else ""
     val detailLine = when {
+        isPreparing -> if (op.destLabel.isNotBlank()) "To ${op.destLabel}" else stringResource(R.string.progress_calculating_size)
         op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
         op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
         op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
-        op.currentFileName.isNotBlank() -> op.currentFileName
+        bytesPart.isNotEmpty() && op.currentFileName.isNotBlank() && !op.isTerminal -> "$bytesPart · ${op.currentFileName}"
+        bytesPart.isNotEmpty() -> bytesPart
+        op.currentFileName.isNotBlank() && !op.isTerminal -> op.currentFileName
         op.destLabel.isNotBlank() -> "To ${op.destLabel}"
         else -> stringResource(R.string.bg_op_background_subtitle)
     }
@@ -384,19 +422,30 @@ private fun ActiveMoveCopyJobCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                LinearProgressIndicator(
-                    progress = { op.progressFraction },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                        .clip(RoundedCornerShape(50))
-                )
+                if (op.isIndeterminate || isPreparing) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { op.progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
+                }
             }
-            IconButton(
-                onClick = onCancel,
-                modifier = Modifier.testTag("active_move_copy_cancel_${op.opId}")
-            ) {
-                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel))
+            if (!op.isTerminal && !isPreparing) {
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier.testTag("active_move_copy_cancel_${op.opId}")
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel))
+                }
             }
         }
     }

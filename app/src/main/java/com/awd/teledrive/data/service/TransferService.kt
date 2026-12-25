@@ -242,30 +242,41 @@ class TransferService : Service() {
                 }
                 val completed = allValues.filter { it.status == TransferRepository.Status.COMPLETED }
 
-                if (transferring.isEmpty() && bgOps.isNotEmpty()) {
+                val activeBgOps = bgOps.values.filter { !it.isTerminal }.sortedBy { it.startedAtMs }
+                if (transferring.isEmpty() && activeBgOps.isNotEmpty()) {
                     sawActiveEver = true
                     sawActiveSinceStart = true
                     if (summaryShown) {
                         summaryShown = false
                         notificationManager.cancel(COMPLETED_NOTIFICATION_ID)
                     }
-                    val opsList = bgOps.values.sortedBy { it.startedAtMs }
-                    val primary = opsList.first()
-                    val totalItems = opsList.sumOf { it.total.coerceAtLeast(1) }
-                    val doneItems = opsList.sumOf { it.completed.coerceIn(0, it.total.coerceAtLeast(0)) }
-                    val progress = if (totalItems > 0) (doneItems.toFloat() / totalItems.toFloat()).coerceIn(0f, 1f) else 0f
-                    val pct = (progress * 100f).roundToInt().coerceIn(0, 100)
-                    val waitingNet = opsList.any { it.waitingForNetwork }
-                    val floodSec = opsList.maxOfOrNull { it.waitingFloodSec } ?: 0
-                    val waitingPacing = opsList.any { it.waitingTelegramPacing }
+                    // Single source of truth: show primary active operation cleanly without blending unrelated ops.
+                    val primary = activeBgOps.first()
+                    val isPreparing = primary.phase == com.awd.teledrive.data.repository.OperationPhase.PREPARING
+                    val doneItems = primary.completed.coerceIn(0, primary.total.coerceAtLeast(0))
+                    val totalItems = primary.total.coerceAtLeast(0)
+                    val progress = primary.progressFraction
+                    val pct = primary.percentage
+                    val isIndeterminate = isPreparing || primary.isIndeterminate || totalItems <= 0
+                    val waitingNet = primary.waitingForNetwork
+                    val floodSec = primary.waitingFloodSec
+                    val waitingPacing = primary.waitingTelegramPacing
 
                     // Privacy rule: Vault notifications NEVER expose file or folder names.
-                    val baseText = when (primary.kind) {
-                        TransferRepository.BackgroundOpKind.MOVE ->
-                            getString(R.string.bg_op_moving_notif, doneItems, totalItems, pct)
-                        TransferRepository.BackgroundOpKind.COPY ->
-                            getString(R.string.bg_op_copying_notif, doneItems, totalItems, pct)
-                        TransferRepository.BackgroundOpKind.VAULT_MOVE ->
+                    val baseText = when {
+                        isPreparing && primary.kind == TransferRepository.BackgroundOpKind.COPY ->
+                            if (primary.preparingScannedCount > 0) getString(R.string.progress_preparing_copy_count, primary.preparingScannedCount)
+                            else getString(R.string.progress_preparing_copy)
+                        isPreparing && primary.kind == TransferRepository.BackgroundOpKind.MOVE ->
+                            if (primary.preparingScannedCount > 0) getString(R.string.progress_preparing_move_count, primary.preparingScannedCount)
+                            else getString(R.string.progress_preparing_move)
+                        primary.kind == TransferRepository.BackgroundOpKind.MOVE ->
+                            if (isIndeterminate) getString(R.string.bg_op_moving_count_only, doneItems, totalItems)
+                            else getString(R.string.bg_op_moving_notif, doneItems, totalItems, pct)
+                        primary.kind == TransferRepository.BackgroundOpKind.COPY ->
+                            if (isIndeterminate) getString(R.string.bg_op_copying_count_only, doneItems, totalItems)
+                            else getString(R.string.bg_op_copying_notif, doneItems, totalItems, pct)
+                        else ->
                             getString(R.string.bg_op_vault_moving_notif, doneItems, totalItems, pct)
                     }
                     val notifContent = when {
@@ -274,8 +285,8 @@ class TransferService : Service() {
                         waitingPacing -> "$baseText · ${getString(R.string.bg_op_waiting_telegram)}"
                         else -> baseText
                     }
-                    val cancelOpId = if (opsList.size == 1) primary.opId else null
-                    val notifKey = "bg|$notifContent|$pct|${cancelOpId.orEmpty()}|${opsList.size}"
+                    val cancelOpId = if (activeBgOps.size == 1 && !isPreparing) primary.opId else null
+                    val notifKey = "bg|$notifContent|$pct|$isIndeterminate|${cancelOpId.orEmpty()}|${activeBgOps.size}"
                     if (notifKey == lastNotifKey) {
                         return@collectLatest
                     }
@@ -291,7 +302,7 @@ class TransferService : Service() {
                         ongoing = true,
                         uniqueId = null,
                         isMulti = cancelOpId == null,
-                        indeterminate = totalItems <= 0,
+                        indeterminate = isIndeterminate,
                         backgroundOpId = cancelOpId
                     )
                     if (!isStopping) {
@@ -376,24 +387,28 @@ class TransferService : Service() {
                     val totalBatchCount = activeSessionItems.size + completedSessionItems.size
                     val allBatchItems = completedSessionItems + activeSessionItems
 
-                    val totalBatchBytes = allBatchItems.sumOf { it.totalSize }
-                    val transferredBatchBytes = completedSessionItems.sumOf { it.totalSize } +
+                    val totalBatchBytes = allBatchItems.sumOf { it.totalSize.coerceAtLeast(0L) }
+                    val transferredBatchBytes = completedSessionItems.sumOf { it.totalSize.coerceAtLeast(0L) } +
                         activeSessionItems.sumOf {
-                            maxOf(it.downloadedSize, (it.progress.coerceIn(0f, 1f) * it.totalSize).toLong())
+                            val itemSize = it.totalSize.coerceAtLeast(0L)
+                            maxOf(it.downloadedSize.coerceAtLeast(0L), (it.progress.coerceIn(0f, 1f) * itemSize).toLong())
+                                .coerceAtMost(itemSize)
                         }
 
-                    val progress = when {
-                        totalBatchCount == 1 -> activeSessionItems.first().progress.coerceIn(0f, 1f)
-                        totalBatchBytes > 0L -> (transferredBatchBytes.toFloat() / totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
-                        totalBatchCount > 0 -> {
-                            val sumProgress = completedSessionItems.size.toFloat() +
-                                activeSessionItems.sumOf { it.progress.coerceIn(0f, 1f).toDouble() }.toFloat()
-                            (sumProgress / totalBatchCount.toFloat()).coerceIn(0f, 0.99f)
-                        }
-                        else -> 0f
+                    // Q3: percentage strictly from bytes (floor, capped at 99% while active); never count-based.
+                    val isIndeterminate = totalBatchBytes <= 0L
+                    val percentage = if (isIndeterminate) {
+                        0
+                    } else {
+                        com.awd.teledrive.data.repository.OperationProgressStore
+                            .floorSizePercent(transferredBatchBytes, totalBatchBytes)
+                            .coerceIn(0, 99)
                     }
-
-                    val percentage = (progress * 100f).roundToInt().coerceIn(0, 100)
+                    val progress = if (isIndeterminate) {
+                        0f
+                    } else {
+                        (transferredBatchBytes.toFloat() / totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
+                    }
 
                     val notifContent: String
                     val notifUniqueId: String?
@@ -409,27 +424,28 @@ class TransferService : Service() {
                             transfer.isDownload -> getString(R.string.downloading_file, transfer.fileName)
                             else -> getString(R.string.uploading_file, transfer.fileName)
                         }
-                        notifContent = "$text ($percentage%)"
+                        notifContent = if (isIndeterminate) text else "$text ($percentage%)"
                         notifUniqueId = transfer.remoteUniqueId
                         notifIsMulti = false
                     } else {
-                        val currentIndex = (completedSessionItems.size + 1).coerceAtMost(totalBatchCount)
+                        // Exact completed/total count matching Home & Transfers (no +1 off-by-one).
+                        val completedCount = completedSessionItems.size.coerceIn(0, totalBatchCount)
                         val runningCount = activeSessionItems.count { it.status != TransferRepository.Status.QUEUED }
                         val text = if (isUploadingSession) {
                             if (runningCount > 1) {
-                                getString(R.string.uploading_parallel_notif, currentIndex, totalBatchCount, runningCount)
+                                getString(R.string.uploading_parallel_notif, completedCount, totalBatchCount, runningCount)
                             } else {
-                                getString(R.string.uploading_batch_progress, currentIndex, totalBatchCount)
+                                getString(R.string.uploading_batch_progress, completedCount, totalBatchCount)
                             }
                         } else {
-                            getString(R.string.downloading_batch_progress, currentIndex, totalBatchCount)
+                            getString(R.string.downloading_batch_progress, completedCount, totalBatchCount)
                         }
-                        notifContent = "$text ($percentage%)"
+                        notifContent = if (isIndeterminate) text else "$text ($percentage%)"
                         notifUniqueId = null
                         notifIsMulti = true
                     }
 
-                    val notifKey = "$notifContent|$percentage|$notifIsMulti|${notifUniqueId.orEmpty()}"
+                    val notifKey = "$notifContent|$percentage|$isIndeterminate|$notifIsMulti|${notifUniqueId.orEmpty()}"
                     if (notifKey == lastNotifKey) {
                         return@collectLatest
                     }
@@ -440,11 +456,12 @@ class TransferService : Service() {
                         if (isStopping) return@collectLatest
                     }
                     val notification = createNotification(
-                        notifContent,
-                        progress,
-                        true,
-                        notifUniqueId,
-                        notifIsMulti
+                        content = notifContent,
+                        progress = progress,
+                        ongoing = true,
+                        uniqueId = notifUniqueId,
+                        isMulti = notifIsMulti,
+                        indeterminate = isIndeterminate
                     )
                     if (!isStopping) {
                         lastForegroundNotification = notification

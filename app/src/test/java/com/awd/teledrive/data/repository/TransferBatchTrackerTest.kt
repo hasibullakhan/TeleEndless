@@ -165,10 +165,15 @@ class TransferBatchTrackerTest {
     }
 
     @Test
-    fun cancellingOrFailingItem_dropsFromBatchTotals_andAllZeroByteFilesFallbackCleanly() {
-        val tracker = TransferBatchSessionTracker(isDownload = false)
+    fun cancellingOrFailingItem_keepsFixedTotals_tracksSeparateIssues_andAutoExpiresIn2500ms() {
+        var nowMs = 10_000L
+        val tracker = TransferBatchSessionTracker(
+            isDownload = false,
+            clockMs = { nowMs },
+            terminalDisplayMs = 2_500L
+        )
 
-        // 4 zero-byte files
+        // 4 zero-byte files: indeterminate while running (percent never calculated from file count, Q3)
         val s0 = tracker.update(
             listOf(
                 BatchTrackableItem("z1", "empty1.txt", 0L, 0L, 0f, BatchItemState.ACTIVE_RUNNING),
@@ -179,30 +184,46 @@ class TransferBatchTrackerTest {
         )!!
         assertEquals(4, s0.totalCount)
         assertEquals(0L, s0.totalBytes)
+        assertEquals(true, s0.isIndeterminate)
         assertEquals(0, s0.percentage)
 
-        // z1 completes, z2 cancelled, z3 and z4 still active -> 1 / 3 -> 33%
+        // z1 completes, z2 fails, z3 & z4 still active -> total stays 4 (never shrinks to 3), failed=1 separate
         val s1 = tracker.update(
             listOf(
                 BatchTrackableItem("z1", "empty1.txt", 0L, 0L, 1f, BatchItemState.COMPLETED),
-                BatchTrackableItem("z2", "empty2.txt", 0L, 0L, 0f, BatchItemState.TERMINAL_OTHER),
+                BatchTrackableItem("z2", "empty2.txt", 0L, 0L, 0f, BatchItemState.FAILED),
                 BatchTrackableItem("z3", "empty3.txt", 0L, 0L, 0f, BatchItemState.ACTIVE_RUNNING),
                 BatchTrackableItem("z4", "empty4.txt", 0L, 0L, 0f, BatchItemState.ACTIVE_WAITING)
             )
         )!!
         assertEquals(1, s1.completedCount)
-        assertEquals(3, s1.totalCount)
-        assertEquals(33, s1.percentage)
+        assertEquals(4, s1.totalCount)
+        assertEquals(1, s1.failedCount)
+        assertEquals(true, s1.isIndeterminate)
+        assertEquals(0, s1.percentage)
 
-        // Remaining items cancelled -> session resets cleanly to null
-        val sEnd = tracker.update(
-            listOf(
-                BatchTrackableItem("z1", "empty1.txt", 0L, 0L, 1f, BatchItemState.COMPLETED),
-                BatchTrackableItem("z3", "empty3.txt", 0L, 0L, 0f, BatchItemState.TERMINAL_OTHER),
-                BatchTrackableItem("z4", "empty4.txt", 0L, 0L, 0f, BatchItemState.TERMINAL_OTHER)
-            )
+        // Remaining items cancelled -> honest terminal PARTIAL/CANCELLED card held for ~2.5s (Q4), never fake 100%
+        val terminalItems = listOf(
+            BatchTrackableItem("z1", "empty1.txt", 0L, 0L, 1f, BatchItemState.COMPLETED),
+            BatchTrackableItem("z2", "empty2.txt", 0L, 0L, 0f, BatchItemState.FAILED),
+            BatchTrackableItem("z3", "empty3.txt", 0L, 0L, 0f, BatchItemState.CANCELLED),
+            BatchTrackableItem("z4", "empty4.txt", 0L, 0L, 0f, BatchItemState.CANCELLED)
         )
-        assertNull(sEnd)
+        val sTerm = tracker.update(terminalItems)!!
+        assertEquals(true, sTerm.isTerminal)
+        assertEquals(1, sTerm.completedCount)
+        assertEquals(4, sTerm.totalCount)
+        assertEquals(1, sTerm.failedCount)
+        assertEquals(2, sTerm.cancelledCount)
+        assertTrue(sTerm.percentage < 100)
+
+        // Still visible at t + 2,499 ms
+        nowMs += 2_499L
+        assertNotNull(tracker.update(terminalItems))
+
+        // Auto-disappears at t + 2,500 ms (Q4)
+        nowMs += 1L
+        assertNull(tracker.update(terminalItems))
     }
 
     @Test

@@ -3,6 +3,26 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.0-beta.5 (2026-12-25)
+
+**BETA RELEASE — Slice 3: Channel Copy/Move Speed + Unified Progress Truth (Owner Testing Only — Not for Stable Auto-Update)**
+- **Strict Scope Lock:** Preserves the frozen Slice 1 delete engine (`deleteItems`, `trashItems`, `restoreItems`, `emptyTrash`), Saved↔Saved instant fast path, Room database schema/migrations/DAO, cloud manifest JSON format, package ID, markers (`[ENC]`, `[VF:]`, `[OTIME:]`, `[TD_SPLIT|...]`), `[ENC]` hard stop, account slot capture, Vault, and `noBackupFilesDir` privacy-first storage.
+- **Channel Copy/Move Speed (Conservative Cap 8 + Pipelined Execution):**
+  - Decoupled cross-chat batch/album `ForwardMessages` dispatch from full-unit confirmation waits via `MoveCopyPipeline`, eliminating the per-batch and 2-item-album barrier stalls that throttled channel↔channel and folder↔channel transfers.
+  - Shared in-flight confirmation pool capped conservatively at **8** for channel-involved Copy/Move (with automatic `8 → 4 → 2` step-down on Telegram `429 FLOOD_WAIT` and gradual recovery back up to 8), while keeping strict batch-forward eligibility (empty/mismatched/renamed captions stay single-item, `[ENC]` hard stop intact).
+  - Fixed `AdaptivePerChatPacer` false backoff on normal confirmation latency (`>= 3.5s`) by measuring RPC dispatch latency separately from message confirmation wait; only real `429 FLOOD_WAIT` or send errors trigger backoff.
+  - Reused channel-scan `GetChatHistory` messages in a bounded prefetch cache and overlapped next-window `GetMessages` prefetch with current-window confirms.
+  - Coalesced mid-run journal writes after Room commits and skipped redundant end-of-job cloud manifest uploads when no manifest entries changed (e.g., pure channel↔channel ops).
+  - Extended interrupted-send resume deduplication up to 10 pages (1,000 messages) with early date cutoff and wired the real channel-scan truncation counter.
+- **Unified Progress Truth Across Upload, Download, Copy & Move:**
+  - Separated **file count** (`completed / total`) and **percentage** (`completedBytes / totalBytes`, strictly size-only, never calculated from file count) across Home banners, Transfers screen, Paused recovery cards, and foreground notifications.
+  - Totals (`totalCount`, `totalBytes`) stay fixed after `PREPARING` and never shrink when items fail, cancel, or skip; failed/cancelled/skipped counts are tracked separately and never counted as done.
+  - Removed unpersisted `inFlightConfirmedOffset` inflation and `COPIED_AWAITING_DELETE` premature counting, enforced monotonic byte/percent progress while running (capped at `99%`, indeterminate for all-`0 B` batches and folder-scan `PREPARING` phases), and reserved `100%` strictly for clean all-done completion.
+  - Terminal result banners (`COMPLETED`, `PARTIAL`, `FAILED`, `CANCELLED`) remain visible for ~2.5 seconds and disappear automatically, while resumable `PAUSED` Copy/Move jobs and failed Upload/Download rows persist separately in Transfers.
+- **Targeted Diagnostics Honesty Fixes:**
+  - Throughput metrics (`ips`, `mbps`) now strictly use confirmed counts and `ok_bytes` (so cancelled `ok=0` operations log `0.00` instead of planned totals).
+  - Diagnostics export filenames now include local time + explicit timezone offset tag; `upgraded_from` distinguishes `fresh_install` vs `pre_diag_upgrade`; `hn` prioritizes failed/skipped items first; and mid-window cancellations flush active window barrier wait time in `finally`.
+
 ## 3.18.0-beta.4 (2026-12-25)
 
 **BETA RELEASE — Slice 2: Diagnostics Black Box (Owner Testing Only — Not for Stable Auto-Update)**

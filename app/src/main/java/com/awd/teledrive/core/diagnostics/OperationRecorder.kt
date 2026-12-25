@@ -71,6 +71,7 @@ class OperationTracker(
         outcome: OpOutcome,
         items: Int = itemCount,
         bytes: Long = totalBytes,
+        confirmedBytes: Long = if (outcome == OpOutcome.OK) bytes else 0L,
         successCount: Int = if (outcome == OpOutcome.OK) items else 0,
         failCount: Int = if (outcome == OpOutcome.FAIL) (items - successCount).coerceAtLeast(1) else 0,
         skipCount: Int = 0,
@@ -80,7 +81,8 @@ class OperationTracker(
         failStage: String = "",
         cancelStage: String = "",
         cancelDoneCount: Int = 0,
-        stages: List<StageRecord> = emptyList()
+        stages: List<StageRecord> = emptyList(),
+        problemNamesForHmac: List<String> = emptyList()
     ) {
         if (finished) return
         finished = true
@@ -88,6 +90,7 @@ class OperationTracker(
         val durMs = (safeElapsedMs() - startElapsedMs).coerceAtLeast(0L)
         val batteryEnd = if (batteryStart.first >= 0) sampleBattery(context).first else -1
         val (heapUsed, heapMax) = heapMbPair()
+        val finalHashedTokens = mergeHashedTokens(problemNamesForHmac, hashedTokens)
         CrashLog.recordOperation(
             OperationSummary(
                 opId = opId,
@@ -101,6 +104,7 @@ class OperationTracker(
                 destKind = destKind,
                 itemCount = items,
                 totalBytes = bytes,
+                confirmedBytes = confirmedBytes.coerceAtLeast(0L),
                 successCount = successCount,
                 failCount = failCount,
                 skipCount = skipCount,
@@ -127,12 +131,32 @@ class OperationTracker(
                 heapUsedMb = heapUsed,
                 heapMaxMb = heapMax,
                 stages = stages,
-                hashedNameTokens = hashedTokens
+                hashedNameTokens = finalHashedTokens
             )
         )
     }
 
     companion object {
+        internal fun mergeHashedTokens(
+            problemNames: List<String>,
+            baselineTokens: List<String>,
+            keyBytes: ByteArray? = null
+        ): List<String> {
+            if (problemNames.isEmpty()) return baselineTokens
+            val problemTokens = problemNames
+                .asSequence()
+                .filter { it.isNotBlank() }
+                .map {
+                    if (keyBytes != null) DiagnosticsRedactor.hashFilename(it, keyBytes)
+                    else DiagnosticsRedactor.hashFilename(it)
+                }
+                .filter { it != "fn_nokey" && it != "fn_empty" }
+                .distinct()
+                .take(5)
+                .toList()
+            if (problemTokens.isEmpty()) return baselineTokens
+            return (problemTokens + baselineTokens).distinct().take(5)
+        }
         private const val LARGE_OP_BYTES = 50L * 1024L * 1024L
         private const val LARGE_OP_ITEMS = 20
         private val opSeq = AtomicLong(0L)
@@ -335,7 +359,9 @@ class MoveCopyDiagnosticsTracker(
         successCount: Int,
         failCount: Int,
         skipCount: Int = 0,
-        cancelDoneCount: Int = 0
+        cancelDoneCount: Int = 0,
+        confirmedBytes: Long = if (outcome == OpOutcome.OK) totalBytes else 0L,
+        problemNamesForHmac: List<String> = emptyList()
     ) {
         if (finished) return
         finished = true
@@ -357,6 +383,7 @@ class MoveCopyDiagnosticsTracker(
         }
         val dropDelta = (CrashLog.currentTdFileDrops() - tdDropsAtStart).coerceAtLeast(0L).toInt()
         val spillDelta = (CrashLog.currentTdCriticalSpills() - tdSpillsAtStart).coerceAtLeast(0L).toInt()
+        val finalHashedTokens = OperationTracker.mergeHashedTokens(problemNamesForHmac, hashedTokens)
 
         val cm = CopyMoveTelemetry(
             eligibleCount = eligibleCount.get(),
@@ -396,6 +423,7 @@ class MoveCopyDiagnosticsTracker(
                 destKind = destKind,
                 itemCount = totalItems,
                 totalBytes = totalBytes,
+                confirmedBytes = confirmedBytes.coerceAtLeast(0L),
                 successCount = successCount,
                 failCount = failCount,
                 skipCount = skipCount,
@@ -422,7 +450,7 @@ class MoveCopyDiagnosticsTracker(
                 heapMaxMb = heapMax,
                 stages = finalStages,
                 copyMove = cm,
-                hashedNameTokens = hashedTokens
+                hashedNameTokens = finalHashedTokens
             )
         )
     }

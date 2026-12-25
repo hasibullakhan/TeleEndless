@@ -113,6 +113,8 @@ class TransferRepository @Inject constructor(
         _keepAlive.value = _keepAlive.value - key
     }
 
+    val operationProgressStore = OperationProgressStore(scope)
+
     enum class BackgroundOpKind { MOVE, COPY, VAULT_MOVE }
 
     data class BackgroundOpProgress(
@@ -129,10 +131,38 @@ class TransferRepository @Inject constructor(
         val currentFileName: String = "",
         val skippedCount: Int = 0,
         val itemsPerSec: Float = 0f,
-        val etaSeconds: Int = -1
+        val etaSeconds: Int = -1,
+        val failedCount: Int = 0,
+        val cancelledCount: Int = 0,
+        val completedBytes: Long = 0L,
+        val totalBytes: Long = 0L,
+        val percentageOverride: Int? = null,
+        val progressFractionOverride: Float? = null,
+        val isIndeterminate: Boolean = false,
+        val phase: OperationPhase = OperationPhase.RUNNING,
+        val preparingScannedCount: Int = 0
     ) {
+        val isTerminal: Boolean get() = phase.isTerminal
+
+        val percentage: Int
+            get() = when {
+                percentageOverride != null -> percentageOverride.coerceIn(0, 100)
+                isIndeterminate -> 0
+                totalBytes > 0L -> OperationProgressStore.floorSizePercent(completedBytes, totalBytes)
+                kind == BackgroundOpKind.VAULT_MOVE && total > 0 ->
+                    kotlin.math.floor((completed.toDouble() * 100.0) / total.toDouble()).toInt().coerceIn(0, 100)
+                else -> 0
+            }
+
         val progressFraction: Float
-            get() = if (total > 0) (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+            get() = when {
+                progressFractionOverride != null -> progressFractionOverride.coerceIn(0f, 1f)
+                isIndeterminate -> 0f
+                totalBytes > 0L -> (completedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+                kind == BackgroundOpKind.VAULT_MOVE && total > 0 ->
+                    (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                else -> 0f
+            }
     }
 
     data class BackgroundOpCompletion(
@@ -146,6 +176,7 @@ class TransferRepository @Inject constructor(
 
     private val _backgroundOps = MutableStateFlow<Map<String, BackgroundOpProgress>>(emptyMap())
     val backgroundOps: StateFlow<Map<String, BackgroundOpProgress>> = _backgroundOps.asStateFlow()
+    private val bgOpExpiryJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
 
     private val _cancelBackgroundOpEvents = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 16)
     val cancelBackgroundOpEvents: kotlinx.coroutines.flow.SharedFlow<String> = _cancelBackgroundOpEvents.asSharedFlow()
@@ -154,10 +185,36 @@ class TransferRepository @Inject constructor(
     val backgroundOpCompletedEvents: kotlinx.coroutines.flow.SharedFlow<BackgroundOpCompletion> = _backgroundOpCompletedEvents.asSharedFlow()
 
     fun updateBackgroundOp(op: BackgroundOpProgress) {
+        if (!op.isTerminal) {
+            bgOpExpiryJobs.remove(op.opId)?.cancel()
+        }
         _backgroundOps.value = _backgroundOps.value + (op.opId to op)
     }
 
+    /**
+     * Publishes a terminal Copy/Move card for [delayMs] (Q4 = 2.5s) and removes it automatically.
+     * Resumable paused jobs live separately in `pausedMoves` and are unaffected.
+     */
+    fun finishBackgroundOpWithShortDisplay(
+        terminalOp: BackgroundOpProgress,
+        delayMs: Long = OperationProgressStore.DEFAULT_TERMINAL_DISPLAY_MS
+    ) {
+        bgOpExpiryJobs.remove(terminalOp.opId)?.cancel()
+        _backgroundOps.value = _backgroundOps.value + (terminalOp.opId to terminalOp)
+        val token = terminalOp
+        bgOpExpiryJobs[terminalOp.opId] = scope.launch {
+            if (delayMs > 0L) {
+                kotlinx.coroutines.delay(delayMs)
+            }
+            if (_backgroundOps.value[terminalOp.opId] == token) {
+                _backgroundOps.value = _backgroundOps.value - terminalOp.opId
+            }
+            bgOpExpiryJobs.remove(terminalOp.opId)
+        }
+    }
+
     fun removeBackgroundOp(opId: String) {
+        bgOpExpiryJobs.remove(opId)?.cancel()
         if (_backgroundOps.value.containsKey(opId)) {
             _backgroundOps.value = _backgroundOps.value - opId
         }
@@ -350,7 +407,6 @@ class TransferRepository @Inject constructor(
                     val isEffectivelyCompleted = isDownload && isCompleted
                     val progress = when {
                         isEffectivelyCompleted -> 1.0f
-                        !isDownload -> rawProgress.coerceAtMost(0.99f)
                         else -> maxOf(cachedEntity.progress, rawProgress).coerceAtMost(0.99f)
                     }
                     val status = when {
@@ -447,7 +503,6 @@ class TransferRepository @Inject constructor(
                     val isEffectivelyCompleted = isDownload && isCompleted
                     val progress = when {
                         isEffectivelyCompleted -> 1.0f
-                        !isDownload -> rawProgress.coerceAtMost(0.99f)
                         else -> maxOf(entity.progress, rawProgress).coerceAtMost(0.99f)
                     }
                     val effectiveDownloadedSize = if (isEffectivelyCompleted) totalSize else maxOf(currentSize, (progress * totalSize).toLong())
@@ -955,7 +1010,7 @@ class TransferRepository @Inject constructor(
                     return@launch
                 }
                 if (isStartingNewBatch) {
-                    transferDao.clearCompleted()
+                    clearCompletedRowsOnlyLocked()
                 }
 
                 val entities = accepted.map { entry ->
@@ -1154,7 +1209,7 @@ class TransferRepository @Inject constructor(
                     uploadScheduler.isIdle() && activeDownloadId == null && downloadQueue.isEmpty()
                 }
                 if (isStartingNewBatch) {
-                    transferDao.clearCompleted()
+                    clearCompletedRowsOnlyLocked()
                     if (!isDownload) transferDao.clearStaleDownloads()
                 }
                 val queuedEntity = TransferEntity(
@@ -1322,7 +1377,7 @@ class TransferRepository @Inject constructor(
             }
             dbMutex.withLock {
                 if (wasIdle && !isCompleted) {
-                    transferDao.clearCompleted()
+                    clearCompletedRowsOnlyLocked()
                 }
                 val entity = TransferEntity(
                     remoteUniqueId = key,
@@ -1375,8 +1430,16 @@ class TransferRepository @Inject constructor(
                         ?: transferDao.getTransferByUniqueId(remoteUniqueId)
                     val actualId = entity?.remoteUniqueId ?: resolvedId
                     val totalSize = entity?.totalSize ?: 0L
-                    val clampedProgress = if (status == Status.COMPLETED) 1.0f else progress.coerceIn(0f, 1f)
-                    val calculatedSize = if (status == Status.COMPLETED) totalSize else (clampedProgress * totalSize).toLong()
+                    val clampedProgress = when {
+                        status == Status.COMPLETED -> 1.0f
+                        isTerminal -> progress.coerceIn(0f, 1f)
+                        else -> maxOf(entity?.progress ?: 0f, progress.coerceIn(0f, 0.99f)).coerceIn(0f, 0.99f)
+                    }
+                    val calculatedSize = when {
+                        status == Status.COMPLETED -> totalSize
+                        isTerminal -> (clampedProgress * totalSize).toLong()
+                        else -> maxOf(entity?.downloadedSize ?: 0L, (clampedProgress * totalSize).toLong()).coerceIn(0L, totalSize)
+                    }
 
                     if (entity != null) {
                         transferDao.updateProgressFull(actualId, clampedProgress, status, calculatedSize)
@@ -1820,6 +1883,19 @@ class TransferRepository @Inject constructor(
                     Log.e("TransferRepo", "Error cancelling all downloads: ${e.message}")
                 }
             }
+        }
+    }
+
+    /**
+     * Auto-cleanup before starting a new idle batch: removes only `COMPLETED` rows so `FAILED`
+     * rows stay visible in the Transfers screen for user inspection (Q4).
+     */
+    private suspend fun clearCompletedRowsOnlyLocked() {
+        val completedIds = transfers.value.values
+            .filter { it.status == Status.COMPLETED || it.status == "Selesai" }
+            .map { it.remoteUniqueId }
+        for (id in completedIds) {
+            transferDao.deleteTransfer(id)
         }
     }
 

@@ -773,4 +773,30 @@
     <string name="diag_save_failed">Could not save to Downloads (%1$s). Tap Share to save or send it instead.</string>
     <string name="diag_share_failed">Could not share diagnostics file</string>
     <string name="diag_open_failed">No text viewer app found to open the file</string>
+
+    <!-- Unified progress truth & preparing/terminal states (3.18.0-beta.5) -->
+    <string name="progress_preparing_copy">Preparing copy…</string>
+    <string name="progress_preparing_copy_count">Preparing copy… %1$d files</string>
+    <string name="progress_preparing_move">Preparing move…</string>
+    <string name="progress_preparing_move_count">Preparing move… %1$d files</string>
+    <string name="progress_preparing_download">Preparing download…</string>
+    <string name="progress_preparing_download_count">Preparing download… %1$d files</string>
+    <string name="progress_calculating_size">Calculating size…</string>
+    <string name="bg_op_copying_count_only">Copying %1$d / %2$d</string>
+    <string name="bg_op_moving_count_only">Moving %1$d / %2$d</string>
+    <string name="bg_op_copied_done">Copied %1$d / %2$d · %3$d%%</string>
+    <string name="bg_op_moved_done">Moved %1$d / %2$d · %3$d%%</string>
+    <string name="bg_op_copy_cancelled">Copy cancelled · %1$d / %2$d</string>
+    <string name="bg_op_move_cancelled">Move cancelled · %1$d / %2$d</string>
+    <string name="bg_op_copy_failed">Copy failed · %1$d / %2$d</string>
+    <string name="bg_op_move_failed">Move failed · %1$d / %2$d</string>
+    <string name="transfer_banner_uploaded_count">Uploaded %1$d / %2$d</string>
+    <string name="transfer_banner_downloaded_count">Downloaded %1$d / %2$d</string>
+    <string name="transfer_banner_upload_cancelled">Upload cancelled · %1$d / %2$d</string>
+    <string name="transfer_banner_download_cancelled">Download cancelled · %1$d / %2$d</string>
+    <string name="transfer_banner_upload_failed">Upload failed · %1$d / %2$d</string>
+    <string name="transfer_banner_download_failed">Download failed · %1$d / %2$d</string>
+    <string name="transfer_banner_status_failed">%1$d failed</string>
+    <string name="transfer_banner_status_cancelled">%1$d cancelled</string>
+    <string name="transfer_banner_status_skipped">%1$d skipped</string>
 </resources>

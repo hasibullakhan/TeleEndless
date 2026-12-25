@@ -32,12 +32,31 @@ object DiagnosticsExportBuilder {
 
     private val hashedNamesFieldRegex = Regex("""\|hn=[^|\r\n]*""")
 
-    fun suggestFileName(versionName: String = BuildConfig.VERSION_NAME, nowWallMs: Long = System.currentTimeMillis()): String {
+    fun suggestFileName(
+        versionName: String = BuildConfig.VERSION_NAME,
+        nowWallMs: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
         val sdf = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
+            this.timeZone = timeZone
         }
+        val offsetMs = timeZone.getOffset(nowWallMs)
+        val totalMin = offsetMs / 60_000
+        val sign = if (totalMin >= 0) "+" else "-"
+        val absMin = kotlin.math.abs(totalMin)
+        val tzTag = String.format(Locale.US, "UTC%s%02d%02d", sign, absMin / 60, absMin % 60)
         val safeVer = versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return "teleendless-diagnostics-${sdf.format(Date(nowWallMs))}-v$safeVer.txt"
+        return "teleendless-diagnostics-${sdf.format(Date(nowWallMs))}-$tzTag-v$safeVer.txt"
+    }
+
+    internal fun formatUpgradedFrom(
+        upgradedFromVersion: String,
+        firstInstallTimeMs: Long,
+        lastUpdateTimeMs: Long
+    ): String = when {
+        upgradedFromVersion.isNotBlank() -> upgradedFromVersion
+        firstInstallTimeMs > 0L && lastUpdateTimeMs > firstInstallTimeMs + 60_000L -> "pre_diag_upgrade"
+        else -> "fresh_install"
     }
 
     fun captureLiveSnapshot(context: Context, store: DiagnosticsStore): DeviceLiveSnapshot {
@@ -437,7 +456,12 @@ object DiagnosticsExportBuilder {
         appendLine()
 
         appendLine("=== 2. APP, DEVICE & LIVE SNAPSHOT ===")
-        appendLine("app=v${snapshot.versionName} code=${snapshot.versionCode} build=${snapshot.buildType} upgraded_from=${snapshot.upgradedFromVersion.ifBlank { "none" }}")
+        val upgradedLabel = formatUpgradedFrom(
+            upgradedFromVersion = snapshot.upgradedFromVersion,
+            firstInstallTimeMs = snapshot.firstInstallTimeMs,
+            lastUpdateTimeMs = snapshot.lastUpdateTimeMs
+        )
+        appendLine("app=v${snapshot.versionName} code=${snapshot.versionCode} build=${snapshot.buildType} upgraded_from=$upgradedLabel")
         appendLine("install_utc=${formatIsoUtc(snapshot.firstInstallTimeMs)} update_utc=${formatIsoUtc(snapshot.lastUpdateTimeMs)}")
         appendLine("device=${snapshot.manufacturer} ${snapshot.model} android=${snapshot.androidRelease} api=${snapshot.apiLevel}")
         appendLine("locale=${snapshot.locale} tz=${snapshot.timezone}")

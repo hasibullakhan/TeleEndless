@@ -73,22 +73,22 @@ data class MoveCopyJob(
     val doneCount: Int get() = items.count { it.state == MoveCopyItemState.DONE }
     val skippedCount: Int get() = items.count { it.state == MoveCopyItemState.SKIPPED }
     val awaitingDeleteCount: Int get() = items.count { it.state == MoveCopyItemState.COPIED_AWAITING_DELETE }
+    /** Terminal item count (DONE + SKIPPED) used only for completion/remaining checks, never as doneCount. */
     val completedCount: Int get() = items.count { it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.SKIPPED }
+    /** Internal progress counter for crash-loop detection (includes persisted awaiting-delete copies). */
     val progressUnits: Int get() = completedCount + awaitingDeleteCount
     /**
-     * Smooth 1-by-1 progress count for the UI banner/notification.
-     * For cross-chat Moves, each item counts immediately once Telegram confirms the destination
-     * copy ([MoveCopyItemState.COPIED_AWAITING_DELETE]), while clamping at `totalCount - 1` until
-     * final confirmed source deletion finishes so 100% is reached only when the job truly ends.
+     * Strict confirmed done count (P4/Q3): NEVER includes `SKIPPED` or `COPIED_AWAITING_DELETE`
+     * so failed/skipped items and uncompleted source deletes never masquerade as done.
      */
-    val displayCompletedCount: Int
-        get() {
-            val copiedOrDone = completedCount + awaitingDeleteCount
-            return if (awaitingDeleteCount > 0 && copiedOrDone >= totalCount) {
-                (totalCount - 1).coerceAtLeast(0)
-            } else {
-                copiedOrDone.coerceIn(0, totalCount)
-            }
+    val displayCompletedCount: Int get() = doneCount.coerceIn(0, totalCount)
+    val totalBytes: Long get() = items.sumOf { it.size.coerceAtLeast(0L) }
+    val doneBytes: Long get() = items.sumOf { if (it.state == MoveCopyItemState.DONE) it.size.coerceAtLeast(0L) else 0L }
+    val sizePercentage: Int
+        get() = when {
+            isComplete && skippedCount == 0 && doneCount == totalCount && totalCount > 0 -> 100
+            totalBytes > 0L -> OperationProgressStore.floorSizePercent(doneBytes, totalBytes).coerceIn(0, 99)
+            else -> 0
         }
     val remainingCount: Int get() = totalCount - completedCount
     val isComplete: Boolean get() = items.all { it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.SKIPPED }

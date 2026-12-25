@@ -336,28 +336,33 @@ object MoveCopyEngine {
 
         @Synchronized
         fun recordSuccess(sourceChatId: Long, destChatId: Long, latencyMs: Long) {
+            // S3 fix: Telegram channel confirmations routinely take 3-30s even with zero
+            // rate limiting. Normal successful calls must NEVER trigger exponential pacing
+            // backoff; only real FLOOD_WAIT (429) or explicit send errors back off.
             val chatIds = if (sourceChatId == destChatId) listOf(sourceChatId) else listOf(sourceChatId, destChatId)
             for (cid in chatIds) {
                 val lane = laneFor(cid)
-                when {
-                    latencyMs >= 3_500L -> {
-                        lane.fastStreak = 0
-                        lane.intervalMs = ((lane.intervalMs * 130L) / 100L)
-                            .coerceIn(lane.minIntervalMs, lane.maxIntervalMs)
+                lane.fastStreak++
+                val threshold = if (latencyMs <= 1_800L) 4 else 6
+                if (lane.fastStreak >= threshold) {
+                    lane.fastStreak = 0
+                    lane.intervalMs = ((lane.intervalMs * 85L) / 100L)
+                        .coerceIn(lane.minIntervalMs, lane.maxIntervalMs)
+                    if (lane.dynamicBatchSize < lane.maxBatchSize) {
+                        lane.dynamicBatchSize = (lane.dynamicBatchSize + 2).coerceAtMost(lane.maxBatchSize)
                     }
-                    latencyMs <= 1_800L -> {
-                        lane.fastStreak++
-                        if (lane.fastStreak >= 6) {
-                            lane.fastStreak = 0
-                            lane.intervalMs = ((lane.intervalMs * 85L) / 100L)
-                                .coerceIn(lane.minIntervalMs, lane.maxIntervalMs)
-                            if (lane.dynamicBatchSize < lane.maxBatchSize) {
-                                lane.dynamicBatchSize = (lane.dynamicBatchSize + 2).coerceAtMost(lane.maxBatchSize)
-                            }
-                        }
-                    }
-                    else -> lane.fastStreak = 0
                 }
+            }
+        }
+
+        @Synchronized
+        fun recordTransientError(sourceChatId: Long, destChatId: Long) {
+            val chatIds = if (sourceChatId == destChatId) listOf(sourceChatId) else listOf(sourceChatId, destChatId)
+            for (cid in chatIds) {
+                val lane = laneFor(cid)
+                lane.fastStreak = 0
+                lane.intervalMs = ((lane.intervalMs * 125L) / 100L)
+                    .coerceIn(lane.minIntervalMs, lane.maxIntervalMs)
             }
         }
 

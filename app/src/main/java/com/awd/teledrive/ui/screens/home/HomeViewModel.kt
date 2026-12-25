@@ -190,10 +190,8 @@ class HomeViewModel @Inject constructor(
     val activeTransfers: StateFlow<List<TransferInfo>> = transferRepository.transfers
         .map { map ->
             map.values.mapNotNull { info ->
-                if (info.status == TransferRepository.Status.DOWNLOADING ||
-                    info.status == TransferRepository.Status.UPLOADING ||
-                    info.status == TransferRepository.Status.QUEUED
-                ) {
+                val state = com.awd.teledrive.data.repository.classifyTransferStatus(info.status)
+                if (state == BatchItemState.ACTIVE_RUNNING || state == BatchItemState.ACTIVE_WAITING) {
                     // Quantize progress to 1% steps so HomeScreen doesn't recompose 60 times/sec on sub-percent float updates
                     val quantizedProgress = ((info.progress * 100f).toInt().coerceIn(0, 100)) / 100f
                     info.copy(progress = quantizedProgress, downloadedSize = 0L)
@@ -241,12 +239,7 @@ class HomeViewModel @Inject constructor(
             if (info.isDownload) continue
             val rawKey = info.remoteUniqueId.ifBlank { mapKey }
             transferResolvedKeys.add(resolveKey(rawKey))
-            val state = when (info.status) {
-                TransferRepository.Status.UPLOADING -> BatchItemState.ACTIVE_RUNNING
-                TransferRepository.Status.QUEUED -> BatchItemState.ACTIVE_WAITING
-                TransferRepository.Status.COMPLETED -> BatchItemState.COMPLETED
-                else -> BatchItemState.TERMINAL_OTHER
-            }
+            val state = com.awd.teledrive.data.repository.classifyTransferStatus(info.status)
             items.add(
                 BatchTrackableItem(
                     key = rawKey,
@@ -267,8 +260,8 @@ class HomeViewModel @Inject constructor(
                 HomeIncomingPhase.LOCKING -> BatchItemState.ACTIVE_RUNNING
                 HomeIncomingPhase.WAITING -> BatchItemState.ACTIVE_WAITING
                 HomeIncomingPhase.COMPLETED -> BatchItemState.COMPLETED
-                HomeIncomingPhase.FAILED,
-                HomeIncomingPhase.CANCELLED -> BatchItemState.TERMINAL_OTHER
+                HomeIncomingPhase.FAILED -> BatchItemState.FAILED
+                HomeIncomingPhase.CANCELLED -> BatchItemState.CANCELLED
             }
             val totalBytes = inc.totalSize.coerceAtLeast(0L)
             val progress = inc.progress.coerceIn(0f, 1f)
@@ -290,32 +283,53 @@ class HomeViewModel @Inject constructor(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    val downloadBatchSummary: StateFlow<TransferBatchSummary?> = transferRepository.transfers
-        .map { transfersMap ->
-            val aliases = transferRepository.migrationAliasesSnapshot()
-            val items = ArrayList<BatchTrackableItem>()
-            for ((mapKey, info) in transfersMap) {
-                if (!info.isDownload) continue
-                val rawKey = info.remoteUniqueId.ifBlank { mapKey }
-                val state = when (info.status) {
-                    TransferRepository.Status.DOWNLOADING -> BatchItemState.ACTIVE_RUNNING
-                    TransferRepository.Status.QUEUED -> BatchItemState.ACTIVE_WAITING
-                    TransferRepository.Status.COMPLETED -> BatchItemState.COMPLETED
-                    else -> BatchItemState.TERMINAL_OTHER
-                }
-                items.add(
-                    BatchTrackableItem(
-                        key = rawKey,
-                        fileName = info.fileName,
-                        totalBytes = info.totalSize.coerceAtLeast(0L),
-                        doneBytes = info.downloadedSize.coerceAtLeast(0L),
-                        progress = info.progress.coerceIn(0f, 1f),
-                        state = state
-                    )
+    val downloadBatchSummary: StateFlow<TransferBatchSummary?> = combine(
+        transferRepository.transfers,
+        transferRepository.operationProgressStore.operations
+    ) { transfersMap, opSnapshots ->
+        val aliases = transferRepository.migrationAliasesSnapshot()
+        val items = ArrayList<BatchTrackableItem>()
+        for ((mapKey, info) in transfersMap) {
+            if (!info.isDownload) continue
+            val rawKey = info.remoteUniqueId.ifBlank { mapKey }
+            val state = com.awd.teledrive.data.repository.classifyTransferStatus(info.status)
+            items.add(
+                BatchTrackableItem(
+                    key = rawKey,
+                    fileName = info.fileName,
+                    totalBytes = info.totalSize.coerceAtLeast(0L),
+                    doneBytes = info.downloadedSize.coerceAtLeast(0L),
+                    progress = info.progress.coerceIn(0f, 1f),
+                    state = state
                 )
-            }
-            downloadBatchTracker.update(items, aliases)
+            )
         }
+        val tracked = downloadBatchTracker.update(items, aliases)
+        if (tracked != null) {
+            tracked
+        } else {
+            val prepSnap = opSnapshots.values.firstOrNull {
+                it.kind == com.awd.teledrive.data.repository.OperationKind.DOWNLOAD &&
+                    it.phase == com.awd.teledrive.data.repository.OperationPhase.PREPARING
+            }
+            if (prepSnap != null) {
+                TransferBatchSummary(
+                    isDownload = true,
+                    completedCount = 0,
+                    totalCount = prepSnap.preparingScannedCount,
+                    activeCount = 1,
+                    runningCount = 1,
+                    transferredBytes = 0L,
+                    totalBytes = 0L,
+                    progressFraction = 0f,
+                    singleFileName = prepSnap.destLabel.ifBlank { null },
+                    isIndeterminate = true,
+                    isTerminal = false,
+                    terminalPhase = com.awd.teledrive.data.repository.OperationPhase.PREPARING
+                )
+            } else null
+        }
+    }
         .distinctUntilChanged()
         .paceBatchSummary(250L)
         .flowOn(Dispatchers.Default)
@@ -1253,7 +1267,7 @@ fun kotlinx.coroutines.flow.Flow<List<TransferRepository.BackgroundOpProgress>>.
     val lock = kotlinx.coroutines.sync.Mutex()
 
     fun structuralSignature(list: List<TransferRepository.BackgroundOpProgress>): List<String> =
-        list.map { "${it.opId}:${it.kind.name}:${it.waitingForNetwork}:${it.waitingFloodSec > 0}:${it.waitingTelegramPacing}" }
+        list.map { "${it.opId}:${it.kind.name}:${it.phase.name}:${it.isIndeterminate}:${it.waitingForNetwork}:${it.waitingFloodSec > 0}:${it.waitingTelegramPacing}" }
 
     collect { current ->
         lock.withLock {
