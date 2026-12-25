@@ -177,8 +177,33 @@ class SettingsViewModel @Inject constructor(
         authRepository.logout(onFinished)
     }
 
-    fun exportDiagnosticsFile(): java.io.File {
-        return com.awd.teledrive.core.CrashLog.exportDiagnosticsFile(context)
+    fun buildDiagnosticsPreview(
+        scope: com.awd.teledrive.core.diagnostics.ExportScope,
+        filenameMode: com.awd.teledrive.core.diagnostics.FilenameMode
+    ): com.awd.teledrive.core.diagnostics.DiagnosticsPreviewInfo {
+        return com.awd.teledrive.core.CrashLog.buildPreview(context, scope, filenameMode)
+    }
+
+    fun saveDiagnosticsToDownloads(
+        scope: com.awd.teledrive.core.diagnostics.ExportScope,
+        filenameMode: com.awd.teledrive.core.diagnostics.FilenameMode
+    ): Pair<com.awd.teledrive.core.diagnostics.DiagnosticsSaveResult, String> {
+        return com.awd.teledrive.core.CrashLog.saveDiagnosticsToDownloads(context, scope, filenameMode)
+    }
+
+    fun writeDiagnosticsToSafUri(uri: android.net.Uri, content: String): Result<Unit> {
+        return com.awd.teledrive.core.CrashLog.writeDiagnosticsToSafUri(context, uri, content)
+    }
+
+    fun exportDiagnosticsFile(
+        scope: com.awd.teledrive.core.diagnostics.ExportScope = com.awd.teledrive.core.diagnostics.ExportScope.STANDARD_14D,
+        filenameMode: com.awd.teledrive.core.diagnostics.FilenameMode = com.awd.teledrive.core.diagnostics.FilenameMode.EXCLUDED
+    ): java.io.File {
+        return com.awd.teledrive.core.CrashLog.exportDiagnosticsFile(context, scope, filenameMode)
+    }
+
+    fun clearDiagnostics() {
+        com.awd.teledrive.core.CrashLog.clear(context)
     }
 
     fun saveApiCredentials(apiId: Int, apiHash: String) {

@@ -3,6 +3,26 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.0-beta.4 (2026-12-25)
+
+**BETA RELEASE — Slice 2: Diagnostics Black Box (Owner Testing Only — Not for Stable Auto-Update)**
+- **Strict Scope Lock:** Zero changes to Copy/Move/Upload/Download/Delete engine logic, Room database schema, manifest format, or the frozen Slice 1 delete path. All instrumentation is passive, non-blocking, and silent-fail.
+- **Local-First Diagnostics Black Box (`<= 5 MB` Hard Cap):**
+  - Tiered local retention under `noBackupFilesDir/crash_log/`: daily plain-text `.log` segments (30 days / 3.5 MB cap, halved to 1.75 MB under low storage and paused below 100 MB free), last 5 uncaught crashes with fingerprints & repeat counts (90d, `<= 48 KB` each), last 5 TDLib callback errors & 5 non-fatal errors (90d, `<= 32 KB` each), last 20 `ApplicationExitInfo` records with complete-loop sanitized trace heads (API 30+; honest unavailability note on API 24–29), 180-day daily aggregates, and last 50 session summaries.
+  - Monotonic day-sequence clock-skew guard ensures wall-clock rollbacks never make retention unbounded; latest crash and latest exit are always protected from pruning.
+  - One-time sanitized migration of legacy `beta.3` crash/error files so upgrade preserves prior crash evidence.
+- **Passive Deep Observability (Ready for `beta.5` Copy/Move Root-Cause Diagnosis):**
+  - Records structured operation summaries across Copy, Move, Upload, Download, Delete/Trash/Restore (bridged passively via `CrashLog.recordDurableDeleteStage` with zero edits to frozen Slice 1 delete methods), Gallery Backup, Cloud Backup/Restore, Manifest Sync, and Vault lock/unlock/restore.
+  - Captures complete Copy/Move telemetry: batch-forward eligibility & ineligible reason counts, batch/window counts and barrier wait max/sum, execution mode & planned vs actual worker counts, TDLib channel capacities & drops/spills/emit-misses, duplicate skip counts, large/split counts, per-phase timing, retries/429s/timeouts, cancel stage & completed count, and battery start/end on large ops.
+  - Tracks live app/device/memory/storage/power/thermal snapshots, network transport & metered state, TDLib connection/auth enum transitions, cold-start first-frame duration, allowlisted screen dwell times, and memory trim levels.
+- **Non-Negotiable Privacy & Redaction (`schema=2.0`, `redaction=r2`):**
+  - Strips passwords, OTPs, API credentials, Telegram tokens, vault keys, phone numbers, usernames, chat titles, captions, search queries, and exact file paths before storage and export — including inside JVM stack traces and `ApplicationExitInfo` traces.
+  - Filenames & folder names are **Excluded** by default, with an optional **Hashed** export mode (10-hex-char per-install HMAC-SHA256; key never exported).
+- **Settings Export UX & In-App Feedback Fix:**
+  - Settings → **Diagnostics log** (Settings-only, no crash banners) provides **Download diagnostics** and **Share** backed by a Preview bottom sheet showing filename, date ranges, estimated size, counts, **Standard (14 days)** [default] / **Full** toggle, **Excluded** [default] / **Hashed** toggle, plain-language Privacy Manifest, and explicit **Clear** with confirmation.
+  - One-click save to `Downloads/TeleEndless/<name>.txt` via `MediaStore.Downloads` (`IS_PENDING` safe lifecycle) on Android 10+, and zero-permission Storage Access Framework picker (`CreateDocument`) on Android 7–9.
+  - Fixed in-app Feedback auto-clearing local crash logs: sending Feedback now keeps local diagnostics intact and marks the already-sent crash timestamp so repeat feedback never duplicates old crashes.
+
 ## 3.18.0-beta.2 (2026-12-25)
 
 **BETA RELEASE — Update 2 of 3 (Owner Testing Only — Not for Stable Auto-Update)**

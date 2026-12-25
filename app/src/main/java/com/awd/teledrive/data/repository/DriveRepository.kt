@@ -116,6 +116,7 @@ class DriveRepository @Inject constructor(
     private val cancelledMoveCopyJobIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val moveCopyCallbacks = java.util.concurrent.ConcurrentHashMap<String, (Int) -> Unit>()
     private val moveCopyJobMutexes = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+    private val moveCopyDiagInitStats = java.util.concurrent.ConcurrentHashMap<String, Triple<Int, Int, Int>>()
     private val moveCopyFloodUntilMs = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
     private val moveCopyConnectionFlow = MutableStateFlow(true)
     /** Upload journals that are queued or running in this process (never started twice). */
@@ -1834,9 +1835,17 @@ class DriveRepository @Inject constructor(
     fun restoreManifestFromMessage(messageId: Long, onResult: (Boolean) -> Unit) {
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val chatId = savedMessagesChatId
+        val tracker = com.awd.teledrive.core.diagnostics.OperationTracker(
+            type = com.awd.teledrive.core.diagnostics.OpType.RESTORE,
+            rawSlot = slot,
+            sourceKind = com.awd.teledrive.core.diagnostics.LocationKind.SAVED,
+            destKind = com.awd.teledrive.core.diagnostics.LocationKind.FOLDER,
+            context = context
+        )
         scope.launch {
             val result = sendForAccount(slot, TdApi.GetMessage(chatId, messageId))
             if (result !is TdApi.Message) {
+                tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "get_message_failed", failStage = "fetch")
                 onResult(false)
                 return@launch
             }
@@ -1847,12 +1856,14 @@ class DriveRepository @Inject constructor(
             }
             val jsonStartIndex = rawText?.indexOf('{') ?: -1
             if (rawText == null || jsonStartIndex == -1) {
+                tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "invalid_manifest_payload", failStage = "parse")
                 onResult(false)
                 return@launch
             }
             try {
                 val imported = json.decodeFromString<TeleDriveManifest>(rawText.substring(jsonStartIndex))
                 if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } != slot) {
+                    tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL, cancelStage = "slot_changed")
                     onResult(false)
                     return@launch
                 }
@@ -1864,8 +1875,15 @@ class DriveRepository @Inject constructor(
                 syncVirtualFoldersToDb()
                 driveDao.resetAllFileVirtualParents()
                 fetchFiles()
+                tracker.finish(
+                    com.awd.teledrive.core.diagnostics.OpOutcome.OK,
+                    items = imported.virtualFolders.size,
+                    successCount = imported.virtualFolders.size
+                )
                 onResult(true)
             } catch (e: Exception) {
+                CrashLog.recordNonFatal("restore_manifest", e, slot)
+                tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = e.javaClass.simpleName, failStage = "apply")
                 onResult(false)
             }
         }
@@ -1885,15 +1903,33 @@ class DriveRepository @Inject constructor(
         }
         val ts = System.currentTimeMillis()
         val text = "$MANIFEST_BACKUP_PREFIX$ts\n\n$manifestJson"
+        val tracker = com.awd.teledrive.core.diagnostics.OperationTracker(
+            type = com.awd.teledrive.core.diagnostics.OpType.BACKUP,
+            rawSlot = slot,
+            sourceKind = com.awd.teledrive.core.diagnostics.LocationKind.FOLDER,
+            destKind = com.awd.teledrive.core.diagnostics.LocationKind.SAVED,
+            itemCount = folderCount,
+            totalBytes = manifestJson.length.toLong(),
+            context = context
+        )
         if (text.length <= MAX_MANIFEST_TEXT) {
             val formatted = TdApi.FormattedText(text, emptyArray())
-            telegramClient.sendToSlot(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true))) {}
+            telegramClient.sendToSlot(slot, TdApi.SendMessage(chatId, null, null, null, null, TdApi.InputMessageText(formatted, null, true))) { res ->
+                if (res is TdApi.Error) {
+                    tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "TdError", errorCode = res.code, failStage = "send_text")
+                } else {
+                    tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.OK, items = folderCount, successCount = folderCount)
+                }
+            }
         } else {
             scope.launch(Dispatchers.IO) {
                 val dir = File(context.cacheDir, "manifest_upload").apply { mkdirs() }
                 dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 10 * 60_000L }?.forEach { it.delete() }
                 val file = File(dir, "teledrive_backup_${ts}.json")
-                runCatching { file.writeText(manifestJson) }.onFailure { return@launch }
+                runCatching { file.writeText(manifestJson) }.onFailure {
+                    tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = it.javaClass.simpleName, failStage = "stage_file")
+                    return@launch
+                }
                 val caption = "$MANIFEST_BACKUP_PREFIX$ts|folders:$folderCount"
                 val content = TdApi.InputMessageDocument(
                     TdApi.InputFileLocal(file.absolutePath),
@@ -1902,7 +1938,12 @@ class DriveRepository @Inject constructor(
                     TdApi.FormattedText(caption, emptyArray())
                 )
                 val sent = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
-                if (sent is TdApi.Error) Log.e("DriveRepo", "Manual backup file upload failed: ${sent.message}")
+                if (sent is TdApi.Error) {
+                    Log.e("DriveRepo", "Manual backup file upload failed: ${sent.message}")
+                    tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "TdError", errorCode = sent.code, failStage = "send_doc")
+                } else {
+                    tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.OK, items = folderCount, successCount = folderCount)
+                }
             }
         }
     }
@@ -2454,8 +2495,10 @@ class DriveRepository @Inject constructor(
         }.getOrDefault(false)
         if (!streamedOk) {
             runCatching { file.delete() }
+            CrashLog.record("manifest_sync stream_fail folders=${snapshot.virtualFolders.size}")
             return
         }
+        CrashLog.record("manifest_sync write_start folders=${snapshot.virtualFolders.size} bytes=${file.length()}")
 
         suspend fun cleanup(obsolete: Set<Long>) {
             if (activeSlot() != slot || !cloudManifestLoaded || obsolete.isEmpty()) return
@@ -9526,6 +9569,9 @@ class DriveRepository @Inject constructor(
             fromMessageId = oldest
             safetyPages++
         }
+        if (safetyPages >= 2_000) {
+            CrashLog.record("move_channel_scan_truncated pages=$safetyPages count=${result.size}")
+        }
         // Oldest first so destination order mirrors original order.
         result.sortBy { it.sourceMessageId }
         return result
@@ -9579,13 +9625,19 @@ class DriveRepository @Inject constructor(
                 var reparentedVirtualFolders = 0
                 var blockedCycleNames = ArrayList<String>()
                 var sourceChannelForDeleteOffer: Pair<Long, String>? = null
+                var diagDedupSkips = 0
+                var diagSameFolderSkips = 0
 
                 // 1. Direct file items
                 for (file in selectedFiles) {
                     val fromChatId = if (file.parentChatId == 0L) slotSavedChatId else file.parentChatId
-                    if (!seen.add(fromChatId to file.id)) continue
+                    if (!seen.add(fromChatId to file.id)) {
+                        diagDedupSkips++
+                        continue
+                    }
                     val fromVirtualId = file.virtualParentId ?: "0"
                     if (!isCopy && fromChatId == destChatId && fromVirtualId == destVirtualId) {
+                        diagSameFolderSkips++
                         continue
                     }
                     jobItems.add(
@@ -9759,6 +9811,7 @@ class DriveRepository @Inject constructor(
                     sourceChannelName = sourceChannelForDeleteOffer?.second
                 )
                 moveCopyJobStore.save(job)
+                moveCopyDiagInitStats[jobId] = Triple(diagDedupSkips, diagSameFolderSkips, 0)
                 moveCopyCallbacks[jobId] = { count -> onComplete(count + reparentedVirtualFolders) }
                 launchMoveCopyJob(job)
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -10017,6 +10070,38 @@ class DriveRepository @Inject constructor(
         private val chats = mutableMapOf<Long, TdApi.Chat>()
         private val sourceIds: Set<Long> = initialJob.items.map { it.sourceChatId }.toSet()
         private val involvesChannel: Boolean = (sourceIds + initialJob.destChatId).any { it != savedMessagesChatId }
+        private val diagTracker = com.awd.teledrive.core.diagnostics.MoveCopyDiagnosticsTracker(
+            isCopy = initialJob.isCopy,
+            rawSlot = slot,
+            sourceKind = if (sourceIds.any { it != savedMessagesChatId }) {
+                com.awd.teledrive.core.diagnostics.LocationKind.CHANNEL
+            } else if (initialJob.items.any { it.sourceVirtualId != "0" }) {
+                com.awd.teledrive.core.diagnostics.LocationKind.FOLDER
+            } else {
+                com.awd.teledrive.core.diagnostics.LocationKind.SAVED
+            },
+            destKind = if (initialJob.destChatId != savedMessagesChatId) {
+                com.awd.teledrive.core.diagnostics.LocationKind.CHANNEL
+            } else if (initialJob.destVirtualId != "0") {
+                com.awd.teledrive.core.diagnostics.LocationKind.FOLDER
+            } else {
+                com.awd.teledrive.core.diagnostics.LocationKind.SAVED
+            },
+            totalItems = initialJob.totalCount,
+            totalBytes = initialJob.items.sumOf { it.size.coerceAtLeast(0L) },
+            resumed = initialJob.totalResumeCount > 0,
+            context = context,
+            sampleNamesForHmac = initialJob.items.take(5).map { it.fileName }
+        ).also { tracker ->
+            val largeCnt = initialJob.items.count { it.size >= 50L * 1024L * 1024L }
+            val splitCnt = initialJob.items.count { it.isSplit }
+            tracker.recordLargeAndSplitCounts(largeCnt, splitCnt)
+            moveCopyDiagInitStats.remove(jobId)?.let { (dedup, sameFolder, truncs) ->
+                if (sameFolder > 0) tracker.recordDuplicateSkips(sameFolder, "skip_same_folder")
+                else if (dedup > 0) tracker.recordDuplicateSkips(dedup, "dedup_selection")
+                repeat(truncs) { tracker.recordChannelTruncation() }
+            }
+        }
 
         private fun isSameAccount(): Boolean =
             accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
@@ -10263,21 +10348,69 @@ class DriveRepository @Inject constructor(
             startTransferService()
 
             try {
+                diagTracker.markStage("warmup")
+                var tPhase = System.currentTimeMillis()
                 warmUpChatsBestEffort()
+                diagTracker.recordPhase("warmup", System.currentTimeMillis() - tPhase)
+
+                diagTracker.markStage("same_chat_local")
+                tPhase = System.currentTimeMillis()
                 if (!commitSameChatBatchLocally()) return
+                diagTracker.recordPhase("same_chat_local", System.currentTimeMillis() - tPhase)
+
+                diagTracker.markStage("split_skips")
                 markIncompleteSplitSkips()
+
+                diagTracker.markStage("caption_sync")
+                tPhase = System.currentTimeMillis()
                 syncSameChatCaptions()
+                diagTracker.recordPhase("caption_sync", System.currentTimeMillis() - tPhase)
+
+                diagTracker.markStage("reconcile")
+                tPhase = System.currentTimeMillis()
                 reconcileAwaitingDeleteOnResume()
+                diagTracker.recordPhase("reconcile", System.currentTimeMillis() - tPhase)
+
+                diagTracker.markStage("split_groups")
+                tPhase = System.currentTimeMillis()
                 processSplitGroupItems()
+                diagTracker.recordPhase("split_groups", System.currentTimeMillis() - tPhase)
+
+                diagTracker.markStage("cross_chat")
+                tPhase = System.currentTimeMillis()
                 processCrossChatPipeline()
+                diagTracker.recordPhase("cross_chat", System.currentTimeMillis() - tPhase, ok = currentJob.doneCount, fail = currentJob.skippedCount)
+
+                diagTracker.markStage("delete_source")
+                tPhase = System.currentTimeMillis()
                 flushRemainingCrossChatDeletes()
+                diagTracker.recordPhase("delete_source", System.currentTimeMillis() - tPhase)
+
+                diagTracker.markStage("manifest_flush")
+                tPhase = System.currentTimeMillis()
                 flushCloudManifestConfirmed()
+                diagTracker.recordPhase("manifest_flush", System.currentTimeMillis() - tPhase)
+
+                diagTracker.markStage("finalize")
                 finalizeIfComplete()
             } finally {
                 progressHeartbeatJob.cancel()
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                     opened.forEach { id -> telegramClient.sendToSlot(slot, TdApi.CloseChat(id)) {} }
                     CrashLog.record("move stage=end done=${currentJob.doneCount} skipped=${currentJob.skippedCount}")
+                    val finalOutcome = when {
+                        isCancelled() -> com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL
+                        currentJob.isComplete && currentJob.skippedCount == 0 -> com.awd.teledrive.core.diagnostics.OpOutcome.OK
+                        currentJob.doneCount > 0 -> com.awd.teledrive.core.diagnostics.OpOutcome.PARTIAL
+                        else -> com.awd.teledrive.core.diagnostics.OpOutcome.FAIL
+                    }
+                    diagTracker.finish(
+                        outcome = finalOutcome,
+                        successCount = currentJob.doneCount,
+                        failCount = currentJob.skippedCount,
+                        skipCount = currentJob.skippedCount,
+                        cancelDoneCount = currentJob.doneCount
+                    )
                     if (!currentJob.isComplete && !isCancelled()) {
                         runCatching { flushJournalNow() }
                     } else {
@@ -10318,6 +10451,7 @@ class DriveRepository @Inject constructor(
                 mutateJob(immediate = true) { it.copy(sameChatBatchedLocally = true) }
                 return true
             }
+            diagTracker.recordSameChatLocalUsed()
 
             val slotSavedChatId = savedMessagesChatId
             val groupedByChatAndVf = sameChatIndices.groupBy { idx ->
@@ -10991,6 +11125,7 @@ class DriveRepository @Inject constructor(
 
             for (windowIndices in copyOrMoveIndices.chunked(profile.window)) {
                 if (isCancelled() || !isSameAccount()) break
+                val windowStartMs = System.currentTimeMillis()
                 CrashLog.record("move stage=prefetch size=${windowIndices.size}")
                 val prefetchedWindow = prefetchMessages(windowIndices)
                 val batchCandidates = windowIndices.map { idx ->
@@ -10998,13 +11133,23 @@ class DriveRepository @Inject constructor(
                     val srcMsg = prefetchedWindow[item.sourceChatId to item.sourceMessageId]
                     val isProtected = chats[item.sourceChatId]?.hasProtectedContent == true
                     val albumId = srcMsg?.mediaAlbumId ?: item.mediaAlbumId
+                    val existingCap = srcMsg?.let { extractTdCaption(it) }.orEmpty()
                     val canBatch = if (srcMsg != null && item.sentAtMs == 0L && !isProtected) {
                         MoveCopyQueuePlanner.canFastBatchForwardCaption(
-                            existingCaption = extractTdCaption(srcMsg),
+                            existingCaption = existingCap,
                             fileName = item.fileName,
                             isEncrypted = item.isEncrypted
                         )
                     } else false
+                    val ineligReason = if (canBatch) null else when {
+                        srcMsg == null -> "missing_msg"
+                        item.sentAtMs > 0L -> "pending_resume"
+                        isProtected -> "protected"
+                        item.isEncrypted -> "encrypted"
+                        existingCap.length > 900 -> "caption_too_long"
+                        else -> "caption_mismatch"
+                    }
+                    diagTracker.recordEligibility(canBatch, ineligReason)
                     MoveCopyQueuePlanner.CrossChatBatchCandidate(
                         index = idx,
                         sourceChatId = item.sourceChatId,
@@ -11020,6 +11165,13 @@ class DriveRepository @Inject constructor(
                     candidates = batchCandidates,
                     maxBatchSize = adaptiveBatchCap
                 )
+                val hasBatchUnits = plannedUnits.any {
+                    it is MoveCopyQueuePlanner.CrossChatWorkUnit.BatchForward ||
+                        it is MoveCopyQueuePlanner.CrossChatWorkUnit.AlbumForward
+                }
+                if (hasBatchUnits) {
+                    diagTracker.recordBatchPlan(maxBatchSize = adaptiveBatchCap, totalWindows = 1, confirmParallelism = 4)
+                }
 
                 val singleWorkIndices = ArrayList<Int>(windowIndices.size)
                 plannedUnits.filterIsInstance<MoveCopyQueuePlanner.CrossChatWorkUnit.SingleItem>().forEach {
@@ -11043,6 +11195,7 @@ class DriveRepository @Inject constructor(
                     fwdOptions = fwdOptions
                 )
                 flushJournalNow()
+                diagTracker.recordWindowBarrierWait(System.currentTimeMillis() - windowStartMs)
             }
         }
 
@@ -11138,10 +11291,13 @@ class DriveRepository @Inject constructor(
                                 job.copy(items = nextItems)
                             }
                             if (classified.kind == MoveCopyErrorKind.FLOOD_WAIT && classified.retryAfterSec != null) {
+                                diagTracker.recordError("FLOOD_WAIT", fwdRes.code, rateLimitSec = classified.retryAfterSec)
+                                diagTracker.recordRetry(classified.retryAfterSec * 1000L)
                                 chatPacer.recordFloodWait(unitSourceChatId, currentJob.destChatId, classified.retryAfterSec, System.currentTimeMillis())
                                 recordMoveCopyFloodWait(slot, classified.retryAfterSec)
                                 batchFloodRetries++
                             } else if (classified.kind == MoveCopyErrorKind.PROTECTED_CONTENT || classified.kind == MoveCopyErrorKind.PERMISSION_DENIED) {
+                                diagTracker.recordError(classified.kind.name, fwdRes.code)
                                 for (idx in sortedIndices) {
                                     skipItemWithReason(idx, classified.kind, classified.userReason, immediate = false)
                                 }
@@ -11309,9 +11465,12 @@ class DriveRepository @Inject constructor(
             }
             val retrySec = failErr?.let { com.awd.teledrive.core.TdErrors.retryAfterSec(it.code, it.message) }
             if (retrySec != null) {
+                diagTracker.recordError("FLOOD_WAIT", failErr?.code ?: 429, rateLimitSec = retrySec)
                 sawFlood.set(true)
                 chatPacer.recordFloodWait(unitSourceChatId, currentJob.destChatId, retrySec, System.currentTimeMillis())
                 recordMoveCopyFloodWait(slot, retrySec)
+            } else if (timedOut) {
+                diagTracker.recordError("SEND_TIMEOUT", isTimeout = true)
             }
             return Triple(idx, null, timedOut)
         }
@@ -11335,6 +11494,7 @@ class DriveRepository @Inject constructor(
                 destIsChannel = destIsChannel,
                 resumed = currentJob.totalResumeCount > 0
             )
+            diagTracker.recordSingleWorkers(planned = workerCount, actual = minOf(workerCount, pendingSingleIndices.size))
             coroutineScope {
                 (0 until workerCount).map {
                     async {

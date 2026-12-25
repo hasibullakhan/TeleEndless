@@ -618,6 +618,48 @@ class TransferRepository @Inject constructor(
             }
         }
 
+        // Passive diagnostics observation (zero transfer engine change)
+        runCatching {
+            val outcome = when (status) {
+                Status.COMPLETED -> com.awd.teledrive.core.diagnostics.OpOutcome.OK
+                Status.CANCELLED -> com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL
+                else -> com.awd.teledrive.core.diagnostics.OpOutcome.FAIL
+            }
+            val opType = if (isDownload) {
+                com.awd.teledrive.core.diagnostics.OpType.DOWNLOAD
+            } else {
+                com.awd.teledrive.core.diagnostics.OpType.UPLOAD
+            }
+            val waitingCount = synchronized(queueLock) {
+                if (isDownload) downloadQueue.size else 0
+            }
+            val (heapUsed, heapMax) = com.awd.teledrive.core.diagnostics.OperationTracker.heapMbPair()
+            val nowMs = System.currentTimeMillis()
+            com.awd.teledrive.core.CrashLog.recordOperation(
+                com.awd.teledrive.core.diagnostics.OperationSummary(
+                    opId = com.awd.teledrive.core.diagnostics.OperationTracker.nextOpId(opType),
+                    type = opType,
+                    slotLabel = com.awd.teledrive.core.CrashLog.anonymizeSlot(accountDatabaseManager.activeSlotId.value),
+                    startWallMs = nowMs,
+                    endWallMs = nowMs,
+                    durationMs = 0L,
+                    outcome = outcome,
+                    sourceKind = if (isDownload) com.awd.teledrive.core.diagnostics.LocationKind.FOLDER else com.awd.teledrive.core.diagnostics.LocationKind.PHONE,
+                    destKind = if (isDownload) com.awd.teledrive.core.diagnostics.LocationKind.PHONE else com.awd.teledrive.core.diagnostics.LocationKind.FOLDER,
+                    itemCount = 1,
+                    successCount = if (outcome == com.awd.teledrive.core.diagnostics.OpOutcome.OK) 1 else 0,
+                    failCount = if (outcome == com.awd.teledrive.core.diagnostics.OpOutcome.FAIL) 1 else 0,
+                    queueWaitingAtStart = waitingCount,
+                    netAtStart = com.awd.teledrive.core.CrashLog.currentNetTransport(),
+                    meteredAtStart = com.awd.teledrive.core.CrashLog.currentNetMetered(),
+                    tdConnAtStart = com.awd.teledrive.core.CrashLog.currentTdConnection(),
+                    tdAuthAtStart = com.awd.teledrive.core.CrashLog.currentTdAuth(),
+                    heapUsedMb = heapUsed,
+                    heapMaxMb = heapMax
+                )
+            )
+        }
+
         // Only clear localPath in drive_items if it was a temporary encrypted or staging file
         if (status == Status.COMPLETED && !isDownload && uniqueId.isNotEmpty()) {
             if (localPath.contains("/enc_") || localPath.contains("/exact_")) {

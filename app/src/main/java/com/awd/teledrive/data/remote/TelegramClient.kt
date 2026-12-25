@@ -72,9 +72,17 @@ class TelegramClient @Inject constructor() {
      *   send on [scope] so critical auth/message-state updates are NEVER dropped.
      */
     private class Queued(val slot: String, val update: TdApi.Object, val active: Boolean)
+    private val fileDropCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val criticalSpillCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val emitMissCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
     private val fileUpdateInbox = Channel<Queued>(
         capacity = FILE_INBOX_CAPACITY,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        onUndeliveredElement = {
+            fileDropCounter.incrementAndGet()
+            publishChannelDiagnostics()
+        }
     )
     private val criticalInbox = Channel<Queued>(
         capacity = CRITICAL_INBOX_CAPACITY,
@@ -89,14 +97,29 @@ class TelegramClient @Inject constructor() {
         const val CRITICAL_INBOX_CAPACITY = 4096
     }
 
+    private fun publishChannelDiagnostics() {
+        CrashLog.recordTdChannelStats(
+            fileDropCount = fileDropCounter.get(),
+            criticalSpillCount = criticalSpillCounter.get(),
+            emitMissCount = emitMissCounter.get(),
+            fileInboxCapacity = FILE_INBOX_CAPACITY,
+            criticalInboxCapacity = CRITICAL_INBOX_CAPACITY
+        )
+    }
+
     init {
+        publishChannelDiagnostics()
         scope.launch {
             for (item in fileUpdateInbox) {
                 try {
                     val fileUpdate = item.update as? TdApi.UpdateFile ?: continue
                     _slotFileUpdates.tryEmit(item.slot to fileUpdate)
-                    _slotUpdates.tryEmit(SlotTdUpdate(item.slot, fileUpdate))
-                    if (item.active) _updates.tryEmit(fileUpdate)
+                    val slotOk = _slotUpdates.tryEmit(SlotTdUpdate(item.slot, fileUpdate))
+                    val activeOk = if (item.active) _updates.tryEmit(fileUpdate) else true
+                    if (!slotOk || !activeOk) {
+                        emitMissCounter.incrementAndGet()
+                        publishChannelDiagnostics()
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -123,6 +146,29 @@ class TelegramClient @Inject constructor() {
     }
 
     private fun enqueueIncomingUpdate(slot: String, update: TdApi.Object, active: Boolean) {
+        when (update) {
+            is TdApi.UpdateConnectionState -> {
+                val stateEnum = when (update.state) {
+                    is TdApi.ConnectionStateWaitingForNetwork -> com.awd.teledrive.core.diagnostics.TdConnectionEnum.WAITING_FOR_NETWORK
+                    is TdApi.ConnectionStateConnectingToProxy -> com.awd.teledrive.core.diagnostics.TdConnectionEnum.CONNECTING_TO_PROXY
+                    is TdApi.ConnectionStateConnecting -> com.awd.teledrive.core.diagnostics.TdConnectionEnum.CONNECTING
+                    is TdApi.ConnectionStateUpdating -> com.awd.teledrive.core.diagnostics.TdConnectionEnum.UPDATING
+                    is TdApi.ConnectionStateReady -> com.awd.teledrive.core.diagnostics.TdConnectionEnum.READY
+                    else -> com.awd.teledrive.core.diagnostics.TdConnectionEnum.UNKNOWN
+                }
+                CrashLog.recordConnectionState(slot, stateEnum)
+            }
+            is TdApi.UpdateAuthorizationState -> {
+                val authEnum = when (update.authorizationState) {
+                    is TdApi.AuthorizationStateReady -> com.awd.teledrive.core.diagnostics.TdAuthEnum.READY
+                    is TdApi.AuthorizationStateLoggingOut -> com.awd.teledrive.core.diagnostics.TdAuthEnum.LOGGING_OUT
+                    is TdApi.AuthorizationStateClosing -> com.awd.teledrive.core.diagnostics.TdAuthEnum.CLOSING
+                    is TdApi.AuthorizationStateClosed -> com.awd.teledrive.core.diagnostics.TdAuthEnum.CLOSED
+                    else -> com.awd.teledrive.core.diagnostics.TdAuthEnum.WAITING
+                }
+                CrashLog.recordAuthState(slot, authEnum)
+            }
+        }
         val queued = Queued(slot, update, active)
         if (update is TdApi.UpdateFile) {
             fileUpdateInbox.trySend(queued)
@@ -130,6 +176,8 @@ class TelegramClient @Inject constructor() {
             val sent = criticalInbox.trySend(queued)
             if (sent.isFailure && !sent.isClosed) {
                 // Bounded channel momentarily saturated: never drop critical auth/message-state updates.
+                criticalSpillCounter.incrementAndGet()
+                publishChannelDiagnostics()
                 scope.launch { criticalInbox.send(queued) }
             }
         }
@@ -196,6 +244,7 @@ class TelegramClient @Inject constructor() {
     fun switchSlot(slotId: String) {
         val cleanSlot = slotId.ifBlank { "default" }
         _activeSlotId.value = cleanSlot
+        CrashLog.record("slot_switch to=${CrashLog.anonymizeSlot(cleanSlot)}")
         getOrCreateClient(cleanSlot)
     }
 

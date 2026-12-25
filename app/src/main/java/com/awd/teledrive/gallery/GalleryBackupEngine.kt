@@ -191,6 +191,14 @@ class GalleryBackupEngine @Inject constructor(
             mutex.lock()
         }
         var result = GalleryStopReason.NONE
+        val opTracker = com.awd.teledrive.core.diagnostics.OperationTracker(
+            type = com.awd.teledrive.core.diagnostics.OpType.BACKUP,
+            rawSlot = s,
+            sourceKind = com.awd.teledrive.core.diagnostics.LocationKind.GALLERY,
+            destKind = com.awd.teledrive.core.diagnostics.LocationKind.CHANNEL,
+            context = context
+        )
+        var caughtErrorClass = ""
         try {
             _state.update { GalleryEngineState(slot = s, running = true, phase = GalleryPhase.CONNECTING, lastRunAt = it.lastRunAt) }
             var notified = false
@@ -205,12 +213,33 @@ class GalleryBackupEngine @Inject constructor(
                 result = pass(s, notifyOnce)
             } while (result == GalleryStopReason.NONE && rerun[s]?.getAndSet(false) == true)
         } catch (e: CancellationException) {
+            opTracker.finish(
+                outcome = com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL,
+                cancelStage = _state.value.phase.name.lowercase()
+            )
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Backup pass failed: ${e.javaClass.simpleName}")
+            caughtErrorClass = e.javaClass.simpleName
+            com.awd.teledrive.core.CrashLog.recordNonFatal("gallery_backup_pass", e, s)
             noteError("error:${e.javaClass.simpleName}" + (e.message?.let { ": " + it.take(80) } ?: ""))
             result = GalleryStopReason.ERROR
         } finally {
+            val snap = _state.value
+            val outcome = when {
+                result == GalleryStopReason.ERROR -> com.awd.teledrive.core.diagnostics.OpOutcome.FAIL
+                result == GalleryStopReason.PAUSED -> com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL
+                snap.failedThisRun > 0 -> com.awd.teledrive.core.diagnostics.OpOutcome.PARTIAL
+                else -> com.awd.teledrive.core.diagnostics.OpOutcome.OK
+            }
+            opTracker.finish(
+                outcome = outcome,
+                items = snap.doneThisRun + snap.failedThisRun,
+                successCount = snap.doneThisRun,
+                failCount = snap.failedThisRun,
+                errorClass = caughtErrorClass.ifBlank { if (result != GalleryStopReason.NONE) result.name else "" },
+                failStage = if (outcome == com.awd.teledrive.core.diagnostics.OpOutcome.FAIL) snap.phase.name.lowercase() else ""
+            )
             _state.update {
                 it.copy(slot = s, running = false, phase = GalleryPhase.IDLE, scanning = false, currentName = null, currentProgress = 0f,
                     currentBytes = 0L, currentSize = 0L, speedBps = 0L, lastRunAt = System.currentTimeMillis())

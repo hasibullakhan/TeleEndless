@@ -734,4 +734,40 @@
 
     <!-- Cross-chat Move/Copy crash-loop protection (3.17.4-beta) -->
     <string name="bg_op_stopped_crash_loop">বারবার বন্ধ হয়ে যাওয়ায় আগের Move/Copy নিরাপদে থামানো হয়েছে। ইতিমধ্যে যাওয়া ফাইল এবং বাকি মূল ফাইল সব নিরাপদ আছে।</string>
+
+    <!-- Diagnostics Black Box (3.18.0-beta.4) -->
+    <string name="diag_title">ডায়াগনস্টিকস লগ</string>
+    <string name="diag_subtitle_honest">শুধু ফোনেই থাকে (সর্বোচ্চ ৫ MB)। কখনো অটো-আপলোড হয় না; আপনি চাপলেই সেভ বা শেয়ার হবে।</string>
+    <string name="diag_download_btn">ডায়াগনস্টিকস ডাউনলোড</string>
+    <string name="diag_share_btn">শেয়ার</string>
+    <string name="diag_preview_title">ডায়াগনস্টিকস এক্সপোর্ট প্রিভিউ</string>
+    <string name="diag_preview_loading">ডায়াগনস্টিকস সারাংশ তৈরি হচ্ছে…</string>
+    <string name="diag_scope_label">এক্সপোর্ট পরিসর</string>
+    <string name="diag_scope_standard">স্ট্যান্ডার্ড (১৪ দিন)</string>
+    <string name="diag_scope_full">সম্পূর্ণ (৩০ দিন পর্যন্ত)</string>
+    <string name="diag_fn_label">ফাইল ও ফোল্ডারের নাম</string>
+    <string name="diag_fn_excluded">বাদ থাকবে (ডিফল্ট)</string>
+    <string name="diag_fn_hashed">হ্যাশড (১০-অক্ষর HMAC)</string>
+    <string name="diag_file_label">ফাইলের নাম</string>
+    <string name="diag_range_label">বিস্তারিত লগ</string>
+    <string name="diag_crash_range_label">ক্র্যাশ ও এক্সিট</string>
+    <string name="diag_size_label">আনুমানিক সাইজ</string>
+    <string name="diag_storage_label">লোকাল ব্ল্যাক বক্স</string>
+    <string name="diag_counts_summary">অপারেশন: %1$d · ইভেন্ট: %2$d · ক্র্যাশ: %3$d · এক্সিট: %4$d · দিন: %5$d</string>
+    <string name="diag_corrupt_notice">নোট: %1$dটি অপাঠ্য সেগমেন্ট নিরাপদে বাদ দেওয়া হয়েছে।</string>
+    <string name="diag_privacy_title">প্রাইভেসি নিশ্চয়তা</string>
+    <string name="diag_saf_notice">Android 7–9-এ Save চাপলে ফাইল পিকার খুলবে যাতে আপনি .txt ফাইলটি সেভ করার জায়গা বেছে নিতে পারেন।</string>
+    <string name="diag_save_to_downloads">Downloads-এ সেভ করুন</string>
+    <string name="diag_share_action">শেয়ার</string>
+    <string name="diag_open_action">খুলুন</string>
+    <string name="diag_clear_btn">লোকাল ডায়াগনস্টিকস মুছুন</string>
+    <string name="diag_clear_confirm_title">লোকাল ডায়াগনস্টিকস মুছবেন?</string>
+    <string name="diag_clear_confirm_message">এতে আপনার ফোনে জমে থাকা ক্র্যাশ, এক্সিট, অপারেশন টাইমলাইন ও সারাংশ স্থায়ীভাবে মুছে যাবে। আপনার ক্লাউড ফাইলের কোনো ক্ষতি হবে না।</string>
+    <string name="diag_clear_confirm_ok">মুছুন</string>
+    <string name="diag_cleared_toast">লোকাল ডায়াগনস্টিকস মুছে ফেলা হয়েছে</string>
+    <string name="diag_saved_downloads">%1$s-এ সেভ হয়েছে</string>
+    <string name="diag_saved_saf">বেছে নেওয়া জায়গায় ডায়াগনস্টিকস সেভ হয়েছে</string>
+    <string name="diag_save_failed">Downloads-এ সেভ করা যায়নি (%1$s)। এর বদলে Share ব্যবহার করুন।</string>
+    <string name="diag_share_failed">ডায়াগনস্টিকস ফাইল শেয়ার করা যায়নি</string>
+    <string name="diag_open_failed">ফাইলটি খোলার জন্য কোনো টেক্সট ভিউয়ার অ্যাপ পাওয়া যায়নি</string>
 </resources>

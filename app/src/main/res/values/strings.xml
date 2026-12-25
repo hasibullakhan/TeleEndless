@@ -737,4 +737,40 @@
 
     <!-- Cross-chat Move/Copy crash-loop protection (3.17.4-beta) -->
     <string name="bg_op_stopped_crash_loop">A previous Move/Copy stopped after repeated interruptions. Files already moved and remaining originals are safe.</string>
+
+    <!-- Diagnostics Black Box (3.18.0-beta.4) -->
+    <string name="diag_title">Diagnostics log</string>
+    <string name="diag_subtitle_honest">Local-only log (max 5 MB). Never auto-uploaded; saved or shared only when you tap.</string>
+    <string name="diag_download_btn">Download diagnostics</string>
+    <string name="diag_share_btn">Share diagnostics</string>
+    <string name="diag_preview_title">Diagnostics export preview</string>
+    <string name="diag_preview_loading">Preparing diagnostics summary…</string>
+    <string name="diag_scope_label">Export range</string>
+    <string name="diag_scope_standard">Standard (14 days)</string>
+    <string name="diag_scope_full">Full (up to 30 days)</string>
+    <string name="diag_fn_label">File &amp; folder names</string>
+    <string name="diag_fn_excluded">Excluded (default)</string>
+    <string name="diag_fn_hashed">Hashed (10-char HMAC)</string>
+    <string name="diag_file_label">File name</string>
+    <string name="diag_range_label">Detailed logs</string>
+    <string name="diag_crash_range_label">Crashes &amp; exits</string>
+    <string name="diag_size_label">Estimated size</string>
+    <string name="diag_storage_label">Local black box</string>
+    <string name="diag_counts_summary">Ops: %1$d · Events: %2$d · Crashes: %3$d · Exits: %4$d · Days: %5$d</string>
+    <string name="diag_corrupt_notice">Note: %1$d unreadable segment(s) skipped safely.</string>
+    <string name="diag_privacy_title">Privacy guarantee</string>
+    <string name="diag_saf_notice">On Android 7–9, tapping Save opens your device file picker to choose where to save the .txt file.</string>
+    <string name="diag_save_to_downloads">Save to Downloads</string>
+    <string name="diag_share_action">Share</string>
+    <string name="diag_open_action">Open</string>
+    <string name="diag_clear_btn">Clear local diagnostics</string>
+    <string name="diag_clear_confirm_title">Clear local diagnostics?</string>
+    <string name="diag_clear_confirm_message">This permanently deletes locally stored crashes, exits, operation timelines, and summaries from this device. Your cloud files are not affected.</string>
+    <string name="diag_clear_confirm_ok">Clear</string>
+    <string name="diag_cleared_toast">Local diagnostics cleared</string>
+    <string name="diag_saved_downloads">Saved to %1$s</string>
+    <string name="diag_saved_saf">Diagnostics saved to chosen location</string>
+    <string name="diag_save_failed">Could not save to Downloads (%1$s). Tap Share to save or send it instead.</string>
+    <string name="diag_share_failed">Could not share diagnostics file</string>
+    <string name="diag_open_failed">No text viewer app found to open the file</string>
 </resources>

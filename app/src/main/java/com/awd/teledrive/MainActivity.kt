@@ -489,6 +489,11 @@ class MainActivity : AppCompatActivity() {
             runCatching { cacheJanitor.start() }
         }
         window.decorView.post {
+            val startMs = TeleDriveApplication.appStartElapsedMs
+            if (startMs > 0L) {
+                val firstFrameMs = (android.os.SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                com.awd.teledrive.core.CrashLog.recordColdStartFirstFrame(firstFrameMs)
+            }
             checkAndRequestNotificationPermissionOnly()
         }
 
@@ -497,12 +502,14 @@ class MainActivity : AppCompatActivity() {
                 when (event) {
                     // App lock: re-lock after background delay using monotonic elapsedRealtime (see SecurityViewModel).
                     Lifecycle.Event.ON_START -> {
+                        com.awd.teledrive.core.CrashLog.recordForegroundChange(true)
                         securityViewModel.onAppStarted(); vaultSession.onAppStarted()
                         try { cacheJanitor.setAppInForeground(true) } catch (_: Exception) {}
                         // A big upload that paused (app was in the background or closed) continues now.
                         try { driveRepository.resumeSplitUploads() } catch (_: Exception) {}
                     }
                     Lifecycle.Event.ON_STOP -> {
+                        com.awd.teledrive.core.CrashLog.recordForegroundChange(false)
                         securityViewModel.onAppStopped(); vaultSession.onAppStopped()
                         try { cacheJanitor.setAppInForeground(false) } catch (_: Exception) {}
                     }
@@ -570,6 +577,7 @@ class MainActivity : AppCompatActivity() {
                         val currentEntry by navController.currentBackStackEntryAsState()
                         LaunchedEffect(currentEntry) {
                             if (currentEntry == null) return@LaunchedEffect
+                            com.awd.teledrive.core.CrashLog.recordScreenTransition(currentEntry?.destination?.route)
                             val vaultInStack = try {
                                 navController.getBackStackEntry(com.awd.teledrive.ui.navigation.Screen.Vault.route)
                                 true

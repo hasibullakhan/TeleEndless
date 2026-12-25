@@ -98,7 +98,7 @@ class FeedbackRepository @Inject constructor(
 
             val code = post("$BASE_URL/rest/v1/feedback", "application/json", body, prefer = "return=minimal")
             if (code in 200..299) {
-                if (crash != null) com.awd.teledrive.core.CrashLog.clear(context)
+                if (crash != null) com.awd.teledrive.core.CrashLog.markFeedbackSent(context)
                 Result.Sent
             } else Result.Failed("Server answered $code")
         } catch (e: Exception) {

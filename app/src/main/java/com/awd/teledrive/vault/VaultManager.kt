@@ -500,10 +500,25 @@ class VaultManager @Inject constructor(
 
     suspend fun unlockWithPassword(password: String): UnlockResult = withContext(Dispatchers.Default) {
         val slot = slot()
+        val tracker = com.awd.teledrive.core.diagnostics.OperationTracker(
+            type = com.awd.teledrive.core.diagnostics.OpType.VAULT_UNLOCK,
+            rawSlot = slot,
+            sourceKind = com.awd.teledrive.core.diagnostics.LocationKind.VAULT,
+            destKind = com.awd.teledrive.core.diagnostics.LocationKind.VAULT
+        )
         val wait = store.remainingLockoutMs(slot)
-        if (wait > 0) return@withContext UnlockResult.LockedOut(wait)
-        val bytes = store.readBlob(slot) ?: return@withContext UnlockResult.Failed
-        val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) { return@withContext UnlockResult.Failed }
+        if (wait > 0) {
+            tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "locked_out")
+            return@withContext UnlockResult.LockedOut(wait)
+        }
+        val bytes = store.readBlob(slot) ?: run {
+            tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "missing_blob")
+            return@withContext UnlockResult.Failed
+        }
+        val blob = try { KeyBlob.parse(bytes) } catch (_: Exception) {
+            tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "blob_parse")
+            return@withContext UnlockResult.Failed
+        }
         var key = blob.unlockWithPassword(password, VaultKdf)
         if (key == null) {
             // The password may have been changed on another phone: look at the key file in the cloud once.
@@ -513,9 +528,16 @@ class VaultManager @Inject constructor(
                 if (key != null) store.writeBlob(slot, newer.toBytes())
             }
         }
-        if (key == null) return@withContext wrong(slot)
+        if (key == null) {
+            tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.FAIL, errorClass = "wrong_secret")
+            return@withContext wrong(slot)
+        }
         store.resetFailures(slot)
-        if (!completeUnlock(key)) return@withContext UnlockResult.Failed
+        if (!completeUnlock(key)) {
+            tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL, cancelStage = "screen_closed")
+            return@withContext UnlockResult.Failed
+        }
+        tracker.finish(com.awd.teledrive.core.diagnostics.OpOutcome.OK, items = 1, successCount = 1)
         UnlockResult.Success
     }
 
@@ -598,10 +620,14 @@ class VaultManager @Inject constructor(
     }
 
     fun lock() {
+        val wasUnlocked = _state.value is VaultState.Unlocked
         cancelPreparingUploads()
         session.lock()
         _entries.value = emptyList()
-        if (_state.value is VaultState.Unlocked) _state.value = VaultState.Locked
+        if (wasUnlocked) {
+            _state.value = VaultState.Locked
+            com.awd.teledrive.core.CrashLog.record("vault_lock slot=${com.awd.teledrive.core.CrashLog.anonymizeSlot(slot())}")
+        }
     }
 
     // ---- password and recovery code ----------------------------------------------------------------
@@ -1489,7 +1515,21 @@ class VaultManager @Inject constructor(
         _entries.update { list -> list.map { updates[it.id]?.second ?: it } }
         persistIndex()
 
-        executeResilientCaptionBatch(slot, chat, keys, updates)
+        val tracker = com.awd.teledrive.core.diagnostics.OperationTracker(
+            type = com.awd.teledrive.core.diagnostics.OpType.VAULT_RESTORE,
+            rawSlot = slot,
+            sourceKind = com.awd.teledrive.core.diagnostics.LocationKind.TRASH,
+            destKind = com.awd.teledrive.core.diagnostics.LocationKind.VAULT,
+            itemCount = items.size
+        )
+        val ok = executeResilientCaptionBatch(slot, chat, keys, updates)
+        tracker.finish(
+            outcome = if (ok) com.awd.teledrive.core.diagnostics.OpOutcome.OK else com.awd.teledrive.core.diagnostics.OpOutcome.FAIL,
+            items = items.size,
+            successCount = if (ok) items.size else 0,
+            failCount = if (ok) 0 else items.size
+        )
+        ok
     }
 
     /** Deletes for good: the Telegram messages of the items (and everything inside folders) are removed. */

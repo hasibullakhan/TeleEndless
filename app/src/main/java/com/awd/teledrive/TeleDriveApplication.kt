@@ -12,12 +12,30 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 
 @HiltAndroidApp
 class TeleDriveApplication : Application(), ImageLoaderFactory {
+    companion object {
+        @Volatile
+        var appStartElapsedMs: Long = 0L
+            private set
+    }
+
     @javax.inject.Inject
     lateinit var secureSettings: com.awd.teledrive.data.secure.SecureSettings
 
     override fun onCreate() {
+        appStartElapsedMs = android.os.SystemClock.elapsedRealtime()
         super.onCreate()
         com.awd.teledrive.core.CrashLog.install(this)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        com.awd.teledrive.core.CrashLog.recordMemoryTrim(level)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        com.awd.teledrive.core.CrashLog.recordMemoryTrim(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
     }
 
     /**

@@ -57,7 +57,9 @@ import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -77,12 +79,14 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
@@ -93,6 +97,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
 import com.awd.teledrive.R
 import com.awd.teledrive.core.DeviceLock
 import com.awd.teledrive.data.repository.SettingsRepository
@@ -260,6 +265,176 @@ fun SettingsScreen(
         userProfile = userProfile
     )
 
+    val diagCoroutineScope = rememberCoroutineScope()
+    var showDiagnosticsSheet by remember { mutableStateOf(false) }
+    var diagScope by remember { mutableStateOf(com.awd.teledrive.core.diagnostics.ExportScope.STANDARD_14D) }
+    var diagFilenameMode by remember { mutableStateOf(com.awd.teledrive.core.diagnostics.FilenameMode.EXCLUDED) }
+    var diagPreview by remember { mutableStateOf<com.awd.teledrive.core.diagnostics.DiagnosticsPreviewInfo?>(null) }
+    var diagBusy by remember { mutableStateOf(false) }
+    var pendingSafContent by remember { mutableStateOf<String?>(null) }
+    var lastSavedDiagInfo by remember { mutableStateOf<Pair<String, android.net.Uri?>?>(null) }
+
+    LaunchedEffect(showDiagnosticsSheet, diagScope, diagFilenameMode) {
+        if (!showDiagnosticsSheet) return@LaunchedEffect
+        diagPreview = null
+        diagPreview = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            viewModel.buildDiagnosticsPreview(diagScope, diagFilenameMode)
+        }
+    }
+
+    fun launchShareFile(scopeToShare: com.awd.teledrive.core.diagnostics.ExportScope, fnMode: com.awd.teledrive.core.diagnostics.FilenameMode) {
+        diagCoroutineScope.launch {
+            diagBusy = true
+            try {
+                val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    viewModel.exportDiagnosticsFile(scopeToShare, fnMode)
+                }
+                val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, "TeleEndless Diagnostics v${uiState.versionName}")
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                showDiagnosticsSheet = false
+                context.startActivity(android.content.Intent.createChooser(share, context.getString(R.string.diag_share_btn)))
+            } catch (_: Throwable) {
+                Toast.makeText(context, context.getString(R.string.diag_share_failed), Toast.LENGTH_LONG).show()
+            } finally {
+                diagBusy = false
+            }
+        }
+    }
+
+    fun openSavedUri(uri: android.net.Uri?) {
+        if (uri == null) return
+        runCatching {
+            val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "text/plain")
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(android.content.Intent.createChooser(viewIntent, context.getString(R.string.diag_open_action)))
+        }.onFailure {
+            Toast.makeText(context, context.getString(R.string.diag_open_failed), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun shareSavedUriOrRebuild(uri: android.net.Uri?) {
+        if (uri != null) {
+            val ok = runCatching {
+                val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, "TeleEndless Diagnostics v${uiState.versionName}")
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(android.content.Intent.createChooser(share, context.getString(R.string.diag_share_action)))
+            }.isSuccess
+            if (ok) return
+        }
+        launchShareFile(diagScope, diagFilenameMode)
+    }
+
+    val safDiagnosticsLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val content = pendingSafContent
+        pendingSafContent = null
+        if (uri == null || content == null) return@rememberLauncherForActivityResult
+        diagCoroutineScope.launch {
+            diagBusy = true
+            try {
+                val writeRes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    viewModel.writeDiagnosticsToSafUri(uri, content)
+                }
+                writeRes.fold(
+                    onSuccess = {
+                        showDiagnosticsSheet = false
+                        val msg = context.getString(R.string.diag_saved_saf)
+                        lastSavedDiagInfo = msg to uri
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    },
+                    onFailure = { err ->
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.diag_save_failed, err.message ?: "IO error"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                )
+            } finally {
+                diagBusy = false
+            }
+        }
+    }
+
+    if (showDiagnosticsSheet) {
+        DiagnosticsPreviewSheet(
+            preview = diagPreview,
+            scope = diagScope,
+            filenameMode = diagFilenameMode,
+            busy = diagBusy,
+            onScopeChange = { diagScope = it },
+            onFilenameModeChange = { diagFilenameMode = it },
+            onSaveToDownloads = {
+                diagCoroutineScope.launch {
+                    diagBusy = true
+                    try {
+                        val (saveResult, content) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            viewModel.saveDiagnosticsToDownloads(diagScope, diagFilenameMode)
+                        }
+                        when (saveResult) {
+                            is com.awd.teledrive.core.diagnostics.DiagnosticsSaveResult.SavedMediaStore -> {
+                                showDiagnosticsSheet = false
+                                val msg = context.getString(R.string.diag_saved_downloads, saveResult.relativePath)
+                                lastSavedDiagInfo = msg to android.net.Uri.parse(saveResult.uriString)
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                            is com.awd.teledrive.core.diagnostics.DiagnosticsSaveResult.RequiresSafPicker -> {
+                                pendingSafContent = content
+                                safDiagnosticsLauncher.launch(saveResult.suggestedName)
+                            }
+                            is com.awd.teledrive.core.diagnostics.DiagnosticsSaveResult.Failed -> {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.diag_save_failed, saveResult.reason),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.diag_save_failed, t.message ?: t.javaClass.simpleName),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } finally {
+                        diagBusy = false
+                    }
+                }
+            },
+            onShare = { launchShareFile(diagScope, diagFilenameMode) },
+            onClearDiagnostics = {
+                diagCoroutineScope.launch {
+                    diagBusy = true
+                    try {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            viewModel.clearDiagnostics()
+                        }
+                        lastSavedDiagInfo = null
+                        Toast.makeText(context, context.getString(R.string.diag_cleared_toast), Toast.LENGTH_SHORT).show()
+                        diagPreview = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            viewModel.buildDiagnosticsPreview(diagScope, diagFilenameMode)
+                        }
+                    } finally {
+                        diagBusy = false
+                    }
+                }
+            },
+            onDismiss = { if (!diagBusy) showDiagnosticsSheet = false }
+        )
+    }
+
     val restore by viewModel.driveRepository.restoreStatus.collectAsState()
     val verified by viewModel.driveRepository.lastVerifiedAtMs.collectAsState()
     val detail by viewModel.driveRepository.driveStateDetail.collectAsState()
@@ -282,21 +457,18 @@ fun SettingsScreen(
                 (context as? android.app.Activity)?.finish()
             }
         },
-        onExportDiagnostics = {
-            runCatching {
-                val file = viewModel.exportDiagnosticsFile()
-                val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
-                val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                    putExtra(android.content.Intent.EXTRA_SUBJECT, "TeleEndless Diagnostics v${uiState.versionName}")
-                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                context.startActivity(android.content.Intent.createChooser(share, "Export diagnostics"))
-            }.onFailure {
-                Toast.makeText(context, "Could not export diagnostics", Toast.LENGTH_SHORT).show()
-            }
+        onOpenDiagnosticsPreview = {
+            com.awd.teledrive.core.CrashLog.recordUserAction("open_diagnostics_preview")
+            showDiagnosticsSheet = true
         },
+        onShareDiagnosticsDirect = {
+            com.awd.teledrive.core.CrashLog.recordUserAction("share_diagnostics_direct")
+            showDiagnosticsSheet = true
+        },
+        savedDiagnosticsMessage = lastSavedDiagInfo?.first,
+        onOpenSavedDiagnostics = { openSavedUri(lastSavedDiagInfo?.second) },
+        onShareSavedDiagnostics = { shareSavedUriOrRebuild(lastSavedDiagInfo?.second) },
+        onDismissSavedDiagnostics = { lastSavedDiagInfo = null },
         onNavigateToCacheDetails = onNavigateToCacheDetails,
         onNavigateToCloudAnalysis = onNavigateToCloudAnalysis,
         onNavigateToAbout = onNavigateToAbout,
@@ -330,7 +502,12 @@ fun SettingsContent(
     onNavigateToGalleryBackup: () -> Unit = {},
     onBack: () -> Unit,
     onLogout: () -> Unit,
-    onExportDiagnostics: () -> Unit = {},
+    onOpenDiagnosticsPreview: () -> Unit = {},
+    onShareDiagnosticsDirect: () -> Unit = {},
+    savedDiagnosticsMessage: String? = null,
+    onOpenSavedDiagnostics: () -> Unit = {},
+    onShareSavedDiagnostics: () -> Unit = {},
+    onDismissSavedDiagnostics: () -> Unit = {},
     onNavigateToCacheDetails: () -> Unit,
     onNavigateToCloudAnalysis: () -> Unit,
     onNavigateToAbout: () -> Unit,
@@ -846,13 +1023,107 @@ fun SettingsContent(
                     accent = SettingsAccent.Pink,
                     onClick = onNavigateToFeedback
                 )
-                SettingsClickableRow(
-                    icon = Icons.Default.Share,
-                    title = "Export diagnostics",
-                    subtitle = "Save or share full crash & exit log (no private names)",
-                    accent = SettingsAccent.Teal,
-                    onClick = onExportDiagnostics
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.diag_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(R.string.diag_subtitle_honest),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onOpenDiagnosticsPreview,
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_download_diagnostics_button")
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.diag_download_btn), maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onShareDiagnosticsDirect,
+                            modifier = Modifier
+                                .weight(0.9f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_share_diagnostics_button")
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.diag_share_action), maxLines = 1)
+                        }
+                    }
+                    if (!savedDiagnosticsMessage.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = savedDiagnosticsMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = onOpenSavedDiagnostics,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_open_saved_diagnostics_button")
+                                    ) {
+                                        Text(stringResource(R.string.diag_open_action))
+                                    }
+                                    TextButton(
+                                        onClick = onShareSavedDiagnostics,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_share_saved_diagnostics_button")
+                                    ) {
+                                        Text(stringResource(R.string.diag_share_action))
+                                    }
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    TextButton(
+                                        onClick = onDismissSavedDiagnostics,
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Text(stringResource(R.string.close))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 SettingsClickableRow(
                     icon = Icons.Default.Info,
                     title = stringResource(R.string.about_app),

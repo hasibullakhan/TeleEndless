@@ -1,63 +1,67 @@
 package com.awd.teledrive.core
 
-import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
-import android.os.Build
+import android.net.Uri
+import com.awd.teledrive.core.diagnostics.DeviceLiveSnapshot
+import com.awd.teledrive.core.diagnostics.DiagnosticsExportBuilder
+import com.awd.teledrive.core.diagnostics.DiagnosticsPreviewInfo
+import com.awd.teledrive.core.diagnostics.DiagnosticsRedactor
+import com.awd.teledrive.core.diagnostics.DiagnosticsSaveResult
+import com.awd.teledrive.core.diagnostics.DiagnosticsSaver
+import com.awd.teledrive.core.diagnostics.DiagnosticsStore
+import com.awd.teledrive.core.diagnostics.ExportScope
+import com.awd.teledrive.core.diagnostics.FilenameMode
+import com.awd.teledrive.core.diagnostics.LocationKind
+import com.awd.teledrive.core.diagnostics.NetworkTransportEnum
+import com.awd.teledrive.core.diagnostics.OpOutcome
+import com.awd.teledrive.core.diagnostics.OpType
+import com.awd.teledrive.core.diagnostics.OperationSummary
+import com.awd.teledrive.core.diagnostics.OperationTracker
+import com.awd.teledrive.core.diagnostics.TdAuthEnum
+import com.awd.teledrive.core.diagnostics.TdConnectionEnum
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
 
 /**
- * Private, bounded diagnostics with full ApplicationExitInfo capture, TDLib callback error capture,
- * and a sanitized ~64-event breadcrumb ring (zero filenames, captions, chat titles, or phone numbers).
- * Included in feedback (trimmed to server budget) or exported untruncated on explicit user request.
+ * Facade for TeleEndless's local-first, bounded (<=5 MB) Diagnostics Black Box.
+ *
+ * Preserves full backward compatibility with Slice 1 durable delete stages (`delete_stage.txt`),
+ * `formatExitReason`, `sanitizeBreadcrumb`, `read`, `buildFullDiagnostics`, and `exportDiagnosticsFile`,
+ * while backing everything with tiered retention, privacy redaction, operation ledgering,
+ * daily aggregates, session summaries, and API-aware Downloads/Share exports.
  */
 object CrashLog {
-    private const val MAX_CHARS = 48_000
-    private const val MAX_BREADCRUMBS = 64
     private const val MAX_DELETE_STAGES = 16
-    private const val MAX_EXIT_TRACE_BYTES = 8 * 1024
-    private const val FLUSH_DEBOUNCE_MS = 1_200L
-    private const val FILE = "last_crash.txt"
-    private const val TD_FILE = "last_td_error.txt"
-    private const val EXIT_TRACE_FILE = "last_exit_trace.txt"
     private const val DELETE_STAGE_FILE = "delete_stage.txt"
-    private const val TRAIL = "events.txt"
 
-    private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
-    private val events = ArrayDeque<String>(MAX_BREADCRUMBS)
     private val deleteStageLock = Any()
     private val deleteStages = ArrayDeque<String>(MAX_DELETE_STAGES)
-    private var flushScheduled = false
-    private var directory: File? = null
-    @Volatile private var lastExitSummary: String = ""
+    private val deleteStageWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "teledrive-del-stage").apply { isDaemon = true }
+    }
 
-    private val phonePattern = Regex("\\+?\\d[\\d\\s\\-()]{6,}\\d")
-    private val pathPattern = Regex("(/[A-Za-z0-9._\\- ]+){2,}")
-    private val sensitiveFieldPattern = Regex(
-        """\b(name|file|filename|caption|title|chatTitle|phone|user|username|path)=([^,\s;]+|"[^"]*")""",
-        RegexOption.IGNORE_CASE
-    )
-    private val quotedStringPattern = Regex(""""[^"]{1,160}"""")
+    @Volatile
+    private var store: DiagnosticsStore? = null
+
+    @Volatile
+    private var rootDirectory: File? = null
+
+    // Tracks passive delete start timestamps for bridging Slice 1 durable delete stages into the op ledger
+    @Volatile
+    private var deleteBridgeStartMs: Long = 0L
+
+    private val stageTokenRegex = Regex("""\bstage=([A-Za-z0-9_]+)""")
+    private val reqTokenRegex = Regex("""\breq=(\d+)""")
+    private val okTokenRegex = Regex("""\bok=(\d+)""")
+    private val failTokenRegex = Regex("""\bfail=(\d+)""")
 
     /**
-     * Strips any accidental PII (file paths, phone numbers, quoted names, name/caption/title fields)
+     * Strips accidental PII (file paths, phone numbers, quoted names, tokens, sensitive fields)
      * so breadcrumbs contain only structural stages, counts, sizes, error codes, and heap telemetry.
      */
-    fun sanitizeBreadcrumb(raw: String): String {
-        val cleaned = raw
-            .replace('\n', ' ')
-            .replace('\r', ' ')
-            .replace(sensitiveFieldPattern) { m -> "${m.groupValues[1]}=<redacted>" }
-            .replace(quotedStringPattern, "\"<redacted>\"")
-            .replace(pathPattern, "<path>")
-            .replace(phonePattern, "<phone>")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        return cleaned.take(240)
-    }
+    fun sanitizeBreadcrumb(raw: String): String = DiagnosticsRedactor.sanitizeLine(raw, 240)
 
     fun formatExitReason(reason: Int): String = when (reason) {
         ApplicationExitInfo.REASON_ANR -> "ANR"
@@ -100,65 +104,16 @@ object CrashLog {
     fun install(context: Context) {
         val app = context.applicationContext
         val dir = File(app.noBackupFilesDir, "crash_log")
-        synchronized(this) {
-            directory = dir
+        val diagStore = synchronized(this) {
+            rootDirectory = dir
+            store ?: DiagnosticsStore(rootDir = dir).also { store = it }
         }
-        worker.execute {
-            runCatching {
-                dir.mkdirs()
-                val previous = File(dir, TRAIL).takeIf { it.isFile }?.readLines().orEmpty()
-                val exitSummary = if (Build.VERSION.SDK_INT >= 30) {
-                    val manager = app.getSystemService(ActivityManager::class.java)
-                    val exit = manager?.getHistoricalProcessExitReasons(app.packageName, 0, 10)
-                        ?.firstOrNull { it.processName == app.packageName }
-                    if (exit != null) {
-                        val traceHead = runCatching {
-                            exit.traceInputStream?.use { stream ->
-                                val buf = ByteArray(MAX_EXIT_TRACE_BYTES)
-                                val read = stream.read(buf)
-                                if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
-                            }.orEmpty()
-                        }.getOrDefault("")
-                        if (traceHead.isNotBlank()) {
-                            runCatching { File(dir, EXIT_TRACE_FILE).writeText(traceHead) }
-                        }
-                        formatExitInfo(
-                            reason = exit.reason,
-                            timestamp = exit.timestamp,
-                            status = exit.status,
-                            pssKb = exit.pss,
-                            rssKb = exit.rss,
-                            description = exit.description,
-                            traceHead = traceHead
-                        )
-                    } else {
-                        "exit=none"
-                    }
-                } else {
-                    "exit=unavailable_api_${Build.VERSION.SDK_INT}"
-                }
-                lastExitSummary = exitSummary
-                synchronized(this@CrashLog) {
-                    val merged = (previous + "start ${System.currentTimeMillis()} $exitSummary ${heapSummary()}" + events)
-                        .takeLast(MAX_BREADCRUMBS)
-                    events.clear()
-                    events.addAll(merged)
-                }
-                record("session ready")
-            }
-        }
+        diagStore.initializeAsync(app)
+
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching {
-                val trace = error.stackTraceToString()
-                val clipped = if (trace.length > MAX_CHARS) trace.take(24_000) + "\n…\n" + trace.takeLast(24_000) else trace
-                val header = "${java.util.Date()} Android ${Build.VERSION.SDK_INT} ${thread.name} " +
-                    "v${com.awd.teledrive.BuildConfig.VERSION_NAME} ${heapSummary()}\n"
-                dir.mkdirs()
-                File(dir, "$FILE.1").renameTo(File(dir, "$FILE.2"))
-                File(dir, FILE).renameTo(File(dir, "$FILE.1"))
-                File(dir, FILE).writeText(header + clipped)
-                File(dir, "at_crash").writeText(snapshot())
+                diagStore.recordUncaughtCrashSync(thread.name, error)
             }
             if (previous != null) previous.uncaughtException(thread, error)
             else {
@@ -168,64 +123,56 @@ object CrashLog {
         }
     }
 
-    /** Records a TDLib callback exception (never drops silently to Logcat only). */
-    fun recordTdException(slot: String, throwable: Throwable?) {
-        val kind = throwable?.javaClass?.simpleName ?: "UnknownError"
-        val topFrame = throwable?.stackTrace?.firstOrNull()?.let { "${it.className.substringAfterLast('.')}:${it.lineNumber}" } ?: "no_frame"
-        record("tdlib_exception kind=$kind at=$topFrame")
-        val dir = synchronized(this) { directory } ?: return
-        val trace = throwable?.stackTraceToString().orEmpty().take(MAX_CHARS)
-        worker.execute {
-            runCatching {
-                dir.mkdirs()
-                val header = "${java.util.Date()} Android ${Build.VERSION.SDK_INT} v${com.awd.teledrive.BuildConfig.VERSION_NAME} ${heapSummary()}\n"
-                File(dir, TD_FILE).writeText(header + sanitizeBreadcrumb(kind) + " at " + topFrame + "\n" + trace)
+    private fun ensureStore(context: Context): DiagnosticsStore {
+        store?.let { return it }
+        val dir = File(context.applicationContext.noBackupFilesDir, "crash_log")
+        return synchronized(this) {
+            rootDirectory = dir
+            store ?: DiagnosticsStore(rootDir = dir).also {
+                store = it
+                it.initializeAsync(context.applicationContext)
             }
         }
     }
 
-    /** Only structural counters/stages here. Automatically sanitized against PII and debounced on disk. */
-    @Synchronized
+    /** Records a TDLib callback exception (anonymizes slot, sanitizes stack trace, stores in last-5 pool). */
+    fun recordTdException(slot: String, throwable: Throwable?) {
+        store?.recordTdException(slot, throwable)
+    }
+
+    /** Records a non-fatal caught exception into the last-5 non-fatal error pool. */
+    fun recordNonFatal(tag: String, throwable: Throwable?, slot: String? = null) {
+        store?.recordNonFatal(tag, throwable, slot)
+    }
+
+    /** Records a sanitized structural event with 5s coalescing and debounced segment persistence. */
     fun record(event: String) {
-        val safe = sanitizeBreadcrumb(event)
-        if (safe.isEmpty()) return
-        if (events.size >= MAX_BREADCRUMBS) events.removeFirst()
-        val line = if (safe.contains("heap=")) {
-            "${System.currentTimeMillis()} $safe"
-        } else {
-            "${System.currentTimeMillis()} $safe ${heapSummary()}"
-        }
-        events.addLast(line)
-        val dir = directory ?: return
-        if (flushScheduled) return
-        flushScheduled = true
-        worker.schedule({
-            val text = synchronized(this) {
-                flushScheduled = false
-                snapshot()
-            }
-            runCatching {
-                dir.mkdirs()
-                val tmp = File(dir, "$TRAIL.tmp")
-                tmp.writeText(text)
-                if (!tmp.renameTo(File(dir, TRAIL))) {
-                    File(dir, TRAIL).writeText(text)
-                    tmp.delete()
-                }
-            }
-        }, FLUSH_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        store?.recordEvent(event, forceFlush = false)
+    }
+
+    /** Records a high-priority sanitized event with immediate flush. */
+    fun recordImmediate(event: String) {
+        store?.recordEvent(event, forceFlush = true)
+    }
+
+    /** Records a completed/failed/cancelled operation summary into the daily segment & aggregates. */
+    fun recordOperation(summary: OperationSummary) {
+        store?.recordOperation(summary)
     }
 
     /**
      * Immediately persists a sanitized delete-stage breadcrumb to `delete_stage.txt` with
-     * `FileOutputStream` + `fd.sync()` so rapid process death after a delete stage never loses
-     * the last completed stage (unlike the 1200ms-debounced `events.txt` ring).
-     * Never performs blocking disk IO on Android's main thread.
+     * `FileOutputStream` + `fd.sync()` (Slice 1 invariant) AND passively bridges terminal
+     * delete/trash/restore stages into the Diagnostics Black Box operation ledger without
+     * modifying the frozen Slice 1 delete path.
      */
     fun recordDurableDeleteStage(event: String, overrideDir: File? = null) {
         val safe = sanitizeBreadcrumb(event)
         if (safe.isEmpty()) return
-        record(safe)
+        if (overrideDir == null) {
+            store?.recordEvent(safe, forceFlush = true)
+            bridgeDeleteStageToOperationLedger(safe)
+        }
         val line = if (safe.contains("heap=")) {
             "${System.currentTimeMillis()} $safe"
         } else {
@@ -236,7 +183,7 @@ object CrashLog {
             deleteStages.addLast(line)
             deleteStages.joinToString("\n")
         }
-        val dir = overrideDir ?: synchronized(this) { directory } ?: return
+        val dir = overrideDir ?: rootDirectory ?: return
         val writeBlock = {
             synchronized(deleteStageLock) {
                 runCatching {
@@ -244,7 +191,7 @@ object CrashLog {
                     val target = File(dir, DELETE_STAGE_FILE)
                     val tmp = File(dir, "$DELETE_STAGE_FILE.tmp")
                     val bytes = payload.toByteArray(Charsets.UTF_8)
-                    java.io.FileOutputStream(tmp).use { out ->
+                    FileOutputStream(tmp).use { out ->
                         out.write(bytes)
                         out.flush()
                         runCatching { out.fd.sync() }
@@ -263,116 +210,196 @@ object CrashLog {
             android.os.Looper.getMainLooper()?.thread == Thread.currentThread()
         }.getOrDefault(false)
         if (isMainThread) {
-            worker.execute { writeBlock() }
+            deleteStageWorker.execute { writeBlock() }
         } else {
             writeBlock()
         }
     }
 
-    @Synchronized
-    fun breadcrumbsSnapshot(): List<String> = events.toList()
-
-    @Synchronized
-    private fun snapshot(): String = events.joinToString("\n")
-
-    /** Full untruncated diagnostics report for user-initiated export from Settings. */
-    fun buildFullDiagnostics(context: Context): String {
-        val dir = File(context.noBackupFilesDir, "crash_log")
-        fun readFile(name: String) = File(dir, name).takeIf { it.isFile }?.readText().orEmpty().trim()
-        val rt = Runtime.getRuntime()
-        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
-        val totalMb = rt.totalMemory() / (1024L * 1024L)
-        val maxMb = rt.maxMemory() / (1024L * 1024L)
-        val trail = snapshot().ifBlank { readFile(TRAIL) }
-        return buildString {
-            appendLine("=== TeleEndless Diagnostics ===")
-            appendLine("App: v${com.awd.teledrive.BuildConfig.VERSION_NAME} (${com.awd.teledrive.BuildConfig.VERSION_CODE})")
-            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-            appendLine("Heap: used=${usedMb}MB total=${totalMb}MB max=${maxMb}MB")
-            appendLine("Generated: ${java.util.Date()}")
-            if (lastExitSummary.isNotBlank()) {
-                appendLine("Last Process Exit: $lastExitSummary")
-            }
-            appendLine()
-
-            val exitTrace = readFile(EXIT_TRACE_FILE)
-            if (exitTrace.isNotEmpty()) {
-                appendLine("=== Last Process Exit Trace Head ===")
-                appendLine(exitTrace)
-                appendLine()
-            }
-
-            val crash = readFile(FILE)
-            if (crash.isNotEmpty()) {
-                appendLine("=== Last Uncaught Crash ===")
-                appendLine(crash)
-                appendLine()
-            }
-            val atCrash = readFile("at_crash")
-            if (atCrash.isNotEmpty()) {
-                appendLine("=== Breadcrumbs At Crash ===")
-                appendLine(atCrash)
-                appendLine()
-            }
-            val prevCrash = readFile("$FILE.1")
-            if (prevCrash.isNotEmpty()) {
-                appendLine("=== Previous Uncaught Crash ===")
-                appendLine(prevCrash)
-                appendLine()
-            }
-            val tdErr = readFile(TD_FILE)
-            if (tdErr.isNotEmpty()) {
-                appendLine("=== Last TDLib Callback Error ===")
-                appendLine(tdErr)
-                appendLine()
-            }
-            val delStages = readFile(DELETE_STAGE_FILE)
-            if (delStages.isNotEmpty()) {
-                appendLine("=== Durable Delete Stages (${delStages.lines().count { it.isNotBlank() }}) ===")
-                appendLine(delStages)
-                appendLine()
-            }
-            appendLine("=== Recent Sanitized Breadcrumbs (${trail.lines().count { it.isNotBlank() }}) ===")
-            appendLine(trail.ifBlank { "(none)" })
+    /**
+     * Passively converts Slice 1 `DeleteStageDiagnostics` breadcrumbs into structured OperationSummary
+     * records so delete/trash/restore operations appear in the Operation Ledger & Daily Aggregates
+     * with zero changes to frozen Slice 1 delete code.
+     */
+    private fun bridgeDeleteStageToOperationLedger(safeBreadcrumb: String) {
+        val activeStore = store ?: return
+        val stage = stageTokenRegex.find(safeBreadcrumb)?.groupValues?.getOrNull(1)?.lowercase() ?: return
+        val nowMs = System.currentTimeMillis()
+        if (stage.endsWith("_start")) {
+            deleteBridgeStartMs = nowMs
+            return
         }
+        val isTerminal = stage.endsWith("_done") || stage.endsWith("_complete") ||
+            stage.endsWith("_fail") || stage.endsWith("_error") || stage.endsWith("_cancel")
+        if (!isTerminal) return
+
+        val req = reqTokenRegex.find(safeBreadcrumb)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val ok = okTokenRegex.find(safeBreadcrumb)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val fail = failTokenRegex.find(safeBreadcrumb)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val opType = when {
+            stage.contains("restore") -> OpType.RESTORE
+            stage.contains("trash") && !stage.contains("empty") && !stage.contains("perm") -> OpType.TRASH
+            else -> OpType.DELETE
+        }
+        val outcome = when {
+            stage.endsWith("_cancel") -> OpOutcome.CANCEL
+            stage.endsWith("_fail") || stage.endsWith("_error") -> OpOutcome.FAIL
+            fail > 0 && ok > 0 -> OpOutcome.PARTIAL
+            fail > 0 -> OpOutcome.FAIL
+            else -> OpOutcome.OK
+        }
+        val srcKind = if (opType == OpType.RESTORE || stage.contains("empty")) LocationKind.TRASH else LocationKind.FOLDER
+        val dstKind = when (opType) {
+            OpType.TRASH -> LocationKind.TRASH
+            OpType.RESTORE -> LocationKind.FOLDER
+            else -> LocationKind.UNKNOWN
+        }
+        val startMs = deleteBridgeStartMs.takeIf { it > 0L && nowMs >= it } ?: nowMs
+        deleteBridgeStartMs = 0L
+        val (heapUsed, heapMax) = OperationTracker.heapMbPair()
+        activeStore.recordOperation(
+            OperationSummary(
+                opId = OperationTracker.nextOpId(opType),
+                type = opType,
+                slotLabel = activeStore.activeSlotLabel,
+                startWallMs = startMs,
+                endWallMs = nowMs,
+                durationMs = (nowMs - startMs).coerceAtLeast(0L),
+                outcome = outcome,
+                sourceKind = srcKind,
+                destKind = dstKind,
+                itemCount = maxOf(req, ok + fail),
+                successCount = ok,
+                failCount = fail,
+                failStage = if (outcome == OpOutcome.FAIL || outcome == OpOutcome.PARTIAL) stage else "",
+                cancelStage = if (outcome == OpOutcome.CANCEL) stage else "",
+                netAtStart = activeStore.currentNetTransport,
+                meteredAtStart = activeStore.currentNetMetered,
+                tdConnAtStart = activeStore.currentTdConn,
+                tdAuthAtStart = activeStore.currentTdAuth,
+                heapUsedMb = heapUsed,
+                heapMaxMb = heapMax
+            )
+        )
     }
 
-    /** Writes full untruncated diagnostics to cache for Android Share Sheet / file save. */
-    fun exportDiagnosticsFile(context: Context): File {
-        val outDir = File(context.cacheDir, "diagnostics").apply { mkdirs() }
-        // Keep only the latest 3 exported files so cache stays tiny.
-        outDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(2)?.forEach { runCatching { it.delete() } }
-        val outFile = File(outDir, "teleendless_diagnostics_${System.currentTimeMillis()}.txt")
-        outFile.writeText(buildFullDiagnostics(context))
-        return outFile
+    // --- Live telemetry & lifecycle passive reporters ---
+
+    fun anonymizeSlot(rawSlot: String?): String = store?.anonymizeSlot(rawSlot) ?: "slot_1"
+
+    fun recordConnectionState(rawSlot: String?, state: TdConnectionEnum) {
+        store?.recordConnectionState(rawSlot, state)
     }
 
-    // Feedback has a 5000-character server budget. Preserve exit, recent stages, TDLib error and root cause.
-    fun read(context: Context): String? = runCatching {
-        val dir = File(context.noBackupFilesDir, "crash_log")
-        fun readFile(name: String) = File(dir, name).takeIf { it.isFile }?.readText().orEmpty()
-        val log = snapshot().ifBlank { readFile(TRAIL) }.lines().filter { it.isNotBlank() }
-        val trace = readFile(FILE)
-        val tdErr = readFile(TD_FILE)
-        val delStages = readFile(DELETE_STAGE_FILE).lines().filter { it.isNotBlank() }.takeLast(6).joinToString("\n")
-        val exit = log.lastOrNull { it.startsWith("start ") }.orEmpty().ifBlank { lastExitSummary }
-        val recent = log.takeLast(14).joinToString("\n")
-        val crash = if (trace.length > 1350) trace.take(650) + "\n…\n" + trace.takeLast(700) else trace
-        val tdClip = if (tdErr.length > 500) tdErr.take(500) else tdErr
-        listOf(exit, crash, tdClip, delStages, readFile("at_crash").takeLast(420), recent)
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
-            .trim()
-            .ifBlank { null }
-    }.getOrNull()
+    fun recordAuthState(rawSlot: String?, state: TdAuthEnum) {
+        store?.recordAuthState(rawSlot, state)
+    }
 
+    fun recordNetworkState(transport: NetworkTransportEnum, metered: Boolean) {
+        store?.recordNetworkState(transport, metered)
+    }
+
+    fun recordScreenTransition(rawRoute: String?) {
+        store?.recordScreenTransition(rawRoute)
+    }
+
+    fun recordUserAction(actionTag: String) {
+        store?.recordUserAction(actionTag)
+    }
+
+    fun recordForegroundChange(inForeground: Boolean) {
+        store?.recordForegroundChange(inForeground)
+    }
+
+    fun recordColdStartFirstFrame(durationMs: Long) {
+        store?.recordColdStartFirstFrame(durationMs)
+    }
+
+    fun recordMemoryTrim(level: Int) {
+        store?.recordMemoryTrim(level)
+    }
+
+    fun recordTdChannelStats(
+        fileDropCount: Long,
+        criticalSpillCount: Long,
+        emitMissCount: Long,
+        fileInboxCapacity: Int = 2048,
+        criticalInboxCapacity: Int = 4096
+    ) {
+        store?.recordTdChannelStats(fileDropCount, criticalSpillCount, emitMissCount, fileInboxCapacity, criticalInboxCapacity)
+    }
+
+    fun currentNetTransport(): String = store?.currentNetTransport ?: NetworkTransportEnum.UNKNOWN.wire
+    fun currentNetMetered(): Boolean = store?.currentNetMetered ?: false
+    fun currentTdConnection(): String = store?.currentTdConn ?: TdConnectionEnum.UNKNOWN.wire
+    fun currentTdAuth(): String = store?.currentTdAuth ?: TdAuthEnum.UNKNOWN.wire
+    fun currentTdFileDrops(): Long = store?.tdFileDropCount ?: 0L
+    fun currentTdCriticalSpills(): Long = store?.tdCriticalSpillCount ?: 0L
+    fun currentTdFileInboxCapacity(): Int = store?.tdFileInboxCapacity ?: 2048
+
+    fun breadcrumbsSnapshot(): List<String> = store?.breadcrumbsSnapshot().orEmpty()
+
+    // --- Preview, Export, Save, Share, Feedback & Explicit Clear ---
+
+    fun buildPreview(
+        context: Context,
+        scope: ExportScope = ExportScope.STANDARD_14D,
+        filenameMode: FilenameMode = FilenameMode.EXCLUDED
+    ): DiagnosticsPreviewInfo {
+        val active = ensureStore(context)
+        return DiagnosticsExportBuilder.buildPreview(active, scope, filenameMode)
+    }
+
+    fun buildFullDiagnostics(
+        context: Context,
+        scope: ExportScope = ExportScope.STANDARD_14D,
+        filenameMode: FilenameMode = FilenameMode.EXCLUDED
+    ): String {
+        val active = ensureStore(context)
+        val snapshot: DeviceLiveSnapshot = DiagnosticsExportBuilder.captureLiveSnapshot(context, active)
+        return DiagnosticsExportBuilder.buildExportText(active, scope, filenameMode, snapshot)
+    }
+
+    fun saveDiagnosticsToDownloads(
+        context: Context,
+        scope: ExportScope = ExportScope.STANDARD_14D,
+        filenameMode: FilenameMode = FilenameMode.EXCLUDED
+    ): Pair<DiagnosticsSaveResult, String> {
+        val active = ensureStore(context)
+        val snapshot = DiagnosticsExportBuilder.captureLiveSnapshot(context, active)
+        val fileName = DiagnosticsExportBuilder.suggestFileName(snapshot.versionName, active.clockWallMs())
+        val content = DiagnosticsExportBuilder.buildExportText(active, scope, filenameMode, snapshot, fileName)
+        val result = DiagnosticsSaver.saveToDownloads(context, fileName, content)
+        return result to content
+    }
+
+    fun writeDiagnosticsToSafUri(context: Context, uri: Uri, content: String): Result<Unit> =
+        DiagnosticsSaver.writeToSafUri(context, uri, content)
+
+    /** Writes diagnostics to cacheDir/diagnostics/ (max 3 files) for Android Share Sheet. */
+    fun exportDiagnosticsFile(
+        context: Context,
+        scope: ExportScope = ExportScope.STANDARD_14D,
+        filenameMode: FilenameMode = FilenameMode.EXCLUDED
+    ): File {
+        val active = ensureStore(context)
+        val snapshot = DiagnosticsExportBuilder.captureLiveSnapshot(context, active)
+        val fileName = DiagnosticsExportBuilder.suggestFileName(snapshot.versionName, active.clockWallMs())
+        val content = DiagnosticsExportBuilder.buildExportText(active, scope, filenameMode, snapshot, fileName)
+        return DiagnosticsSaver.writeShareCacheFile(context.applicationContext.cacheDir, fileName, content)
+    }
+
+    /** Compact <=5000-char summary for in-app Feedback submission (never clears local black box). */
+    fun read(context: Context): String? = ensureStore(context).readForFeedback(5_000)
+
+    /** Marks in-app Feedback as sent while keeping all local diagnostics intact (Q5). */
+    fun markFeedbackSent(context: Context) {
+        ensureStore(context).markFeedbackSent()
+    }
+
+    /** Explicitly deletes all local diagnostics data — called ONLY on explicit user Clear action. */
     fun clear(context: Context) {
-        val dir = File(context.noBackupFilesDir, "crash_log")
-        listOf(FILE, "$FILE.1", "$FILE.2", "at_crash", TD_FILE, EXIT_TRACE_FILE, DELETE_STAGE_FILE)
-            .forEach { runCatching { File(dir, it).delete() } }
-        lastExitSummary = ""
         synchronized(deleteStageLock) { deleteStages.clear() }
-        synchronized(this) { events.clear() }
-        worker.execute { runCatching { File(dir, TRAIL).delete() } }
+        ensureStore(context).clearAll()
     }
 }
