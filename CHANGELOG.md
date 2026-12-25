@@ -3,6 +3,25 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.0-beta.2 (2026-12-25)
+
+**BETA RELEASE — Update 2 of 3 (Owner Testing Only — Not for Stable Auto-Update)**
+- **Note on Copy/Move Freeze:** The Copy/Move engine (`MoveCopyEngine`, `MoveCopyJobs`, pacing, journal, resume, album forwarding, split-file moves, and recovery cards) is **intentionally unchanged from `3.18.0-beta.1`**. Only UI progress coalescing was added so active transfers stop stalling folder navigation.
+- **Delete Kick-Out Root Fix (Part A — A-04, A-05, A-06):**
+  - Eliminated whole-table Room scans and synchronous double SharedPreferences XML rewrites on every delete: trash, restore, permanent delete, and virtual folder removal now execute targeted indexed SQL, incremental mark updates, and debounced/coalesced cloud manifest uploads.
+  - Migrated local manifest storage off SharedPreferences XML onto an atomic file store (`ManifestFileStore` with `.tmp` + `.bak` fallback and lossless one-time migration from `3.17.10` / `3.18.0-beta.1`, tested at 3,000+ marks).
+  - Replaced recursive virtual folder tree deletion with an iterative post-order/BFS walker with cycle protection (verified to 500-deep trees without stack overflow).
+  - Surfaced typed delete outcomes (`DeleteOutcome`: verified, partial, offline, permission denied, error) in Home UI with honest counts, plain-language reasons, and one-tap **Retry**, plus bounded off-main preview cleanup, concurrency/re-entrancy guards, and PII-scrubbed `CrashLog` delete-stage breadcrumbs (counts & heap only, zero filenames).
+- **Folder Navigation & Large-Drive Performance (Part B & A-09):**
+  - Added Room v7 → v8 composite indexes (`idx_drive_items_virtual_browse`, `idx_drive_items_chat_root_browse`, `idx_drive_items_trash_date`, `idx_drive_items_starred_browse`), removing full-Drive scans and temporary B-tree sorts on folder open, Trash, and Starred views.
+  - Decoupled folder browsing from whole-table `driveIndexFlow`, added atomic `FolderNavState` with stale-load cancellation, a bounded LRU folder listing cache for instant Back navigation + background refresh, and off-main pre-split `folders`/`files` sorting with zero-allocation case-insensitive comparison.
+  - Eliminated main-thread `File.exists()` disk checks during Compose scrolling via an in-memory preview index, capped Coil decode sizes (`256px` list / `540px` grid), bounded sharp-preview prefetching, and disabled `animateItem()` over 100 items (`A-09`).
+  - Throttled Home transfer progress emissions during large moves/copies without altering engine semantics, added bounded non-blocking TDLib update channels, deferred non-critical cold-start work, and removed launch-time camera/media permission prompts.
+- **P1 Reliability, Security & Engineering Fixes (Part C):**
+  - **Manifest & Splits (C-03, D-01, D-02, D-03):** Short-circuited unchanged cloud manifest checks before download/parse and pruned legacy `_0_<msgId>` keys; added additive backward-compatible SHA-256 verification for split files (existing splits remain readable); propagated `CancellationException` cleanly and added a 12s temp-ID 404 grace window; bound downloads to their captured account slot.
+  - **Vault & App Lock Security (E-02, E-03, E-04):** Scrubbed Vault filenames from logcat and guaranteed partial plaintext cleanup on all exit paths; switched App Lock timeout to monotonic `SystemClock.elapsedRealtime()` with `FLAG_SECURE` restricted to Lock/Vault screens; raised Vault key search pagination/history ceiling to 5,000 pages, purged `DriveKeyRing` RAM cache on lock, and cleaned up TDLib key files in `finally`.
+  - **Concurrency & Release Hygiene (F-02, H-01):** Made `AppLog` thread-safe with quiet release logging, fixed `TrackedSlotDatabase` close-vs-query races via atomic reference-counted leases, and added a mandatory `:app:testDebugUnitTest` CI gate in `.github/workflows/release.yml`.
+
 ## 3.18.0-beta.1 (2026-12-24)
 
 **BETA RELEASE — Update 1 of 3 (Owner Testing Only — Not for Stable Auto-Update)**

@@ -23,6 +23,7 @@ data class FileMetadata(
     val originalTimestamp: Long = 0L
 )
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class SplitFileMaster(
     val groupId: String,
@@ -36,7 +37,10 @@ data class SplitFileMaster(
     val metadataMessageId: Long = 0L,
     val originalTimestamp: Long = 0L,
     /** Chat that holds the parts (0 = not recorded, files from before 3.14.3). */
-    val chatId: Long = 0L
+    val chatId: Long = 0L,
+    /** Optional lowercase hex SHA-256 of the full plaintext file (additive; empty for legacy splits). */
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val sha256: String = ""
 )
 
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)

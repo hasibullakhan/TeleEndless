@@ -94,17 +94,28 @@ class HomeViewModel @Inject constructor(
     private val _filterType = MutableStateFlow(FilterType.ALL)
     val filterType = _filterType.asStateFlow()
 
-    private val _currentSection = MutableStateFlow(HomeSection.HOME)
-    val currentSection = _currentSection.asStateFlow()
+    private val _navState = MutableStateFlow(FolderNavState())
+    val navState: StateFlow<FolderNavState> = _navState.asStateFlow()
 
-    private val _currentFolderId = MutableStateFlow<Long?>(null)
-    val currentFolderId = _currentFolderId.asStateFlow()
+    val currentSection: StateFlow<HomeSection> = _navState
+        .map { it.section }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, HomeSection.HOME)
 
-    private val _currentVirtualFolderId = MutableStateFlow("0")
-    val currentVirtualFolderId = _currentVirtualFolderId.asStateFlow()
+    val currentFolderId: StateFlow<Long?> = _navState
+        .map { it.folderId }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private val _currentFolderName = MutableStateFlow<String?>(null)
-    val currentFolderName = _currentFolderName.asStateFlow()
+    val currentVirtualFolderId: StateFlow<String> = _navState
+        .map { it.virtualFolderId }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "0")
+
+    val currentFolderName: StateFlow<String?> = _navState
+        .map { it.folderName }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _isGridView = MutableStateFlow(value = false)
     val isGridView = _isGridView.asStateFlow()
@@ -126,14 +137,29 @@ class HomeViewModel @Inject constructor(
         _listReloadTrigger.value = _listReloadTrigger.value + 1
     }
 
+    /** Bounded LRU cache of recent folder listings for instant Back navigation + background refresh. */
+    private val folderContentCache = FolderContentLruCache(maxEntries = 24)
+    private var fetchItemsJob: kotlinx.coroutines.Job? = null
+
     val pausedMoves = driveRepository.pausedMoves
     val splitNotices = driveRepository.splitNotices
     val channelDeleteOffer = driveRepository.channelDeleteOffer
+    val lastDeleteOutcome = driveRepository.lastDeleteOutcome
     val backgroundOpCompletedEvents = transferRepository.backgroundOpCompletedEvents
     fun clearSplitNotices() = driveRepository.clearSplitNotices()
     fun decidePausedJob(id: String, resume: Boolean) = driveRepository.decidePausedJob(id, resume)
     fun dismissPausedJobNotice(id: String) = driveRepository.dismissPausedJobNotice(id)
     fun clearChannelDeleteOffer() = driveRepository.clearChannelDeleteOffer()
+    fun clearDeleteOutcome() = driveRepository.clearDeleteOutcome()
+    fun retryDeleteOutcome(outcome: com.awd.teledrive.data.repository.DeleteOutcome) {
+        driveRepository.clearDeleteOutcome()
+        if (outcome.retryItems.isEmpty()) return
+        if (outcome.isPermanent) {
+            permanentlyDeleteItems(outcome.retryItems)
+        } else {
+            deleteItems(outcome.retryItems)
+        }
+    }
     fun confirmDeleteMovedSourceChannel(channelChatId: Long) = driveRepository.confirmDeleteMovedSourceChannel(channelChatId)
 
     /** The whole account's cloud usage: Drive + Gallery + Vault. */
@@ -301,6 +327,7 @@ class HomeViewModel @Inject constructor(
             .sortedBy { it.startedAtMs }
     }
         .distinctUntilChanged()
+        .paceBackgroundOpsForUi(minIntervalMs = 300L)
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -321,9 +348,7 @@ class HomeViewModel @Inject constructor(
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val folderContent: StateFlow<FolderContent?> = combine<Any?, kotlinx.coroutines.flow.Flow<FolderContent>>(
         listOf<kotlinx.coroutines.flow.Flow<Any?>>(
-            _currentSection,
-            _currentFolderId,
-            _currentVirtualFolderId,
+            _navState,
             _searchQuery,
             _sortOrder,
             _sortAscending,
@@ -332,16 +357,22 @@ class HomeViewModel @Inject constructor(
             _listReloadTrigger
         )
     ) { arr ->
-        val section = arr[0] as HomeSection
-        val folderId = arr[1] as? Long
-        val virtualId = arr[2] as String
-        val query = arr[3] as String
-        val order = arr[4] as SortOrder
-        val ascending = arr[5] as Boolean
-        val filter = arr[6] as FilterType
+        val nav = arr[0] as FolderNavState
+        val section = nav.section
+        val folderId = nav.folderId
+        val virtualId = nav.virtualFolderId
+        val query = arr[1] as String
+        val order = arr[2] as SortOrder
+        val ascending = arr[3] as Boolean
+        val filter = arr[4] as FilterType
 
         val activeSlot = authRepository.activeSlotId.value.ifBlank { "default" }
-        val savedChatId = arr[7] as Long
+        val savedChatId = arr[5] as Long
+        val contentKey = folderContentKey(section, folderId, virtualId)
+        val cacheKey = if (query.isBlank()) {
+            "$activeSlot|$contentKey|${order.name}|$ascending|${filter.name}"
+        } else null
+        val cachedSnapshot = cacheKey?.let { folderContentCache.get(it) }
 
         val baseFlow = when (section) {
             HomeSection.HOME -> combine(
@@ -377,66 +408,29 @@ class HomeViewModel @Inject constructor(
             }
         }
 
-        baseFlow.map { allItems ->
-            val items = allItems.filter { item ->
-                !(item is DriveItem.Folder && item.isSecure)
+        val liveFlow = baseFlow.map { allItems ->
+            val built = buildSortedFolderContent(
+                key = contentKey,
+                allItems = allItems,
+                section = section,
+                order = order,
+                ascending = ascending,
+                filter = filter
+            )
+            if (cacheKey != null) {
+                folderContentCache.put(cacheKey, built)
             }
-
-            val filteredByType = when (filter) {
-                FilterType.ALL -> items
-                FilterType.PHOTOS -> items.filter { it is DriveItem.File && it.mimeType.startsWith("image/") }
-                FilterType.VIDEOS -> items.filter { it is DriveItem.File && it.mimeType.startsWith("video/") }
-                FilterType.AUDIO -> items.filter { it is DriveItem.File && it.mimeType.startsWith("audio/") }
-                FilterType.DOCUMENTS -> items.filter {
-                    it is DriveItem.File &&
-                        !it.mimeType.startsWith("image/") &&
-                        !it.mimeType.startsWith("video/") &&
-                        !it.mimeType.startsWith("audio/") &&
-                        !it.isApkFile()
-                }
-                FilterType.APKS -> items.filter { it is DriveItem.File && it.isApkFile() }
-            }
-
-            val (folders, files) = filteredByType.partition { it is DriveItem.Folder }
-
-            val sortedFolders = when (order) {
-                SortOrder.NAME -> if (ascending) folders.sortedBy { it.name.lowercase() } else folders.sortedByDescending { it.name.lowercase() }
-                SortOrder.SIZE -> if (ascending) {
-                    folders.sortedBy { (it as? DriveItem.Folder)?.totalSize ?: 0L }
-                } else {
-                    folders.sortedByDescending { (it as? DriveItem.Folder)?.totalSize ?: 0L }
-                }
-                SortOrder.DATE -> {
-                    if (section == HomeSection.TRASH) {
-                        if (ascending) folders.sortedBy { it.trashedAt ?: it.createdAt }
-                        else folders.sortedByDescending { it.trashedAt ?: it.createdAt }
-                    } else {
-                        if (ascending) folders.sortedBy { it.createdAt.takeIf { ts -> ts > 0L } ?: it.id }
-                        else folders.sortedByDescending { it.createdAt.takeIf { ts -> ts > 0L } ?: it.id }
-                    }
-                }
-            }
-
-            val sortedFiles = when (order) {
-                SortOrder.NAME -> if (ascending) files.sortedBy { it.name.lowercase() } else files.sortedByDescending { it.name.lowercase() }
-                SortOrder.DATE -> if (section == HomeSection.TRASH) {
-                    if (ascending) files.sortedWith(compareBy<DriveItem> { it.trashedAt ?: it.createdAt }.thenBy { it.name.lowercase() }.thenBy { it.id })
-                    else files.sortedWith(compareByDescending<DriveItem> { it.trashedAt ?: it.createdAt }.thenBy { it.name.lowercase() }.thenByDescending { it.id })
-                } else {
-                    if (ascending) files.sortedWith(compareBy<DriveItem> { it.createdAt }.thenBy { it.name.lowercase() }.thenBy { it.id })
-                    else files.sortedWith(compareByDescending<DriveItem> { it.createdAt }.thenBy { it.name.lowercase() }.thenByDescending { it.id })
-                }
-                SortOrder.SIZE -> if (ascending) {
-                    files.sortedBy { (it as? DriveItem.File)?.size ?: 0L }
-                } else {
-                    files.sortedByDescending { (it as? DriveItem.File)?.size ?: 0L }
-                }
-            }
-
-            val sorted = sortedFolders + sortedFiles
-            val unique = sorted.distinctBy { it.uniqueKey }
             if (_listLoadError.value != null) _listLoadError.value = null
-            FolderContent(folderContentKey(section, folderId, virtualId), unique)
+            built
+        }
+
+        if (cachedSnapshot != null) {
+            kotlinx.coroutines.flow.flow {
+                emit(cachedSnapshot)
+                liveFlow.collect { emit(it) }
+            }
+        } else {
+            liveFlow
         }
     }.flatMapLatest { it }
         .retryWhen { error, attempt ->
@@ -472,9 +466,7 @@ class HomeViewModel @Inject constructor(
         listOf<kotlinx.coroutines.flow.Flow<Any?>>(
             driveRepository.homeIncomingUploads,
             authRepository.activeSlotId,
-            _currentSection,
-            _currentFolderId,
-            _currentVirtualFolderId,
+            _navState,
             _searchQuery,
             _filterType,
             driveRepository.getSavedMessagesChatIdFlow(),
@@ -484,17 +476,18 @@ class HomeViewModel @Inject constructor(
         @Suppress("UNCHECKED_CAST")
         val uploads = arr[0] as List<HomeIncomingUpload>
         val slot = arr[1] as String
-        val section = arr[2] as HomeSection
-        val folderId = arr[3] as? Long
-        val virtualId = arr[4] as String
-        val query = arr[5] as String
-        val filter = arr[6] as FilterType
-        val savedChatId = arr[7] as Long
-        val content = arr[8] as? FolderContent
+        val nav = arr[2] as FolderNavState
+        val section = nav.section
+        val folderId = nav.folderId
+        val virtualId = nav.virtualFolderId
+        val query = arr[3] as String
+        val filter = arr[4] as FilterType
+        val savedChatId = arr[5] as Long
+        val content = arr[6] as? FolderContent
 
         if (section != HomeSection.HOME || uploads.isEmpty()) return@combine emptyList()
 
-        val realFiles = content?.items?.filterIsInstance<DriveItem.File>().orEmpty()
+        val realFiles = content?.files.orEmpty()
         if (realFiles.isNotEmpty()) {
             driveRepository.onRealFolderFilesObserved(slot, realFiles)
         }
@@ -534,10 +527,8 @@ class HomeViewModel @Inject constructor(
             authRepository.activeSlotId.collect { slot ->
                 if (slot != lastObservedSlot) {
                     lastObservedSlot = slot
-                    _currentSection.value = HomeSection.HOME
-                    _currentFolderId.value = null
-                    _currentVirtualFolderId.value = "0"
-                    _currentFolderName.value = null
+                    folderContentCache.clear()
+                    _navState.value = FolderNavState()
                     _searchQuery.value = ""
                     _filterType.value = FilterType.ALL
                     uploadBatchTracker.reset()
@@ -561,12 +552,12 @@ class HomeViewModel @Inject constructor(
     }
 
     fun setSection(section: HomeSection) {
-        val previousSection = _currentSection.value
-        _currentSection.value = section
-        if (section != HomeSection.HOME || previousSection == HomeSection.OFFLINE) {
-            _currentFolderId.value = null
-            _currentVirtualFolderId.value = "0"
-            _currentFolderName.value = null
+        val current = _navState.value
+        val resetFolder = section != HomeSection.HOME || current.section == HomeSection.OFFLINE
+        _navState.value = if (resetFolder) {
+            FolderNavState(section = section, folderId = null, virtualFolderId = "0", folderName = null)
+        } else {
+            current.copy(section = section)
         }
     }
 
@@ -612,66 +603,70 @@ class HomeViewModel @Inject constructor(
     }
 
     fun navigateToFolder(folderId: Long?, virtualId: String?, folderName: String?) {
-        val stayingInOffline = _currentSection.value == HomeSection.OFFLINE
-        if (!stayingInOffline) {
-            _currentSection.value = HomeSection.HOME
-        }
-        val previousFolderId = _currentFolderId.value
-        _currentFolderId.value = folderId
-        _currentVirtualFolderId.value = virtualId ?: "0"
-        _currentFolderName.value = folderName
+        val current = _navState.value
+        val stayingInOffline = current.section == HomeSection.OFFLINE
+        val targetSection = if (stayingInOffline) HomeSection.OFFLINE else HomeSection.HOME
+        val previousFolderId = current.folderId
+        _navState.value = FolderNavState(
+            section = targetSection,
+            folderId = folderId,
+            virtualFolderId = virtualId ?: "0",
+            folderName = folderName
+        )
         if (!stayingInOffline && folderId != previousFolderId) {
             fetchItems()
         }
     }
 
     fun navigateBack() {
-        if (_currentSection.value == HomeSection.OFFLINE) {
+        val current = _navState.value
+        if (current.section == HomeSection.OFFLINE) {
             val target = OfflineHierarchyHelper.resolveOfflineBackTarget(
-                currentFolderId = _currentFolderId.value,
-                currentVirtualFolderId = _currentVirtualFolderId.value,
+                currentFolderId = current.folderId,
+                currentVirtualFolderId = current.virtualFolderId,
                 allFolders = allFolders.value
             )
-            if (target != null) {
-                _currentFolderId.value = target.folderId
-                _currentVirtualFolderId.value = target.virtualFolderId
-                _currentFolderName.value = target.folderName
+            _navState.value = if (target != null) {
+                FolderNavState(
+                    section = HomeSection.OFFLINE,
+                    folderId = target.folderId,
+                    virtualFolderId = target.virtualFolderId,
+                    folderName = target.folderName
+                )
             } else {
-                _currentSection.value = HomeSection.HOME
-                _currentFolderId.value = null
-                _currentVirtualFolderId.value = "0"
-                _currentFolderName.value = null
+                FolderNavState()
             }
             return
         }
-        if (_currentSection.value != HomeSection.HOME) {
-            _currentSection.value = HomeSection.HOME
+        if (current.section != HomeSection.HOME) {
+            _navState.value = current.copy(section = HomeSection.HOME)
             return
         }
-        if (_currentVirtualFolderId.value != "0") {
-            val parentId = driveRepository.getParentVirtualId(_currentVirtualFolderId.value)
+        if (current.virtualFolderId != "0") {
+            val parentId = driveRepository.getParentVirtualId(current.virtualFolderId)
             val parentName = if (parentId != "0") {
                 driveRepository.getVirtualFolderName(parentId)
-            } else if (_currentFolderId.value != null) {
-                allFolders.value.find { !it.isVirtual && it.telegramChatId == _currentFolderId.value }?.name
+            } else if (current.folderId != null) {
+                allFolders.value.find { !it.isVirtual && it.telegramChatId == current.folderId }?.name
             } else {
                 null
             }
-            navigateToFolder(_currentFolderId.value, parentId, parentName)
-        } else if (_currentFolderId.value != null) {
+            navigateToFolder(current.folderId, parentId, parentName)
+        } else if (current.folderId != null) {
             navigateToFolder(null, "0", null)
         }
     }
 
     fun createFolder(name: String, isVirtual: Boolean = true, isSecure: Boolean = false) {
+        val nav = _navState.value
         viewModelScope.launch {
             if (isSecure) {
                 driveRepository.createSecureFolder(name)
             } else if (isVirtual) {
-                val parentId = if (_currentVirtualFolderId.value != "0") {
-                    _currentVirtualFolderId.value
-                } else if (_currentFolderId.value != null) {
-                    _currentFolderId.value.toString()
+                val parentId = if (nav.virtualFolderId != "0") {
+                    nav.virtualFolderId
+                } else if (nav.folderId != null) {
+                    nav.folderId.toString()
                 } else {
                     "0"
                 }
@@ -684,13 +679,13 @@ class HomeViewModel @Inject constructor(
 
                 driveRepository.createVirtualFolder(name, parentId, isSecure = isParentSecure)
             } else {
-                if (_currentFolderId.value == null && _currentVirtualFolderId.value == "0") {
+                if (nav.folderId == null && nav.virtualFolderId == "0") {
                     driveRepository.createFolder(name)
                 } else {
-                    val parentId = if (_currentVirtualFolderId.value != "0") {
-                        _currentVirtualFolderId.value
+                    val parentId = if (nav.virtualFolderId != "0") {
+                        nav.virtualFolderId
                     } else {
-                        _currentFolderId.value?.toString() ?: "0"
+                        nav.folderId?.toString() ?: "0"
                     }
                     driveRepository.createVirtualFolder(name, parentId, isSecure = false)
                 }
@@ -705,7 +700,9 @@ class HomeViewModel @Inject constructor(
     fun isPasswordSet() = true
 
     fun fetchItems(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+        val targetFolderId = _navState.value.folderId
+        fetchItemsJob?.cancel()
+        fetchItemsJob = viewModelScope.launch {
             val hasLocalItems = !folderContent.value?.items.isNullOrEmpty()
             if (!hasLocalItems) {
                 _isInitialLoading.value = true
@@ -714,9 +711,9 @@ class HomeViewModel @Inject constructor(
             }
             _isSyncingMetadata.value = true
 
-            driveRepository.fetchFiles(_currentFolderId.value, forceRefresh = forceRefresh)
+            driveRepository.fetchFiles(targetFolderId, forceRefresh = forceRefresh)
 
-            if (_currentFolderId.value == null && !hasLocalItems) {
+            if (targetFolderId == null && !hasLocalItems) {
                 kotlinx.coroutines.withTimeoutOrNull(15000) {
                     driveRepository.getSavedMessagesChatIdFlow().collect { id ->
                         if (id != 0L) {
@@ -780,10 +777,11 @@ class HomeViewModel @Inject constructor(
         newPassword: String?
     ) {
         if (sources.isEmpty()) return
-        val chatId = if (destination == null) _currentFolderId.value
+        val nav = _navState.value
+        val chatId = if (destination == null) nav.folderId
             else destination.targetChatId.takeUnless { destination.isRoot || it == 0L }
         val virtualId = when {
-            destination == null -> _currentVirtualFolderId.value
+            destination == null -> nav.virtualFolderId
             destination.isVirtual && !destination.isRoot -> destination.targetVirtualId.ifBlank { "0" }
             else -> "0"
         }
@@ -878,7 +876,7 @@ class HomeViewModel @Inject constructor(
         driveRepository.estimateOfflineDownloadBytes(items)
 
     fun moveItems(ids: Set<Long>, targetChatId: Long) {
-        val fromChatId = _currentFolderId.value ?: driveRepository.getSavedMessagesChatId()
+        val fromChatId = _navState.value.folderId ?: driveRepository.getSavedMessagesChatId()
         val destination = if (targetChatId == 0L) driveRepository.getSavedMessagesChatId() else targetChatId
 
         if (fromChatId != 0L && fromChatId != destination) {
@@ -961,11 +959,219 @@ class HomeViewModel @Inject constructor(
     }
 }
 
-/** The items on screen, with the place they belong to (so the screen knows they are not stale). */
-data class FolderContent(val key: String, val items: List<DriveItem>)
+/** Atomic folder navigation state so changing section/folder/virtualId triggers a single Flow reload. */
+data class FolderNavState(
+    val section: HomeSection = HomeSection.HOME,
+    val folderId: Long? = null,
+    val virtualFolderId: String = "0",
+    val folderName: String? = null
+)
+
+/**
+ * The items on screen, with pre-split [folders] and [files] computed off the main thread
+ * so Compose never scans thousands of items with `filterIsInstance` during composition.
+ */
+data class FolderContent(
+    val key: String,
+    val items: List<DriveItem>,
+    val folders: List<DriveItem.Folder> = items.filterIsInstance<DriveItem.Folder>(),
+    val files: List<DriveItem.File> = items.filterIsInstance<DriveItem.File>()
+)
 
 fun folderContentKey(section: HomeSection, folderId: Long?, virtualId: String): String =
     "${section.name}_${folderId ?: "root"}_$virtualId"
+
+/** Bounded thread-safe LRU cache of recent [FolderContent] snapshots for instant Back navigation. */
+class FolderContentLruCache(private val maxEntries: Int = 24) {
+    private val map = object : LinkedHashMap<String, FolderContent>(maxEntries + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FolderContent>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    fun get(key: String): FolderContent? = map[key]
+
+    @Synchronized
+    fun put(key: String, value: FolderContent) {
+        map[key] = value
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
+
+    @Synchronized
+    fun size(): Int = map.size
+}
+
+/**
+ * Pure off-main builder that filters, partitions, sorts (using zero-allocation [String.CASE_INSENSITIVE_ORDER]),
+ * deduplicates, and pre-splits [FolderContent.folders] and [FolderContent.files].
+ */
+fun buildSortedFolderContent(
+    key: String,
+    allItems: List<DriveItem>,
+    section: HomeSection,
+    order: SortOrder,
+    ascending: Boolean,
+    filter: FilterType
+): FolderContent {
+    val folders = ArrayList<DriveItem.Folder>()
+    val files = ArrayList<DriveItem.File>()
+    for (item in allItems) {
+        when (item) {
+            is DriveItem.Folder -> {
+                if (!item.isSecure && filter == FilterType.ALL) folders.add(item)
+            }
+            is DriveItem.File -> {
+                val matches = when (filter) {
+                    FilterType.ALL -> true
+                    FilterType.PHOTOS -> item.mimeType.startsWith("image/")
+                    FilterType.VIDEOS -> item.mimeType.startsWith("video/")
+                    FilterType.AUDIO -> item.mimeType.startsWith("audio/")
+                    FilterType.DOCUMENTS -> !item.mimeType.startsWith("image/") &&
+                        !item.mimeType.startsWith("video/") &&
+                        !item.mimeType.startsWith("audio/") &&
+                        !item.isApkFile()
+                    FilterType.APKS -> item.isApkFile()
+                }
+                if (matches) files.add(item)
+            }
+        }
+    }
+
+    val folderComparator: Comparator<DriveItem.Folder> = when (order) {
+        SortOrder.NAME -> if (ascending) {
+            compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+        } else {
+            compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.name }
+        }
+        SortOrder.SIZE -> if (ascending) {
+            compareBy { it.totalSize }
+        } else {
+            compareByDescending { it.totalSize }
+        }
+        SortOrder.DATE -> if (section == HomeSection.TRASH) {
+            if (ascending) compareBy { it.trashedAt ?: it.createdAt }
+            else compareByDescending { it.trashedAt ?: it.createdAt }
+        } else {
+            if (ascending) compareBy { it.createdAt.takeIf { ts -> ts > 0L } ?: it.id }
+            else compareByDescending { it.createdAt.takeIf { ts -> ts > 0L } ?: it.id }
+        }
+    }
+
+    val fileComparator: Comparator<DriveItem.File> = when (order) {
+        SortOrder.NAME -> if (ascending) {
+            compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+        } else {
+            compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.name }
+        }
+        SortOrder.DATE -> if (section == HomeSection.TRASH) {
+            if (ascending) {
+                compareBy<DriveItem.File> { it.trashedAt ?: it.createdAt }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                    .thenBy { it.id }
+            } else {
+                compareByDescending<DriveItem.File> { it.trashedAt ?: it.createdAt }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                    .thenByDescending { it.id }
+            }
+        } else {
+            if (ascending) {
+                compareBy<DriveItem.File> { it.createdAt }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                    .thenBy { it.id }
+            } else {
+                compareByDescending<DriveItem.File> { it.createdAt }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                    .thenByDescending { it.id }
+            }
+        }
+        SortOrder.SIZE -> if (ascending) {
+            compareBy { it.size }
+        } else {
+            compareByDescending { it.size }
+        }
+    }
+
+    folders.sortWith(folderComparator)
+    files.sortWith(fileComparator)
+
+    val seenKeys = HashSet<String>(folders.size + files.size)
+    val uniqueFolders = ArrayList<DriveItem.Folder>(folders.size)
+    for (f in folders) {
+        if (seenKeys.add(f.uniqueKey)) uniqueFolders.add(f)
+    }
+    val uniqueFiles = ArrayList<DriveItem.File>(files.size)
+    for (f in files) {
+        if (seenKeys.add(f.uniqueKey)) uniqueFiles.add(f)
+    }
+    val combined = ArrayList<DriveItem>(uniqueFolders.size + uniqueFiles.size)
+    combined.addAll(uniqueFolders)
+    combined.addAll(uniqueFiles)
+    return FolderContent(
+        key = key,
+        items = combined,
+        folders = uniqueFolders,
+        files = uniqueFiles
+    )
+}
+
+/**
+ * Throttles UI emissions for active move/copy banners so per-item ticks do not recompose HomeScreen
+ * dozens of times per second while copy/move engine behavior remains 100% untouched.
+ * Emits immediately when active job IDs, count, or phase changes, and paces intermediate ticks.
+ */
+fun kotlinx.coroutines.flow.Flow<List<TransferRepository.BackgroundOpProgress>>.paceBackgroundOpsForUi(
+    minIntervalMs: Long = 300L,
+    clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+): kotlinx.coroutines.flow.Flow<List<TransferRepository.BackgroundOpProgress>> = kotlinx.coroutines.flow.channelFlow {
+    var lastSentAt = 0L
+    var lastSignature: List<String>? = null
+    var pending: List<TransferRepository.BackgroundOpProgress>? = null
+    var pendingJob: kotlinx.coroutines.Job? = null
+    val lock = kotlinx.coroutines.sync.Mutex()
+
+    fun structuralSignature(list: List<TransferRepository.BackgroundOpProgress>): List<String> =
+        list.map { "${it.opId}:${it.kind.name}:${it.waitingForNetwork}:${it.waitingFloodSec > 0}:${it.waitingTelegramPacing}" }
+
+    collect { current ->
+        lock.withLock {
+            val now = clockMs()
+            val sig = structuralSignature(current)
+            val isStructuralChange = lastSignature == null || sig != lastSignature
+            val elapsed = now - lastSentAt
+            if (isStructuralChange || elapsed >= minIntervalMs) {
+                pendingJob?.cancel()
+                pendingJob = null
+                pending = null
+                lastSignature = sig
+                lastSentAt = now
+                send(current)
+            } else {
+                pending = current
+                if (pendingJob == null || pendingJob?.isActive != true) {
+                    val waitMs = (minIntervalMs - elapsed).coerceAtLeast(16L)
+                    pendingJob = launch {
+                        kotlinx.coroutines.delay(waitMs)
+                        lock.withLock {
+                            val toEmit = pending ?: return@withLock
+                            pending = null
+                            lastSignature = structuralSignature(toEmit)
+                            lastSentAt = clockMs()
+                            send(toEmit)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lock.withLock {
+        pendingJob?.cancel()
+        pending?.let { send(it) }
+    }
+}
 
 /** Saved list/grid scroll positions per folder, and which folder's position is on screen now. */
 class HomeScrollMemory {

@@ -63,6 +63,12 @@ class SharpPreviewManager @Inject constructor(
         override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
     }
 
+    /**
+     * In-memory index of existing plaintext preview `.jpg` files (`key -> absolutePath`) so Compose
+     * never performs synchronous `File.exists()` / `File.length()` syscalls on the main thread.
+     */
+    private val knownPlainPreviewPaths = ConcurrentHashMap<String, String>()
+
     private val previewKeyLock = Any()
     @Volatile private var cachedPreviewKey: ByteArray? = null
 
@@ -71,6 +77,19 @@ class SharpPreviewManager @Inject constructor(
             // Wipe legacy plaintext `.e.jpg` files, enc_preview_tmp, and stale prev_dec_* on startup (E-01).
             purgeLegacyPlaintextAndTemps()
             trimCache()
+            indexExistingPlainPreviews()
+        }
+    }
+
+    private fun indexExistingPlainPreviews() {
+        runCatching {
+            val dir = PreviewImages.dir(context)
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".jpg") && !f.name.endsWith(".e.jpg") && f.length() > 0L) {
+                    val key = f.name.removeSuffix(".jpg")
+                    knownPlainPreviewPaths[key] = f.absolutePath
+                }
+            }
         }
     }
 
@@ -117,7 +136,11 @@ class SharpPreviewManager @Inject constructor(
     /** Removes cached preview data for deleted files. */
     fun deletePreviewsFor(remoteUniqueIds: Collection<String>) {
         for (uid in remoteUniqueIds) {
-            if (uid.isNotBlank()) encryptedRamCache.remove(PreviewImages.keyOf(uid))
+            if (uid.isNotBlank()) {
+                val key = PreviewImages.keyOf(uid)
+                encryptedRamCache.remove(key)
+                knownPlainPreviewPaths.remove(key)
+            }
         }
         PreviewImages.deletePreviewsFor(context, remoteUniqueIds)
     }
@@ -149,26 +172,33 @@ class SharpPreviewManager @Inject constructor(
     }
 
     /**
-     * Plaintext file path for non-encrypted files ONLY. Always returns null for `[ENC]` files so
-     * no caller can ever receive a plaintext disk path for an encrypted preview.
+     * Plaintext file path for non-encrypted files ONLY (IO-thread disk check). Always returns null
+     * for `[ENC]` files so no caller can ever receive a plaintext disk path for an encrypted preview.
      */
     fun cachedPreview(file: DriveItem.File): String? {
         if (file.isEncrypted || !isEligible(file)) return null
+        val key = keyOf(file)
         val f = previewFile(file)
-        return if (f.exists() && f.length() > 0) f.absolutePath else null
+        return if (f.exists() && f.length() > 0L) {
+            f.absolutePath.also { knownPlainPreviewPaths[key] = it }
+        } else {
+            knownPlainPreviewPaths.remove(key)
+            null
+        }
     }
 
     /**
-     * Coil-ready model if already cached (without network work):
-     * - Normal file: `String` path to `.jpg`
-     * - Encrypted `[ENC]` file: `ByteArray` decrypted in RAM (from RAM LRU cache only, so Main thread does zero disk crypto).
+     * Coil-ready model if already cached in memory (ZERO disk I/O or `File.exists()` on Main thread):
+     * - Normal file: `String` path to `.jpg` from [knownPlainPreviewPaths]
+     * - Encrypted `[ENC]` file: `ByteArray` decrypted in RAM (from RAM LRU cache only).
      */
     fun cachedPreviewModel(file: DriveItem.File): Any? {
         if (!isEligible(file)) return null
+        val key = keyOf(file)
         if (file.isEncrypted) {
-            return encryptedRamCache.get(keyOf(file))
+            return encryptedRamCache.get(key)
         }
-        return cachedPreview(file)
+        return knownPlainPreviewPaths[key]
     }
 
     /** Returns the path of a sharp copy for non-encrypted files. */
@@ -186,16 +216,18 @@ class SharpPreviewManager @Inject constructor(
     /**
      * Makes previews for the first files of an opened folder in the background, so they are already
      * sharp when the user scrolls to them. A new folder replaces the previous list.
+     * All filtering and disk checks happen on [Dispatchers.IO] — zero main-thread work.
      */
     fun prefetch(files: List<DriveItem.File>) {
-        val wanted = files.asSequence()
-            .filter { isEligible(it) && !it.isEncrypted && cachedPreview(it) == null }
-            .take(MAX_PREFETCH)
-            .toList()
         prefetchJob?.cancel()
-        if (wanted.isEmpty()) return
+        if (files.isEmpty()) return
+        val boundedCandidates = if (files.size > MAX_PREFETCH_SCAN) files.subList(0, MAX_PREFETCH_SCAN) else files
         prefetchJob = scope.launch {
             delay(400)
+            val wanted = boundedCandidates.asSequence()
+                .filter { isEligible(it) && !it.isEncrypted && cachedPreview(it) == null }
+                .take(MAX_PREFETCH)
+                .toList()
             wanted.forEach { file ->
                 launch { prefetchPermits.withPermit { loadModel(file, prefetch = true) } }
             }
@@ -307,7 +339,9 @@ class SharpPreviewManager @Inject constructor(
         return if (file.isEncrypted) {
             writeEncryptedPreview(file, kind, source, target)
         } else {
-            if (PreviewImages.write(kind, source, target)) target.absolutePath else null
+            if (PreviewImages.write(kind, source, target)) {
+                target.absolutePath.also { knownPlainPreviewPaths[keyOf(file)] = it }
+            } else null
         }
     }
 
@@ -456,7 +490,9 @@ class SharpPreviewManager @Inject constructor(
             for (f in files.filter { it.exists() }.sortedBy { it.lastModified() }) {
                 if (total <= cap * 3 / 4) break
                 total -= f.length()
-                f.delete()
+                if (f.delete() && f.name.endsWith(".jpg")) {
+                    knownPlainPreviewPaths.remove(f.name.removeSuffix(".jpg"))
+                }
             }
         } catch (_: Exception) {
         }
@@ -479,6 +515,7 @@ class SharpPreviewManager @Inject constructor(
         private const val MAX_PARALLEL = 6
         private const val MAX_PREFETCH_PARALLEL = 2
         private const val MAX_PREFETCH = 36
+        private const val MAX_PREFETCH_SCAN = 96
         private const val VISIBLE_PRIORITY = 12
         private const val PREFETCH_PRIORITY = 4
         private const val POLL_MS = 150L

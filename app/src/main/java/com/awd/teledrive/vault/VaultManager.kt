@@ -1898,7 +1898,7 @@ class VaultManager @Inject constructor(
             val detail = (e as? GalleryTelegram.TelegramError)
                 ?.let { "code=${it.code} msg=${it.message}" }
                 ?: "${e.javaClass.simpleName}: ${e.message}"
-            Log.w(TAG, "upload failed (${info.name}): $detail", e)
+            Log.w(TAG, "upload failed (id=$id): $detail", e)
             setTransfer(id) { it.copy(phase = TransferPhase.FAILED, error = VaultNotice.UPLOAD_FAILED) }
         } finally {
             job.keys?.wipe()
@@ -1962,8 +1962,12 @@ class VaultManager @Inject constructor(
         val localKeys = VaultKeys(liveKeys.vaultKey.copyOf())
         val dir = File(session.tempDir(), entry.id).also { it.mkdirs() }
         val target = File(dir, VaultMeta.cleanName(entry.name))
+        var completed = false
         try {
-            if (target.isFile && target.length() == entry.size) return@withContext target
+            if (target.isFile && target.length() == entry.size) {
+                completed = true
+                return@withContext target
+            }
             val ok = try {
                 FileOutputStream(target).use { out -> downloadAndDecrypt(localKeys, entry, out) }
             } catch (e: CancellationException) {
@@ -1972,12 +1976,15 @@ class VaultManager @Inject constructor(
                 false
             }
             if (!ok || session.currentKeys() == null) {
-                target.delete()
                 if (!ok) emit(VaultNotice.OPEN_FAILED)
                 return@withContext null
             }
+            completed = true
             target
         } finally {
+            if (!completed) {
+                runCatching { target.delete() }
+            }
             localKeys.wipe()
         }
     }

@@ -414,6 +414,7 @@ private fun BrowserMain(
                     onCancel = viewModel::cancelVaultMove
                 )
 
+                val animateItems = (folders.size + files.size + incoming.size) <= 100
                 if (folders.isEmpty() && files.isEmpty() && incoming.isEmpty()) {
                     VaultEmptyState(searching = query.isNotBlank())
                 } else if (grid) {
@@ -433,7 +434,7 @@ private fun BrowserMain(
                                     onToggleSortDirection = viewModel::toggleAscending
                                 )
                             }
-                            items(folders, key = { it.id }) { folder ->
+                            items(folders, key = { it.id }, contentType = { "vault_folder_grid" }) { folder ->
                                 VaultFolderGridCard(
                                     folder = folder,
                                     stats = stats[folder.id],
@@ -441,7 +442,7 @@ private fun BrowserMain(
                                     onClick = { onItemClick(folder) },
                                     onLongClick = { onItemLongClick(folder) },
                                     onMore = { menuEntry = folder },
-                                    modifier = Modifier.animateItem()
+                                    modifier = if (animateItems) Modifier.animateItem() else Modifier
                                 )
                             }
                         }
@@ -454,10 +455,10 @@ private fun BrowserMain(
                                     onToggleSortDirection = viewModel::toggleAscending
                                 )
                             }
-                            items(incoming, key = { "up_" + it.id }) { t ->
-                                VaultIncomingGridCard(t, onClick = { showTransfers = true }, modifier = Modifier.animateItem())
+                            items(incoming, key = { "up_" + it.id }, contentType = { "vault_incoming_grid" }) { t ->
+                                VaultIncomingGridCard(t, onClick = { showTransfers = true }, modifier = if (animateItems) Modifier.animateItem() else Modifier)
                             }
-                            items(files, key = { it.id }) { file ->
+                            items(files, key = { it.id }, contentType = { "vault_file_grid" }) { file ->
                                 VaultFileGridCard(
                                     file = file,
                                     selected = file.id in selection,
@@ -466,7 +467,7 @@ private fun BrowserMain(
                                     onClick = { onItemClick(file) },
                                     onLongClick = { onItemLongClick(file) },
                                     onMore = { menuEntry = file },
-                                    modifier = Modifier.animateItem()
+                                    modifier = if (animateItems) Modifier.animateItem() else Modifier
                                 )
                             }
                         }
@@ -486,7 +487,7 @@ private fun BrowserMain(
                                     modifier = Modifier.padding(horizontal = 16.dp)
                                 )
                             }
-                            items(folders, key = { it.id }) { folder ->
+                            items(folders, key = { it.id }, contentType = { "vault_folder_list" }) { folder ->
                                 VaultFolderListRow(
                                     folder = folder,
                                     stats = stats[folder.id],
@@ -494,7 +495,7 @@ private fun BrowserMain(
                                     onClick = { onItemClick(folder) },
                                     onLongClick = { onItemLongClick(folder) },
                                     onMore = { menuEntry = folder },
-                                    modifier = Modifier.animateItem()
+                                    modifier = if (animateItems) Modifier.animateItem() else Modifier
                                 )
                             }
                         }
@@ -508,10 +509,10 @@ private fun BrowserMain(
                                     modifier = Modifier.padding(horizontal = 16.dp)
                                 )
                             }
-                            items(incoming, key = { "up_" + it.id }) { t ->
-                                VaultIncomingListRow(t, onClick = { showTransfers = true }, modifier = Modifier.animateItem())
+                            items(incoming, key = { "up_" + it.id }, contentType = { "vault_incoming_list" }) { t ->
+                                VaultIncomingListRow(t, onClick = { showTransfers = true }, modifier = if (animateItems) Modifier.animateItem() else Modifier)
                             }
-                            items(files, key = { it.id }) { file ->
+                            items(files, key = { it.id }, contentType = { "vault_file_list" }) { file ->
                                 VaultFileListRow(
                                     file = file,
                                     selected = file.id in selection,
@@ -520,7 +521,7 @@ private fun BrowserMain(
                                     onClick = { onItemClick(file) },
                                     onLongClick = { onItemLongClick(file) },
                                     onMore = { menuEntry = file },
-                                    modifier = Modifier.animateItem()
+                                    modifier = if (animateItems) Modifier.animateItem() else Modifier
                                 )
                             }
                         }

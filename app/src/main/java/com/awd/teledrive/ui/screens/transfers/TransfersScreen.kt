@@ -175,6 +175,7 @@ fun TransfersContent(
                     Text(stringResource(R.string.transfer_empty), style = MaterialTheme.typography.titleMedium)
                 }
             } else {
+                val animateItems = (visibleTransfers.size + pausedMoves.size + activeBackgroundOps.size) <= 100
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -187,14 +188,14 @@ fun TransfersContent(
                                 onResume = { onResumePausedJob(job.jobId) },
                                 onDiscard = { onDiscardPausedJob(job.jobId) },
                                 onDismiss = { onDismissPausedJob(job.jobId) },
-                                modifier = Modifier.animateItem()
+                                modifier = if (animateItems) Modifier.animateItem() else Modifier
                             )
                         }
                         items(activeBackgroundOps, key = { "bg_${it.opId}" }, contentType = { "bg_op" }) { op ->
                             ActiveMoveCopyJobCard(
                                 op = op,
                                 onCancel = { onCancelBackgroundOp(op.opId) },
-                                modifier = Modifier.animateItem()
+                                modifier = if (animateItems) Modifier.animateItem() else Modifier
                             )
                         }
                     }
@@ -203,7 +204,7 @@ fun TransfersContent(
                             transfer = transfer,
                             onCancel = onCancelTransfer,
                             onRemove = onRemoveTransfer,
-                            modifier = Modifier.animateItem()
+                            modifier = if (animateItems) Modifier.animateItem() else Modifier
                         )
                     }
                 }

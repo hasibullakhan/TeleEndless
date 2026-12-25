@@ -62,6 +62,10 @@ jobs:
           fi
           openssl enc -d -aes-256-cbc -salt -pbkdf2 -iter 100000 -in keystore-v2.enc -out "$RUNNER_TEMP/release.jks" -pass "pass:$KEYSTORE_PASSPHRASE"
 
+      - name: Run unit test gate
+        if: steps.check.outputs.exists == 'false'
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
       - name: Build signed release APK
         if: steps.check.outputs.exists == 'false'
         env:

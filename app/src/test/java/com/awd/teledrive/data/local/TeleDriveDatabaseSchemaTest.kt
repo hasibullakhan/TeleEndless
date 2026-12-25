@@ -69,24 +69,43 @@ class TeleDriveDatabaseSchemaTest {
     }
 
     @Test
-    fun migration6to7_indexesMatchRoomGeneratedSchema() {
+    fun migration6to7And7to8_indexesMatchRoomGeneratedSchema() {
         val sql = generatedCreateStatements()
         assertTrue(sql.any { it.startsWith("CREATE TABLE IF NOT EXISTS `drive_items`") })
         assertTrue(sql.any { it.startsWith("CREATE TABLE IF NOT EXISTS `transfers`") })
         TeleDriveDatabase.MIGRATION_6_7_INDEXES.forEach { expectedIndex ->
-            assertTrue("Missing index in Room schema: $expectedIndex\nActual: $sql", expectedIndex in sql)
+            assertTrue("Missing v7 index in Room schema: $expectedIndex\nActual: $sql", expectedIndex in sql)
         }
+        TeleDriveDatabase.MIGRATION_7_8_INDEXES.forEach { expectedIndex ->
+            assertTrue("Missing v8 index in Room schema: $expectedIndex\nActual: $sql", expectedIndex in sql)
+        }
+        assertEquals(5..8, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS)
     }
 
     @Test
     fun backupHelper_keepsSupportedVersionUntouched() {
         val db = tmp.newFile("teledrive.db")
-        writeFakeSqliteHeader(db, userVersion = 7)
+        writeFakeSqliteHeader(db, userVersion = 8)
 
-        assertEquals(DatabaseBackupHelper.InspectionResult.SUPPORTED, DatabaseBackupHelper.inspect(db, 5..7))
-        assertFalse(DatabaseBackupHelper.prepareBeforeOpen(db, 5..7))
+        assertEquals(
+            DatabaseBackupHelper.InspectionResult.SUPPORTED,
+            DatabaseBackupHelper.inspect(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS)
+        )
+        assertFalse(DatabaseBackupHelper.prepareBeforeOpen(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS))
         assertTrue(db.exists())
         assertFalse(File(db.parentFile, "teledrive.db.bak").exists())
+
+        // Also confirm beta.1 (v7) and stable 3.17.10 (v6) upgrade cleanly without backup-wipe.
+        writeFakeSqliteHeader(db, userVersion = 7)
+        assertEquals(
+            DatabaseBackupHelper.InspectionResult.SUPPORTED,
+            DatabaseBackupHelper.inspect(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS)
+        )
+        writeFakeSqliteHeader(db, userVersion = 6)
+        assertEquals(
+            DatabaseBackupHelper.InspectionResult.SUPPORTED,
+            DatabaseBackupHelper.inspect(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS)
+        )
     }
 
     @Test
@@ -96,8 +115,11 @@ class TeleDriveDatabaseSchemaTest {
         val shm = tmp.newFile("teledrive.db-shm")
         writeFakeSqliteHeader(db, userVersion = 99) // downgrade / unknown future version
 
-        assertEquals(DatabaseBackupHelper.InspectionResult.UNSUPPORTED_VERSION, DatabaseBackupHelper.inspect(db, 5..7))
-        assertTrue(DatabaseBackupHelper.prepareBeforeOpen(db, 5..7))
+        assertEquals(
+            DatabaseBackupHelper.InspectionResult.UNSUPPORTED_VERSION,
+            DatabaseBackupHelper.inspect(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS)
+        )
+        assertTrue(DatabaseBackupHelper.prepareBeforeOpen(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS))
         assertFalse(db.exists())
         assertFalse(wal.exists())
         assertFalse(shm.exists())
@@ -106,8 +128,11 @@ class TeleDriveDatabaseSchemaTest {
 
         // Second corrupt file overwrites the single .bak instead of piling up copies.
         db.writeText("not-a-sqlite-file")
-        assertEquals(DatabaseBackupHelper.InspectionResult.CORRUPT_HEADER, DatabaseBackupHelper.inspect(db, 5..7))
-        assertTrue(DatabaseBackupHelper.prepareBeforeOpen(db, 5..7))
+        assertEquals(
+            DatabaseBackupHelper.InspectionResult.CORRUPT_HEADER,
+            DatabaseBackupHelper.inspect(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS)
+        )
+        assertTrue(DatabaseBackupHelper.prepareBeforeOpen(db, TeleDriveDatabase.SUPPORTED_MIGRATION_VERSIONS))
         assertEquals("not-a-sqlite-file", bak.readText())
     }
 }

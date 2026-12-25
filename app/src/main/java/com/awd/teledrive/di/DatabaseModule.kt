@@ -2,7 +2,6 @@ package com.awd.teledrive.di
 
 import android.content.Context
 import androidx.room.Room
-import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.awd.teledrive.data.local.DriveDao
 import com.awd.teledrive.data.local.DriveItemEntity
@@ -21,14 +20,67 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/**
+ * Reference-counted handle around a slot's [TeleDriveDatabase] so `deleteAccountDatabase`
+ * never closes a database connection pool while an in-flight DAO call is executing (F-02).
+ */
+internal class TrackedSlotDatabase(
+    val slot: String,
+    val db: TeleDriveDatabase,
+    private val onLastReleaseClose: (() -> Unit)? = null
+) {
+    private val activeOps = AtomicInteger(0)
+    private val closing = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+
+    fun tryAcquire(): Boolean {
+        while (true) {
+            if (closing.get()) return false
+            val cur = activeOps.get()
+            if (cur < 0) return false
+            if (activeOps.compareAndSet(cur, cur + 1)) {
+                if (closing.get()) {
+                    release()
+                    return false
+                }
+                return true
+            }
+        }
+    }
+
+    fun release() {
+        val remaining = activeOps.decrementAndGet()
+        if (remaining <= 0 && closing.get()) {
+            closeOnce()
+        }
+    }
+
+    fun markForClose() {
+        closing.set(true)
+        if (activeOps.get() <= 0) {
+            closeOnce()
+        }
+    }
+
+    private fun closeOnce() {
+        if (closed.compareAndSet(false, true)) {
+            runCatching { db.close() }
+            runCatching { onLastReleaseClose?.invoke() }
+        }
+    }
+}
 
 @Singleton
 class AccountDatabaseManager @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    private val databases = ConcurrentHashMap<String, TeleDriveDatabase>()
+    private val databases = ConcurrentHashMap<String, TrackedSlotDatabase>()
     private val galleryDatabases = ConcurrentHashMap<String, com.awd.teledrive.gallery.data.GalleryDatabase>()
     private val driveDbResetSlots = ConcurrentHashMap.newKeySet<String>()
     private val prefs = context.getSharedPreferences("teledrive_accounts_store", Context.MODE_PRIVATE)
@@ -37,6 +89,9 @@ class AccountDatabaseManager @Inject constructor(
         prefs.getString("active_account_slot", "default")?.takeIf { it.isNotBlank() } ?: "default"
     )
     val activeSlotId: StateFlow<String> = _activeSlotId.asStateFlow()
+
+    // Atomic snapshot of the currently active slot+database handle (F-02).
+    private val activeHandleRef = AtomicReference<TrackedSlotDatabase?>(null)
 
     /** Returns true once after a slot's Drive database had to be backed up and recreated. */
     fun consumeNeedsFreshDriveSync(slotId: String = _activeSlotId.value): Boolean =
@@ -48,7 +103,7 @@ class AccountDatabaseManager @Inject constructor(
     }
 
     @Synchronized
-    fun getDatabase(slotId: String = _activeSlotId.value): TeleDriveDatabase {
+    internal fun getTrackedDatabase(slotId: String = _activeSlotId.value): TrackedSlotDatabase {
         val clean = slotId.ifBlank { "default" }
         databases[clean]?.let { return it }
         val dbName = getDatabaseName(clean)
@@ -70,7 +125,11 @@ class AccountDatabaseManager @Inject constructor(
             dbName
         )
             .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            .addMigrations(TeleDriveDatabase.MIGRATION_5_6, TeleDriveDatabase.MIGRATION_6_7)
+            .addMigrations(
+                TeleDriveDatabase.MIGRATION_5_6,
+                TeleDriveDatabase.MIGRATION_6_7,
+                TeleDriveDatabase.MIGRATION_7_8
+            )
             .addCallback(object : androidx.room.RoomDatabase.Callback() {
                 override fun onDestructiveMigration(db: SupportSQLiteDatabase) {
                     android.util.Log.w(
@@ -82,8 +141,36 @@ class AccountDatabaseManager @Inject constructor(
             })
             .fallbackToDestructiveMigrationOnDowngrade(true)
             .build()
-        databases[clean] = built
-        return built
+        val tracked = TrackedSlotDatabase(clean, built)
+        databases[clean] = tracked
+        if (clean == _activeSlotId.value.ifBlank { "default" }) {
+            activeHandleRef.set(tracked)
+        }
+        return tracked
+    }
+
+    fun getDatabase(slotId: String = _activeSlotId.value): TeleDriveDatabase =
+        getTrackedDatabase(slotId).db
+
+    /**
+     * Atomically acquires a lease on the currently active slot's database handle so a concurrent
+     * slot switch or account deletion cannot split or close the DB mid-operation (F-02).
+     */
+    internal inline fun <T> withActiveDatabase(block: (TeleDriveDatabase) -> T): T {
+        repeat(3) {
+            val slot = _activeSlotId.value.ifBlank { "default" }
+            val cached = activeHandleRef.get()
+            val handle = if (cached != null && cached.slot == slot) cached else getTrackedDatabase(slot)
+            if (handle.tryAcquire()) {
+                return try {
+                    block(handle.db)
+                } finally {
+                    handle.release()
+                }
+            }
+        }
+        val fallback = getTrackedDatabase(_activeSlotId.value)
+        return block(fallback.db)
     }
 
     private fun getGalleryDatabaseName(slotId: String): String {
@@ -141,9 +228,11 @@ class AccountDatabaseManager @Inject constructor(
         return built
     }
 
+    @Synchronized
     fun switchAccountSlot(slotId: String) {
         val clean = slotId.ifBlank { "default" }
-        getDatabase(clean)
+        val handle = getTrackedDatabase(clean)
+        activeHandleRef.set(handle)
         _activeSlotId.value = clean
     }
 
@@ -152,12 +241,16 @@ class AccountDatabaseManager @Inject constructor(
         val clean = slotId.ifBlank { "default" }
         val dbName = getDatabaseName(clean)
         val existing = databases.remove(clean)
-        try {
-            existing?.close()
-        } catch (_: Exception) {}
-        try {
-            context.deleteDatabase(dbName)
-        } catch (_: Exception) {}
+        if (activeHandleRef.get()?.slot == clean) {
+            activeHandleRef.set(null)
+        }
+        if (existing != null) {
+            // Defer close until in-flight operations finish; delete file immediately once closed.
+            existing.markForClose()
+            runCatching { context.deleteDatabase(dbName) }
+        } else {
+            runCatching { context.deleteDatabase(dbName) }
+        }
         // Gallery Backup's local data for this account (the cloud copies stay in Telegram).
         try {
             galleryDatabases.remove(clean)?.close()
@@ -173,128 +266,152 @@ private class SwitchableDriveDao(
     private val manager: AccountDatabaseManager
 ) : DriveDao {
 
-    private fun currentDao(slotId: String = manager.activeSlotId.value): DriveDao =
+    private fun daoFor(slotId: String): DriveDao =
         manager.getDatabase(slotId).driveDao()
 
+    private inline fun <T> withDao(block: (DriveDao) -> T): T =
+        manager.withActiveDatabase { db -> block(db.driveDao()) }
+
     override fun getAllFoldersFlow(): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getAllFoldersFlow() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getAllFoldersFlow() }
 
     override fun getAllFoldersIncludingTrashedFlow(): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getAllFoldersIncludingTrashedFlow() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getAllFoldersIncludingTrashedFlow() }
 
     override fun getAllFiles(): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getAllFiles() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getAllFiles() }
 
     override fun getAllFilesIncludingTrashedFlow(): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getAllFilesIncludingTrashedFlow() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getAllFilesIncludingTrashedFlow() }
 
     override suspend fun getAllItemsSync(): List<DriveItemEntity> =
-        currentDao().getAllItemsSync()
+        withDao { it.getAllItemsSync() }
 
     override suspend fun getAllFoldersIncludingTrashedSync(): List<DriveItemEntity> =
-        currentDao().getAllFoldersIncludingTrashedSync()
+        withDao { it.getAllFoldersIncludingTrashedSync() }
 
     override suspend fun getFilesByChatSync(chatId: Long): List<DriveItemEntity> =
-        currentDao().getFilesByChatSync(chatId)
+        withDao { it.getFilesByChatSync(chatId) }
 
     override suspend fun getFilesByVirtualParentsSync(virtualParentIds: List<String>): List<DriveItemEntity> =
-        currentDao().getFilesByVirtualParentsSync(virtualParentIds)
+        withDao { it.getFilesByVirtualParentsSync(virtualParentIds) }
 
     override suspend fun getSplitPartsByGroupsInChatSync(chatId: Long, splitGroupIds: List<String>): List<DriveItemEntity> =
-        currentDao().getSplitPartsByGroupsInChatSync(chatId, splitGroupIds)
+        withDao { it.getSplitPartsByGroupsInChatSync(chatId, splitGroupIds) }
 
     override suspend fun updateVirtualFolderParent(virtualId: String, newParentId: String) =
-        currentDao().updateVirtualFolderParent(virtualId, newParentId)
+        withDao { it.updateVirtualFolderParent(virtualId, newParentId) }
 
     override suspend fun splitSiblings(groups: List<String>): List<DriveItemEntity> =
-        currentDao().splitSiblings(groups)
+        withDao { it.splitSiblings(groups) }
 
     override fun getStarredItems(): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getStarredItems() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getStarredItems() }
 
     override fun getTrashedItemsFlow(): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getTrashedItemsFlow() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getTrashedItemsFlow() }
 
     override suspend fun getTrashedItemsSync(): List<DriveItemEntity> =
-        currentDao().getTrashedItemsSync()
+        withDao { it.getTrashedItemsSync() }
 
     override suspend fun getExpiredTrashedItemsSync(cutoffTimestamp: Long): List<DriveItemEntity> =
-        currentDao().getExpiredTrashedItemsSync(cutoffTimestamp)
+        withDao { it.getExpiredTrashedItemsSync(cutoffTimestamp) }
 
     override fun getOfflineItemsFlow(): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getOfflineItemsFlow() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getOfflineItemsFlow() }
 
     override fun getRecentFilesFlow(sinceTimestamp: Long): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getRecentFilesFlow(sinceTimestamp) }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getRecentFilesFlow(sinceTimestamp) }
 
     override fun searchGlobal(query: String): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).searchGlobal(query) }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).searchGlobal(query) }
 
     override fun getItemsFlow(parentChatId: Long, virtualParentId: String): Flow<List<DriveItemEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getItemsFlow(parentChatId, virtualParentId) }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getItemsFlow(parentChatId, virtualParentId) }
+
+    override fun getItemsInVirtualFolderFlow(virtualParentId: String): Flow<List<DriveItemEntity>> =
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getItemsInVirtualFolderFlow(virtualParentId) }
+
+    override fun getItemsInChatRootFlow(parentChatId: Long): Flow<List<DriveItemEntity>> =
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getItemsInChatRootFlow(parentChatId) }
 
     override suspend fun getItemById(id: Long, parentChatId: Long): DriveItemEntity? =
-        currentDao().getItemById(id, parentChatId)
+        withDao { it.getItemById(id, parentChatId) }
 
     override suspend fun getItemsByIdsInChat(parentChatId: Long, ids: List<Long>): List<DriveItemEntity> =
-        currentDao().getItemsByIdsInChat(parentChatId, ids)
+        withDao { it.getItemsByIdsInChat(parentChatId, ids) }
 
     override suspend fun getVirtualFolderById(virtualId: String): DriveItemEntity? =
-        currentDao().getVirtualFolderById(virtualId)
+        withDao { it.getVirtualFolderById(virtualId) }
 
     override suspend fun getItemsByVirtualParentSync(virtualId: String): List<DriveItemEntity> =
-        currentDao().getItemsByVirtualParentSync(virtualId)
+        withDao { it.getItemsByVirtualParentSync(virtualId) }
+
+    override suspend fun getChildVirtualFolderIdsSync(virtualParentId: String): List<String> =
+        withDao { it.getChildVirtualFolderIdsSync(virtualParentId) }
+
+    override suspend fun getSplitPartRowsInChatSync(chatId: Long): List<DriveItemEntity> =
+        withDao { it.getSplitPartRowsInChatSync(chatId) }
+
+    override suspend fun getActiveHeadFilesByChatSync(chatId: Long): List<DriveItemEntity> =
+        withDao { it.getActiveHeadFilesByChatSync(chatId) }
+
+    override suspend fun getActiveHeadFilesByVirtualParentsSync(virtualParentIds: List<String>): List<DriveItemEntity> =
+        withDao { it.getActiveHeadFilesByVirtualParentsSync(virtualParentIds) }
+
+    override suspend fun getStarredItemsSync(): List<DriveItemEntity> =
+        withDao { it.getStarredItemsSync() }
 
     override suspend fun getItemByRemoteUniqueIdOrFileId(uniqueId: String, fileId: Int): DriveItemEntity? =
-        currentDao().getItemByRemoteUniqueIdOrFileId(uniqueId, fileId)
+        withDao { it.getItemByRemoteUniqueIdOrFileId(uniqueId, fileId) }
 
     override suspend fun insertItems(items: List<DriveItemEntity>) =
-        currentDao().insertItems(items)
+        withDao { it.insertItems(items) }
 
     override suspend fun insertItemsPreservingStarred(items: List<DriveItemEntity>, allowUntrash: Boolean) =
-        currentDao().insertItemsPreservingStarred(items, allowUntrash)
+        withDao { it.insertItemsPreservingStarred(items, allowUntrash) }
 
     override suspend fun updateLocalPathByUniqueId(uniqueId: String, path: String?) =
-        currentDao().updateLocalPathByUniqueId(uniqueId, path)
+        withDao { it.updateLocalPathByUniqueId(uniqueId, path) }
 
     override suspend fun updateThumbnailPathByUniqueId(uniqueId: String, path: String) =
-        currentDao().updateThumbnailPathByUniqueId(uniqueId, path)
+        withDao { it.updateThumbnailPathByUniqueId(uniqueId, path) }
 
     override suspend fun updateFileAndThumbnailPathIfChanged(uniqueId: String, path: String): Int =
-        currentDao().updateFileAndThumbnailPathIfChanged(uniqueId, path)
+        withDao { it.updateFileAndThumbnailPathIfChanged(uniqueId, path) }
 
     override suspend fun updateFileAndThumbnailPathsBatch(updates: Map<String, String>): Int =
-        currentDao().updateFileAndThumbnailPathsBatch(updates)
+        withDao { it.updateFileAndThumbnailPathsBatch(updates) }
 
     override suspend fun updateStarred(id: Long, parentChatId: Long, isStarred: Boolean) =
-        currentDao().updateStarred(id, parentChatId, isStarred)
+        withDao { it.updateStarred(id, parentChatId, isStarred) }
 
     override suspend fun updateTrashState(id: Long, parentChatId: Long, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateTrashState(id, parentChatId, isTrashed, trashedAt)
+        withDao { it.updateTrashState(id, parentChatId, isTrashed, trashedAt) }
 
     override suspend fun updateTrashStateBySplitGroup(splitGroupId: String, parentChatId: Long, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateTrashStateBySplitGroup(splitGroupId, parentChatId, isTrashed, trashedAt)
+        withDao { it.updateTrashStateBySplitGroup(splitGroupId, parentChatId, isTrashed, trashedAt) }
 
     override suspend fun updateVirtualFolderTrashState(virtualId: String, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateVirtualFolderTrashState(virtualId, isTrashed, trashedAt)
+        withDao { it.updateVirtualFolderTrashState(virtualId, isTrashed, trashedAt) }
 
     override suspend fun updateTrashStateByVirtualParent(virtualParentId: String, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateTrashStateByVirtualParent(virtualParentId, isTrashed, trashedAt)
+        withDao { it.updateTrashStateByVirtualParent(virtualParentId, isTrashed, trashedAt) }
 
     override suspend fun updateTrashStateByChat(chatId: Long, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateTrashStateByChat(chatId, isTrashed, trashedAt)
+        withDao { it.updateTrashStateByChat(chatId, isTrashed, trashedAt) }
 
     override suspend fun updateTrashStateByIdsInChat(chatId: Long, ids: List<Long>, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateTrashStateByIdsInChat(chatId, ids, isTrashed, trashedAt)
+        withDao { it.updateTrashStateByIdsInChat(chatId, ids, isTrashed, trashedAt) }
 
     override suspend fun updateTrashStateBySplitGroupsInChat(chatId: Long, splitGroups: List<String>, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateTrashStateBySplitGroupsInChat(chatId, splitGroups, isTrashed, trashedAt)
+        withDao { it.updateTrashStateBySplitGroupsInChat(chatId, splitGroups, isTrashed, trashedAt) }
 
     override suspend fun updateVirtualFoldersTrashState(virtualIds: List<String>, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateVirtualFoldersTrashState(virtualIds, isTrashed, trashedAt)
+        withDao { it.updateVirtualFoldersTrashState(virtualIds, isTrashed, trashedAt) }
 
     override suspend fun updateTrashStateByVirtualParents(virtualParentIds: List<String>, isTrashed: Boolean, trashedAt: Long?) =
-        currentDao().updateTrashStateByVirtualParents(virtualParentIds, isTrashed, trashedAt)
+        withDao { it.updateTrashStateByVirtualParents(virtualParentIds, isTrashed, trashedAt) }
 
     override suspend fun batchUpdateTrashState(
         idsByChat: Map<Long, List<Long>>,
@@ -303,96 +420,96 @@ private class SwitchableDriveDao(
         chatIds: List<Long>,
         isTrashed: Boolean,
         trashedAt: Long?
-    ) = currentDao().batchUpdateTrashState(idsByChat, splitGroupsByChat, virtualIds, chatIds, isTrashed, trashedAt)
+    ) = withDao { it.batchUpdateTrashState(idsByChat, splitGroupsByChat, virtualIds, chatIds, isTrashed, trashedAt) }
 
     override suspend fun batchApplyReconciledStates(
         trashUpdates: List<DriveDao.TrashStateUpdate>,
         starUpdates: List<DriveDao.StarStateUpdate>
-    ) = currentDao().batchApplyReconciledStates(trashUpdates, starUpdates)
+    ) = withDao { it.batchApplyReconciledStates(trashUpdates, starUpdates) }
 
     override suspend fun updateOfflineState(id: Long, parentChatId: Long, isOffline: Boolean, offlinePath: String?) =
-        currentDao().updateOfflineState(id, parentChatId, isOffline, offlinePath)
+        withDao { it.updateOfflineState(id, parentChatId, isOffline, offlinePath) }
 
     override suspend fun updateVirtualFolderOfflineState(virtualId: String, isOffline: Boolean) =
-        currentDao().updateVirtualFolderOfflineState(virtualId, isOffline)
+        withDao { it.updateVirtualFolderOfflineState(virtualId, isOffline) }
 
     override suspend fun updateVirtualParent(messageId: Long, virtualFolderId: String) =
-        currentDao().updateVirtualParent(messageId, virtualFolderId)
+        withDao { it.updateVirtualParent(messageId, virtualFolderId) }
 
     override suspend fun updateVirtualParentInChat(messageId: Long, chatId: Long, virtualFolderId: String) =
-        currentDao().updateVirtualParentInChat(messageId, chatId, virtualFolderId)
+        withDao { it.updateVirtualParentInChat(messageId, chatId, virtualFolderId) }
 
     override suspend fun updateVirtualParentByIdsInChat(chatId: Long, ids: List<Long>, virtualFolderId: String) =
-        currentDao().updateVirtualParentByIdsInChat(chatId, ids, virtualFolderId)
+        withDao { it.updateVirtualParentByIdsInChat(chatId, ids, virtualFolderId) }
 
     override suspend fun batchUpdateVirtualParentInChat(chatId: Long, ids: List<Long>, virtualFolderId: String) =
-        currentDao().batchUpdateVirtualParentInChat(chatId, ids, virtualFolderId)
+        withDao { it.batchUpdateVirtualParentInChat(chatId, ids, virtualFolderId) }
 
     override suspend fun renameItem(id: Long, parentChatId: Long, newName: String) =
-        currentDao().renameItem(id, parentChatId, newName)
+        withDao { it.renameItem(id, parentChatId, newName) }
 
     override suspend fun renameVirtualFolderByVirtualId(virtualId: String, newName: String) =
-        currentDao().renameVirtualFolderByVirtualId(virtualId, newName)
+        withDao { it.renameVirtualFolderByVirtualId(virtualId, newName) }
 
     override suspend fun deleteItemCompletely(id: Long, parentChatId: Long) =
-        currentDao().deleteItemCompletely(id, parentChatId)
+        withDao { it.deleteItemCompletely(id, parentChatId) }
 
     override suspend fun deleteItemsByIdsInChat(chatId: Long, ids: List<Long>) =
-        currentDao().deleteItemsByIdsInChat(chatId, ids)
+        withDao { it.deleteItemsByIdsInChat(chatId, ids) }
 
     override suspend fun batchDeleteItems(itemsByChat: Map<Long, List<Long>>) =
-        currentDao().batchDeleteItems(itemsByChat)
+        withDao { it.batchDeleteItems(itemsByChat) }
 
     override suspend fun deleteItemsByChat(chatId: Long) =
-        currentDao().deleteItemsByChat(chatId)
+        withDao { it.deleteItemsByChat(chatId) }
 
     override suspend fun getActiveFileIdsByChatSync(chatId: Long): List<Long> =
-        currentDao().getActiveFileIdsByChatSync(chatId)
+        withDao { it.getActiveFileIdsByChatSync(chatId) }
 
     override suspend fun deleteActiveFilesByIdsInChat(chatId: Long, idsToDelete: List<Long>) =
-        currentDao().deleteActiveFilesByIdsInChat(chatId, idsToDelete)
+        withDao { it.deleteActiveFilesByIdsInChat(chatId, idsToDelete) }
 
     override suspend fun deleteFilesByChatNotInList(chatId: Long, keepIds: List<Long>) =
-        currentDao().deleteFilesByChatNotInList(chatId, keepIds)
+        withDao { it.deleteFilesByChatNotInList(chatId, keepIds) }
 
     override suspend fun clearAllThumbnailPaths() =
-        currentDao().clearAllThumbnailPaths()
+        withDao { it.clearAllThumbnailPaths() }
 
     override suspend fun clearAllLocalPaths() =
-        currentDao().clearAllLocalPaths()
+        withDao { it.clearAllLocalPaths() }
 
     override suspend fun resetAllFileVirtualParents() =
-        currentDao().resetAllFileVirtualParents()
+        withDao { it.resetAllFileVirtualParents() }
 
     override suspend fun cleanupZeroChatPhysicalFolders(savedChatId: Long) =
-        currentDao().cleanupZeroChatPhysicalFolders(savedChatId)
+        withDao { it.cleanupZeroChatPhysicalFolders(savedChatId) }
 
     override suspend fun cleanupAllZeroChatItems(savedChatId: Long) =
-        currentDao().cleanupAllZeroChatItems(savedChatId)
+        withDao { it.cleanupAllZeroChatItems(savedChatId) }
 
     override suspend fun getRecoveredFolderVirtualIds(): List<String> =
-        currentDao().getRecoveredFolderVirtualIds()
+        withDao { it.getRecoveredFolderVirtualIds() }
 
     override suspend fun deleteRecoveredFolders() =
-        currentDao().deleteRecoveredFolders()
+        withDao { it.deleteRecoveredFolders() }
 
     override suspend fun cleanupRecoveredFoldersAndRescueChildren(): List<String> =
-        currentDao().cleanupRecoveredFoldersAndRescueChildren()
+        withDao { it.cleanupRecoveredFoldersAndRescueChildren() }
 
     override suspend fun updateVirtualParentByOldParent(oldParentId: String, newParentId: String) =
-        currentDao().updateVirtualParentByOldParent(oldParentId, newParentId)
+        withDao { it.updateVirtualParentByOldParent(oldParentId, newParentId) }
 
     override suspend fun getAllVirtualFoldersSync(): List<DriveItemEntity> =
-        currentDao().getAllVirtualFoldersSync()
+        withDao { it.getAllVirtualFoldersSync() }
 
     override suspend fun deleteAllVirtualFolders() =
-        currentDao().deleteAllVirtualFolders()
+        withDao { it.deleteAllVirtualFolders() }
 
     override suspend fun syncVirtualFolders(entities: List<DriveItemEntity>, allowUntrash: Boolean) =
-        currentDao().syncVirtualFolders(entities, allowUntrash)
+        withDao { it.syncVirtualFolders(entities, allowUntrash) }
 
     override fun getCloudFileTypeStats(): Flow<List<DriveDao.FileTypeStat>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getCloudFileTypeStats() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getCloudFileTypeStats() }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -400,56 +517,59 @@ private class SwitchableTransferDao(
     private val manager: AccountDatabaseManager
 ) : TransferDao {
 
-    private fun currentDao(slotId: String = manager.activeSlotId.value): TransferDao =
+    private fun daoFor(slotId: String): TransferDao =
         manager.getDatabase(slotId).transferDao()
 
+    private inline fun <T> withDao(block: (TransferDao) -> T): T =
+        manager.withActiveDatabase { db -> block(db.transferDao()) }
+
     override fun getAllTransfersFlow(): Flow<List<TransferEntity>> =
-        manager.activeSlotId.flatMapLatest { slot -> currentDao(slot).getAllTransfersFlow() }
+        manager.activeSlotId.flatMapLatest { slot -> daoFor(slot).getAllTransfersFlow() }
 
     override suspend fun getTransferByUniqueId(uniqueId: String): TransferEntity? =
-        currentDao().getTransferByUniqueId(uniqueId)
+        withDao { it.getTransferByUniqueId(uniqueId) }
 
     override suspend fun getTransferByFileId(fileId: Int): TransferEntity? =
-        currentDao().getTransferByFileId(fileId)
+        withDao { it.getTransferByFileId(fileId) }
 
     override suspend fun getTransferByLocalPath(path: String): TransferEntity? =
-        currentDao().getTransferByLocalPath(path)
+        withDao { it.getTransferByLocalPath(path) }
 
     override suspend fun insertTransfer(transfer: TransferEntity) =
-        currentDao().insertTransfer(transfer)
+        withDao { it.insertTransfer(transfer) }
 
     override suspend fun insertTransfers(transfers: List<TransferEntity>) =
-        currentDao().insertTransfers(transfers)
+        withDao { it.insertTransfers(transfers) }
 
     override suspend fun deleteTransfer(uniqueId: String) =
-        currentDao().deleteTransfer(uniqueId)
+        withDao { it.deleteTransfer(uniqueId) }
 
     override suspend fun clearCompleted() =
-        currentDao().clearCompleted()
+        withDao { it.clearCompleted() }
 
     override suspend fun clearAll() =
-        currentDao().clearAll()
+        withDao { it.clearAll() }
 
     override suspend fun clearStaleDownloads() =
-        currentDao().clearStaleDownloads()
+        withDao { it.clearStaleDownloads() }
 
     override suspend fun updateProgress(uniqueId: String, progress: Float, status: String, downloadedSize: Long) =
-        currentDao().updateProgress(uniqueId, progress, status, downloadedSize)
+        withDao { it.updateProgress(uniqueId, progress, status, downloadedSize) }
 
     override suspend fun updateProgressOnly(uniqueId: String, progress: Float, status: String) =
-        currentDao().updateProgressOnly(uniqueId, progress, status)
+        withDao { it.updateProgressOnly(uniqueId, progress, status) }
 
     override suspend fun updateProgressFull(uniqueId: String, progress: Float, status: String, size: Long) =
-        currentDao().updateProgressFull(uniqueId, progress, status, size)
+        withDao { it.updateProgressFull(uniqueId, progress, status, size) }
 
     override suspend fun updateUniqueId(oldUniqueId: String, newUniqueId: String) =
-        currentDao().updateUniqueId(oldUniqueId, newUniqueId)
+        withDao { it.updateUniqueId(oldUniqueId, newUniqueId) }
 
     override suspend fun updateFileId(uniqueId: String, fileId: Int) =
-        currentDao().updateFileId(uniqueId, fileId)
+        withDao { it.updateFileId(uniqueId, fileId) }
 
     override suspend fun updateLocalPath(uniqueId: String, path: String) =
-        currentDao().updateLocalPath(uniqueId, path)
+        withDao { it.updateLocalPath(uniqueId, path) }
 }
 
 @Module

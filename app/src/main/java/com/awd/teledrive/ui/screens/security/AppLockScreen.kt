@@ -104,6 +104,7 @@ fun AppLockScreen(viewModel: SecurityViewModel) {
         properties = DialogProperties(
             dismissOnBackPress = true,
             dismissOnClickOutside = false,
+            securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn,
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false
         )

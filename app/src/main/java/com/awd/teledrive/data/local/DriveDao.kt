@@ -78,6 +78,21 @@ interface DriveDao {
     """)
     fun getItemsFlow(parentChatId: Long, virtualParentId: String): Flow<List<DriveItemEntity>>
 
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isTrashed = 0 AND virtualParentId = :virtualParentId
+        ORDER BY isFolder DESC, createdAt DESC, id DESC
+    """)
+    fun getItemsInVirtualFolderFlow(virtualParentId: String): Flow<List<DriveItemEntity>>
+
+    @Query("""
+        SELECT * FROM drive_items
+        WHERE isTrashed = 0 AND parentChatId = :parentChatId
+          AND (virtualParentId IS NULL OR virtualParentId = '0' OR virtualParentId = CAST(:parentChatId AS TEXT))
+        ORDER BY isFolder DESC, createdAt DESC, id DESC
+    """)
+    fun getItemsInChatRootFlow(parentChatId: Long): Flow<List<DriveItemEntity>>
+
     @Query("SELECT * FROM drive_items WHERE id = :id AND parentChatId = :parentChatId LIMIT 1")
     suspend fun getItemById(id: Long, parentChatId: Long): DriveItemEntity?
 
@@ -89,6 +104,21 @@ interface DriveDao {
 
     @Query("SELECT * FROM drive_items WHERE virtualParentId = :virtualId")
     suspend fun getItemsByVirtualParentSync(virtualId: String): List<DriveItemEntity>
+
+    @Query("SELECT virtualId FROM drive_items WHERE isFolder = 1 AND isVirtual = 1 AND virtualParentId = :virtualParentId AND virtualId IS NOT NULL")
+    suspend fun getChildVirtualFolderIdsSync(virtualParentId: String): List<String>
+
+    @Query("SELECT * FROM drive_items WHERE isFolder = 0 AND parentChatId = :chatId AND splitGroupId IS NOT NULL")
+    suspend fun getSplitPartRowsInChatSync(chatId: Long): List<DriveItemEntity>
+
+    @Query("SELECT * FROM drive_items WHERE isFolder = 0 AND isTrashed = 0 AND parentChatId = :chatId AND partIndex = 0")
+    suspend fun getActiveHeadFilesByChatSync(chatId: Long): List<DriveItemEntity>
+
+    @Query("SELECT * FROM drive_items WHERE isFolder = 0 AND isTrashed = 0 AND virtualParentId IN (:virtualParentIds) AND partIndex = 0")
+    suspend fun getActiveHeadFilesByVirtualParentsSync(virtualParentIds: List<String>): List<DriveItemEntity>
+
+    @Query("SELECT * FROM drive_items WHERE isStarred = 1")
+    suspend fun getStarredItemsSync(): List<DriveItemEntity>
 
     @Query("SELECT * FROM drive_items WHERE (remoteUniqueId = :uniqueId AND :uniqueId != '') OR (telegramFileId = :fileId AND :fileId != 0) LIMIT 1")
     suspend fun getItemByRemoteUniqueIdOrFileId(uniqueId: String, fileId: Int): DriveItemEntity?

@@ -34,7 +34,9 @@ data class SplitUploadJob(
     /** The whole file, kept in the job folder until the last part is cut. Null for 3.14.2-beta jobs. */
     val sourcePath: String? = null,
     /** Bytes per part (the last part is smaller). 0 for 3.14.2-beta jobs. */
-    val partSize: Long = 0L
+    val partSize: Long = 0L,
+    /** Lowercase hex SHA-256 of the full plaintext source file (empty for pre-3.18.0-beta.2 jobs). */
+    val sha256: String = ""
 ) {
     val isComplete: Boolean get() = doneIds.size >= partCount
     val nextPart: Int get() = doneIds.size
@@ -149,6 +151,31 @@ object SplitParts {
             tmp.delete()
         }
         return dest
+    }
+
+    /** Computes lowercase hex SHA-256 of [file] using a bounded 256 KB buffer. */
+    fun computeSha256(file: File): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(256 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return toHex(md.digest())
+    }
+
+    fun toHex(bytes: ByteArray): String {
+        val hex = CharArray(bytes.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hex[i * 2] = digits[v ushr 4]
+            hex[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hex)
     }
 }
 

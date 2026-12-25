@@ -63,39 +63,76 @@ class TelegramClient @Inject constructor() {
         _slotFileUpdates.asSharedFlow()
 
     /**
-     * TDLib's callback only queues an update here; one pump delivers them in order. Critical
-     * non-file updates (send succeeded/failed, auth, connection) suspend rather than drop, while
-     * high-volume [TdApi.UpdateFile] progress packets use non-blocking dispatch so a slow transfer
-     * collector can never deadlock the pump and starve Gallery/Vault/Drive uploads.
+     * Bounded TDLib update channels (F-02):
+     * - [fileUpdateInbox] carries high-volume [TdApi.UpdateFile] progress packets with bounded capacity
+     *   and [BufferOverflow.DROP_OLDEST] so transfer floods never cause unbounded heap growth or stall
+     *   folder navigation.
+     * - [criticalInbox] carries auth, connection, message-send, and delete updates with bounded capacity;
+     *   if momentarily full from the TDLib callback thread, overflow falls back to an async suspending
+     *   send on [scope] so critical auth/message-state updates are NEVER dropped.
      */
     private class Queued(val slot: String, val update: TdApi.Object, val active: Boolean)
-    private val inbox = Channel<Queued>(Channel.UNLIMITED)
+    private val fileUpdateInbox = Channel<Queued>(
+        capacity = FILE_INBOX_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    private val criticalInbox = Channel<Queued>(
+        capacity = CRITICAL_INBOX_CAPACITY,
+        onBufferOverflow = BufferOverflow.SUSPEND
+    )
 
     @Volatile
     private var isNativeLoaded = false
 
+    companion object {
+        const val FILE_INBOX_CAPACITY = 2048
+        const val CRITICAL_INBOX_CAPACITY = 4096
+    }
+
     init {
         scope.launch {
-            for (item in inbox) {
+            for (item in fileUpdateInbox) {
                 try {
-                    if (item.update is TdApi.UpdateFile) {
-                        _slotFileUpdates.tryEmit(item.slot to item.update)
-                        _slotUpdates.tryEmit(SlotTdUpdate(item.slot, item.update))
-                        if (item.active) _updates.tryEmit(item.update)
-                    } else {
-                        _slotUpdates.emit(SlotTdUpdate(item.slot, item.update))
-                        if (item.active) _updates.emit(item.update)
-                    }
+                    val fileUpdate = item.update as? TdApi.UpdateFile ?: continue
+                    _slotFileUpdates.tryEmit(item.slot to fileUpdate)
+                    _slotUpdates.tryEmit(SlotTdUpdate(item.slot, fileUpdate))
+                    if (item.active) _updates.tryEmit(fileUpdate)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e("TelegramClient", "Update delivery failed", e)
+                    Log.e("TelegramClient", "File update delivery failed", e)
+                    CrashLog.recordTdException(item.slot, e)
+                }
+            }
+        }
+        scope.launch {
+            for (item in criticalInbox) {
+                try {
+                    _slotUpdates.emit(SlotTdUpdate(item.slot, item.update))
+                    if (item.active) _updates.emit(item.update)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("TelegramClient", "Critical update delivery failed", e)
                     CrashLog.recordTdException(item.slot, e)
                 }
             }
         }
         ensureNativeLoaded()
         getOrCreateClient("default")
+    }
+
+    private fun enqueueIncomingUpdate(slot: String, update: TdApi.Object, active: Boolean) {
+        val queued = Queued(slot, update, active)
+        if (update is TdApi.UpdateFile) {
+            fileUpdateInbox.trySend(queued)
+        } else {
+            val sent = criticalInbox.trySend(queued)
+            if (sent.isFailure && !sent.isClosed) {
+                // Bounded channel momentarily saturated: never drop critical auth/message-state updates.
+                scope.launch { criticalInbox.send(queued) }
+            }
+        }
     }
 
     private fun ensureNativeLoaded() {
@@ -142,7 +179,7 @@ class TelegramClient @Inject constructor() {
                     if ((update as? TdApi.UpdateAuthorizationState)?.authorizationState is TdApi.AuthorizationStateClosed) {
                         lifecycleCoordinator.onAuthorizationStateClosed(cleanSlot)
                     }
-                    inbox.trySend(Queued(cleanSlot, update, _activeSlotId.value == cleanSlot))
+                    enqueueIncomingUpdate(cleanSlot, update, _activeSlotId.value == cleanSlot)
                 },
                 tdExceptionHandler,
                 tdExceptionHandler

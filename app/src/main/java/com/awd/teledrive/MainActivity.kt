@@ -428,32 +428,17 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
     }
 
-    private fun checkAndRequestPermissions() {
-        val permissions = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-            permissions.add(Manifest.permission.READ_MEDIA_IMAGES)
-            permissions.add(Manifest.permission.READ_MEDIA_VIDEO)
-            permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
-        } else {
-            permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            permissions.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
-        permissions.add(Manifest.permission.CAMERA)
-
-        // Android 14+: "Select photos" grants only READ_MEDIA_VISUAL_USER_SELECTED. Respect that choice
-        // instead of asking again on every start (Gallery backup offers "Allow all" when needed).
-        val partialMedia = Build.VERSION.SDK_INT >= 34 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
-        if (Build.VERSION.SDK_INT >= 34) permissions.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-        val missing = permissions.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }.filterNot { p ->
-            partialMedia && (p == Manifest.permission.READ_MEDIA_IMAGES || p == Manifest.permission.READ_MEDIA_VIDEO ||
-                p == Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-        }
-        if (missing.isNotEmpty()) {
-            requestPermissionLauncher.launch(missing.toTypedArray())
+    /**
+     * H-01 / Part B #4: Never prompt for CAMERA or broad media/storage permissions at cold launch.
+     * Camera is requested at feature-use in HomeScreen / VaultSettingsUi, and Gallery media access is
+     * requested at feature-use in GalleryBackupSettingsScreen. Only optional POST_NOTIFICATIONS
+     * (Android 13+) is checked here, deferred after first frame.
+     */
+    private fun checkAndRequestNotificationPermissionOnly() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val perm = Manifest.permission.POST_NOTIFICATIONS
+        if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissionLauncher.launch(arrayOf(perm))
         }
     }
 
@@ -494,26 +479,23 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
         handleShortcutIntent(intent)
         handleShareIntent(intent)
-        checkAndRequestPermissions()
 
-        // Gallery Backup: restore its background jobs for the open account (no work if it is off).
-        try { galleryRepository.onAppStart() } catch (_: Exception) {}
-
-        // Folder Sync was removed (3.9.7-beta): stop its old background jobs on updated phones.
-        try { workerManager.cancelRemovedFolderSyncWork() } catch (_: Exception) {}
-        // Keeps the cache inside its limit by itself (oldest go first, no popup).
-        try { cacheJanitor.start() } catch (_: Exception) {}
-        // E-01: Purge any leftover decrypted preview temp files (prev_dec_*) or legacy plaintext .e.jpg on cold start.
+        // Defer non-critical cold-start housekeeping off the first frame so launch feels instant (Part B #4).
         lifecycleScope.launch(Dispatchers.IO) {
-            runCatching {
-                com.awd.teledrive.data.repository.PreviewImages.purgeEncryptedArtifacts(applicationContext)
-            }
+            kotlinx.coroutines.delay(1_200L)
+            runCatching { com.awd.teledrive.data.repository.PreviewImages.purgeEncryptedArtifacts(applicationContext) }
+            runCatching { galleryRepository.onAppStart() }
+            runCatching { workerManager.cancelRemovedFolderSyncWork() }
+            runCatching { cacheJanitor.start() }
+        }
+        window.decorView.post {
+            checkAndRequestNotificationPermissionOnly()
         }
 
         lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
                 when (event) {
-                    // App lock: re-lock after 1 minute in the background (see SecurityViewModel).
+                    // App lock: re-lock after background delay using monotonic elapsedRealtime (see SecurityViewModel).
                     Lifecycle.Event.ON_START -> {
                         securityViewModel.onAppStarted(); vaultSession.onAppStarted()
                         try { cacheJanitor.setAppInForeground(true) } catch (_: Exception) {}
@@ -530,12 +512,16 @@ class MainActivity : AppCompatActivity() {
             },
         )
 
-        // Vault: no screenshots / recent-apps preview while the Vault is open (see VaultSession.windowSecure).
+        // Vault & App Lock: apply FLAG_SECURE strictly while Vault or App Lock screen is shown (E-03).
         lifecycleScope.launch {
-            vaultSession.windowSecure.collect { secure ->
-                if (secure) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            }
+            kotlinx.coroutines.flow.combine(
+                vaultSession.windowSecure,
+                securityViewModel.isLocked
+            ) { vaultSec, appLocked -> vaultSec || appLocked }
+                .collect { secure ->
+                    if (secure) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                    else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                }
         }
 
         enableEdgeToEdge()
@@ -553,6 +539,7 @@ class MainActivity : AppCompatActivity() {
             val darkTheme = isDarkModePref ?: systemDark
 
             LaunchedEffect(Unit) {
+                kotlinx.coroutines.delay(2_500L)
                 updateRepository.checkForUpdates(manual = false)
             }
 

@@ -38,6 +38,48 @@ class VaultCloud @Inject constructor(
 
     // ---- key file ------------------------------------------------------------------------------
 
+    companion object {
+        /** Max paginated SearchChatMessages calls per pass when locating Vault key documents (E-04). */
+        const val KEY_SEARCH_MAX_PAGES = 20
+        /** Raised ceiling for Saved Messages history scan fallback (was 400; covers ~500k messages, E-04). */
+        const val KEY_HISTORY_MAX_PAGES = 5_000
+    }
+
+    private suspend fun searchKeyMessagesPaginated(
+        slot: String,
+        chatId: Long,
+        useDocumentFilter: Boolean
+    ): Pair<Boolean, List<TdApi.Message>> {
+        val hits = ArrayList<TdApi.Message>()
+        var anyAnswer = false
+        var fromMessageId = 0L
+        repeat(KEY_SEARCH_MAX_PAGES) {
+            val request = TdApi.SearchChatMessages()
+            request.chatId = chatId
+            request.query = VaultTag.KEY_MARKER
+            request.fromMessageId = fromMessageId
+            request.offset = 0
+            request.limit = 100
+            if (useDocumentFilter) {
+                request.filter = TdApi.SearchMessagesFilterDocument()
+            }
+            val result = telegram.send(slot, request)
+            val messages = searchResultMessages(result) ?: return anyAnswer to hits
+            anyAnswer = true
+            for (m in messages) {
+                if (captionOf(m)?.startsWith(VaultTag.KEY_MARKER) == true) {
+                    hits += m
+                }
+            }
+            val nextId = (result as? TdApi.FoundChatMessages)?.nextFromMessageId ?: 0L
+            if (messages.isEmpty() || nextId == 0L || nextId == fromMessageId) {
+                return anyAnswer to hits
+            }
+            fromMessageId = nextId
+        }
+        return anyAnswer to hits
+    }
+
     /**
      * Finds the newest key file. Success(null) means there is none; failure means Telegram could not
      * be read (never treat that as "no vault": a second vault would be a trap).
@@ -46,21 +88,22 @@ class VaultCloud @Inject constructor(
         var candidate: TdApi.Message? = null
         var anyAnswer = false
 
-        val request = TdApi.SearchChatMessages()
-        request.chatId = chatId
-        request.query = VaultTag.KEY_MARKER
-        request.limit = 50
-        val found = searchResultMessages(telegram.send(slot, request))
-        if (found != null) {
-            anyAnswer = true
-            candidate = found
-                .filter { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }
-                .maxByOrNull { it.id }
+        // Pass 1: paginated document-filtered search (fast path, skips non-document noise).
+        val (docAnswered, docHits) = searchKeyMessagesPaginated(slot, chatId, useDocumentFilter = true)
+        if (docAnswered) anyAnswer = true
+        candidate = docHits.maxByOrNull { it.id }
+
+        // Pass 2: paginated unfiltered search fallback in case TDLib index missed the document filter.
+        if (candidate == null) {
+            val (rawAnswered, rawHits) = searchKeyMessagesPaginated(slot, chatId, useDocumentFilter = false)
+            if (rawAnswered) anyAnswer = true
+            candidate = rawHits.maxByOrNull { it.id }
         }
 
+        // Pass 3: full Saved Messages history walk (bounded at KEY_HISTORY_MAX_PAGES instead of 400).
         if (candidate == null) {
-            // The server search can miss; read the history (newest first) until the key file shows up.
             var pages = 0
+            var hitCap = false
             val complete = telegram.readHistory(slot, chatId) { page ->
                 anyAnswer = true
                 val hit = page.firstOrNull { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }
@@ -68,8 +111,17 @@ class VaultCloud @Inject constructor(
                     candidate = hit
                     false
                 } else {
-                    pages++ < 400
+                    pages++
+                    if (pages >= KEY_HISTORY_MAX_PAGES) {
+                        hitCap = true
+                        false
+                    } else {
+                        true
+                    }
                 }
+            }
+            if (candidate == null && hitCap) {
+                return Result.failure(IllegalStateException("Saved Messages history exceeded safe scan cap ($KEY_HISTORY_MAX_PAGES pages); could not verify absence of Vault key"))
             }
             if (candidate == null && !complete && !anyAnswer) return Result.failure(IllegalStateException("Telegram did not answer"))
             if (candidate == null && !complete) return Result.failure(IllegalStateException("Could not read all of Saved Messages"))
@@ -83,6 +135,11 @@ class VaultCloud @Inject constructor(
             Result.success(CloudKey(message.id, message.date, File(path).readBytes()))
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                if (fileId != 0) runCatching { telegram.send(slot, TdApi.DeleteFile(fileId)) }
+                runCatching { File(path).delete() }
+            }
         }
     }
 
@@ -98,14 +155,12 @@ class VaultCloud @Inject constructor(
         Result.failure(e)
     }
 
-    /** Message ids of every key file in the recent history (to clean up after a password change). */
+    /** Message ids of every key file in Saved Messages (paginated, to clean up after a password change). */
     suspend fun listKeyMessageIds(slot: String, chatId: Long): List<Long> {
-        val request = TdApi.SearchChatMessages()
-        request.chatId = chatId
-        request.query = VaultTag.KEY_MARKER
-        request.limit = 50
-        val found = searchResultMessages(telegram.send(slot, request)) ?: return emptyList()
-        return found.filter { captionOf(it)?.startsWith(VaultTag.KEY_MARKER) == true }.map { it.id }
+        val (_, docHits) = searchKeyMessagesPaginated(slot, chatId, useDocumentFilter = true)
+        if (docHits.isNotEmpty()) return docHits.map { it.id }.distinct()
+        val (_, rawHits) = searchKeyMessagesPaginated(slot, chatId, useDocumentFilter = false)
+        return rawHits.map { it.id }.distinct()
     }
 
     // ---- the vault's files and folders ----------------------------------------------------------

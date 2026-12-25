@@ -1,6 +1,8 @@
 package com.awd.teledrive.ui.screens.security
 
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
+import com.awd.teledrive.data.secure.DriveKeyRing
 import com.awd.teledrive.data.secure.MasterPasswordService
 import com.awd.teledrive.data.secure.SecureSessionManager
 import com.awd.teledrive.data.secure.SecureSettings
@@ -19,7 +21,8 @@ class SecurityViewModel @Inject constructor(
     private val masterPasswordService: MasterPasswordService,
     private val secureSettings: SecureSettings,
     private val secureSessionManager: SecureSessionManager,
-    private val sharpPreviewManager: com.awd.teledrive.data.repository.SharpPreviewManager
+    private val sharpPreviewManager: com.awd.teledrive.data.repository.SharpPreviewManager,
+    private val driveKeyRing: DriveKeyRing
 ) : ViewModel() {
 
     private val _isAppLockEnabled = MutableStateFlow(secureSettings.isAppLockEnabled())
@@ -33,7 +36,7 @@ class SecurityViewModel @Inject constructor(
     /** Chosen time in the background before the app locks again. */
     val lockDelayMs = _lockDelayMs.asStateFlow()
 
-    private var backgroundedAt = 0L
+    private var backgroundedAtElapsed = -1L
 
     // While the system unlock sheet (or PIN screen) is open the app counts as stopped;
     // that must never re-lock the app right after a successful unlock.
@@ -59,7 +62,7 @@ class SecurityViewModel @Inject constructor(
 
     fun onAuthFinished() {
         authInProgress = false
-        backgroundedAt = 0L
+        backgroundedAtElapsed = -1L
     }
 
     fun unlock() {
@@ -67,18 +70,22 @@ class SecurityViewModel @Inject constructor(
         _isLocked.value = false
     }
 
-    fun onAppStopped(now: Long = System.currentTimeMillis()) {
-        if (!authInProgress) backgroundedAt = now
+    /** Records background timestamp using monotonic [SystemClock.elapsedRealtime] (immune to wall-clock changes, E-03). */
+    fun onAppStopped(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+        if (!authInProgress) backgroundedAtElapsed = nowElapsedMs
     }
 
-    fun onAppStarted(now: Long = System.currentTimeMillis()) {
-        val since = backgroundedAt
-        backgroundedAt = 0L
-        if (authInProgress || since == 0L) return
-        if (_isAppLockEnabled.value && now - since >= _lockDelayMs.value) {
+    /** Evaluates background elapsed time using monotonic [SystemClock.elapsedRealtime] (E-03). */
+    fun onAppStarted(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+        val since = backgroundedAtElapsed
+        backgroundedAtElapsed = -1L
+        if (authInProgress || since < 0L) return
+        val elapsed = nowElapsedMs - since
+        if (_isAppLockEnabled.value && (elapsed < 0L || elapsed >= _lockDelayMs.value)) {
             _isLocked.value = true
             secureSessionManager.clearSession()
             sharpPreviewManager.purgeEncryptedPreviews()
+            driveKeyRing.purgeRamCache()
         }
     }
 
@@ -90,6 +97,20 @@ class SecurityViewModel @Inject constructor(
     fun lockSecureMode() {
         secureSessionManager.clearSession()
         sharpPreviewManager.purgeEncryptedPreviews()
+        driveKeyRing.purgeRamCache()
     }
+}
 
+/** Pure monotonic lock-expiry evaluator used by unit tests and [SecurityViewModel] (E-03). */
+object AppLockClockPolicy {
+    fun shouldLock(
+        isEnabled: Boolean,
+        backgroundedAtElapsedMs: Long,
+        nowElapsedMs: Long,
+        lockDelayMs: Long
+    ): Boolean {
+        if (!isEnabled || backgroundedAtElapsedMs < 0L) return false
+        val elapsed = nowElapsedMs - backgroundedAtElapsedMs
+        return elapsed < 0L || elapsed >= lockDelayMs
+    }
 }

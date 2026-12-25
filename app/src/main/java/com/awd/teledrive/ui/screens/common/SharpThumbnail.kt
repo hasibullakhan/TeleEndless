@@ -29,7 +29,11 @@ interface SharpPreviewEntryPoint {
  * caching is explicitly disabled so plaintext JPEG bytes never touch disk (E-01).
  */
 @Composable
-fun rememberThumbnailRequest(file: DriveItem.File?, cachePrefix: String): ImageRequest? {
+fun rememberThumbnailRequest(
+    file: DriveItem.File?,
+    cachePrefix: String,
+    decodeSizePx: Int = 256
+): ImageRequest? {
     if (file == null) return null
     val context = LocalContext.current
     val manager = remember { sharpPreviewManager(context) }
@@ -55,20 +59,22 @@ fun rememberThumbnailRequest(file: DriveItem.File?, cachePrefix: String): ImageR
     }
 
     val model: Any = sharp ?: fullLocalImage ?: baseModel ?: return null
-    val placeholderKey = baseModel?.takeIf { it != model }?.let { "${cachePrefix}_$it" }
-    return remember(model, placeholderKey, file.isEncrypted, file.remoteUniqueId) {
+    val placeholderKey = baseModel?.takeIf { it != model }?.let { "${cachePrefix}_${decodeSizePx}_$it" }
+    return remember(model, placeholderKey, file.isEncrypted, file.remoteUniqueId, decodeSizePx) {
         if (file.isEncrypted) {
-            val memKey = "enc_${cachePrefix}_${file.remoteUniqueId}"
+            val memKey = "enc_${cachePrefix}_${decodeSizePx}_${file.remoteUniqueId}"
             ImageRequest.Builder(context)
                 .data(model)
+                .size(decodeSizePx, decodeSizePx)
                 .memoryCacheKey(memKey)
                 .diskCachePolicy(CachePolicy.DISABLED)
                 .crossfade(120)
                 .build()
         } else {
-            val key = "${cachePrefix}_$model"
+            val key = "${cachePrefix}_${decodeSizePx}_$model"
             ImageRequest.Builder(context)
                 .data(model)
+                .size(decodeSizePx, decodeSizePx)
                 .memoryCacheKey(key)
                 .diskCacheKey(key)
                 .apply { if (placeholderKey != null) placeholderMemoryCacheKey(placeholderKey) }
@@ -84,14 +90,18 @@ private fun sharpPreviewManager(context: Context): SharpPreviewManager =
 
 /**
  * Starts making sharp previews for the first files of the open folder in the background, so they
- * are ready before the user scrolls to them.
+ * are ready before the user scrolls to them. Keying is bounded to the first 36 files so opening a
+ * 2,600+ file folder does zero large-list allocations on the main thread.
  */
 @Composable
 fun PrefetchSharpPreviews(files: List<DriveItem.File>) {
     val context = LocalContext.current
     val manager = remember { sharpPreviewManager(context) }
-    val ids = remember(files) { files.map { it.remoteUniqueId } }
-    androidx.compose.runtime.LaunchedEffect(ids) {
+    val headIds = remember(files) {
+        val count = minOf(files.size, 36)
+        List(count) { idx -> files[idx].remoteUniqueId }
+    }
+    androidx.compose.runtime.LaunchedEffect(headIds) {
         manager.prefetch(files)
     }
 }

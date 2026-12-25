@@ -280,9 +280,23 @@ fun HomeScreen(
     val paused by viewModel.pausedMoves.collectAsState()
     val splits by viewModel.splitNotices.collectAsState()
     val channelDeleteOffer by viewModel.channelDeleteOffer.collectAsState()
+    val deleteOutcome by viewModel.lastDeleteOutcome.collectAsState()
     val listLoadError by viewModel.listLoadError.collectAsState()
     var completionSummaryDialog by remember { mutableStateOf<TransferRepository.BackgroundOpCompletion?>(null) }
     val appContextForToasts = LocalContext.current.applicationContext
+
+    LaunchedEffect(deleteOutcome?.id) {
+        val outcome = deleteOutcome ?: return@LaunchedEffect
+        if (outcome.kind == com.awd.teledrive.data.repository.DeleteOutcomeKind.SUCCESS) {
+            val verb = if (outcome.isPermanent) "Deleted" else "Moved to Trash"
+            val msg = if (outcome.deletedCount > 0) "$verb (${outcome.deletedCount})" else outcome.reason.ifBlank { verb }
+            Toast.makeText(appContextForToasts, msg, Toast.LENGTH_SHORT).show()
+            viewModel.clearDeleteOutcome()
+        } else if (outcome.kind == com.awd.teledrive.data.repository.DeleteOutcomeKind.ALREADY_IN_PROGRESS) {
+            Toast.makeText(appContextForToasts, outcome.reason.ifBlank { "Delete already in progress" }, Toast.LENGTH_SHORT).show()
+            viewModel.clearDeleteOutcome()
+        }
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.backgroundOpCompletedEvents.collect { done ->
@@ -392,8 +406,72 @@ fun HomeScreen(
         )
     }
 
+    deleteOutcome?.takeIf {
+        it.kind != com.awd.teledrive.data.repository.DeleteOutcomeKind.SUCCESS &&
+            it.kind != com.awd.teledrive.data.repository.DeleteOutcomeKind.ALREADY_IN_PROGRESS
+    }?.let { outcome ->
+        val titleText = when (outcome.kind) {
+            com.awd.teledrive.data.repository.DeleteOutcomeKind.PARTIAL ->
+                if (outcome.isPermanent) "Delete partially completed" else "Trash partially completed"
+            com.awd.teledrive.data.repository.DeleteOutcomeKind.OFFLINE -> "Offline — delete not completed"
+            com.awd.teledrive.data.repository.DeleteOutcomeKind.UNVERIFIED -> "Sync in progress"
+            com.awd.teledrive.data.repository.DeleteOutcomeKind.PERMISSION_DENIED -> "Permission required to delete"
+            com.awd.teledrive.data.repository.DeleteOutcomeKind.ACCOUNT_CHANGED -> "Account switched during delete"
+            else -> "Delete could not complete"
+        }
+        AlertDialog(
+            onDismissRequest = viewModel::clearDeleteOutcome,
+            title = { Text(titleText) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Deleted ${outcome.deletedCount} of ${outcome.requestedCount} item(s). ${outcome.failedCount} remaining.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (outcome.reason.isNotBlank()) {
+                        Text(
+                            text = outcome.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (outcome.permissionDeniedChannels.isNotEmpty()) {
+                        Text(
+                            text = "Not allowed in: ${outcome.permissionDeniedChannels.joinToString(", ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (outcome.retryItems.isNotEmpty()) {
+                    Button(
+                        onClick = { viewModel.retryDeleteOutcome(outcome) },
+                        modifier = Modifier.testTag("delete_outcome_retry_button")
+                    ) { Text("Retry (${outcome.retryItems.size})") }
+                } else {
+                    TextButton(
+                        onClick = viewModel::clearDeleteOutcome,
+                        modifier = Modifier.testTag("delete_outcome_ok_button")
+                    ) { Text("OK") }
+                }
+            },
+            dismissButton = if (outcome.retryItems.isNotEmpty()) {
+                {
+                    TextButton(
+                        onClick = viewModel::clearDeleteOutcome,
+                        modifier = Modifier.testTag("delete_outcome_dismiss_button")
+                    ) { Text("Close") }
+                }
+            } else null
+        )
+    }
+
     HomeContent(
         items = items,
+        preSplitFolders = folderContent?.folders,
+        preSplitFiles = folderContent?.files,
         incomingUploadsFlow = viewModel.folderIncomingUploads,
         allFolders = allFolders,
         activeTransferCountFlow = viewModel.activeTransferCount,
@@ -482,6 +560,8 @@ fun HomeScreen(
 @Composable
 fun HomeContent(
     items: List<DriveItem>,
+    preSplitFolders: List<DriveItem.Folder>? = null,
+    preSplitFiles: List<DriveItem.File>? = null,
     incomingUploads: List<HomeIncomingUpload> = emptyList(),
     incomingUploadsFlow: StateFlow<List<HomeIncomingUpload>>? = null,
     allFolders: List<DriveItem.Folder> = emptyList(),
@@ -573,10 +653,10 @@ fun HomeContent(
     onShareFile: (String, DriveItem.File, (Boolean, String?) -> Unit) -> Unit,
     onLogout: () -> Unit
 ) {
+    val resolvedFolders = preSplitFolders ?: remember(items) { items.filterIsInstance<DriveItem.Folder>() }
+    val resolvedFiles = preSplitFiles ?: remember(items) { items.filterIsInstance<DriveItem.File>() }
     // Sharp previews for the first files of this folder start right away (see SharpPreviewManager).
-    com.awd.teledrive.ui.screens.common.PrefetchSharpPreviews(
-        remember(items) { items.filterIsInstance<DriveItem.File>() }
-    )
+    com.awd.teledrive.ui.screens.common.PrefetchSharpPreviews(resolvedFiles)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -2951,6 +3031,8 @@ fun HomeContent(
 
                     HomeItemsBody(
                         items = items,
+                        preSplitFolders = resolvedFolders,
+                        preSplitFiles = resolvedFiles,
                         incomingUploadsFlow = incomingUploadsFlow,
                         fallbackIncomingUploads = incomingUploads,
                         currentSection = currentSection,
@@ -2985,6 +3067,8 @@ fun HomeContent(
 @Composable
 private fun HomeItemsBody(
     items: List<DriveItem>,
+    preSplitFolders: List<DriveItem.Folder>? = null,
+    preSplitFiles: List<DriveItem.File>? = null,
     incomingUploadsFlow: StateFlow<List<HomeIncomingUpload>>?,
     fallbackIncomingUploads: List<HomeIncomingUpload>,
     currentSection: HomeSection,
@@ -3090,8 +3174,8 @@ private fun HomeItemsBody(
         }
     } else {
         val isTrashSection = currentSection == HomeSection.TRASH
-        val folderItems = remember(items) { items.filterIsInstance<DriveItem.Folder>() }
-        val fileItems = remember(items) { items.filterIsInstance<DriveItem.File>() }
+        val folderItems = preSplitFolders ?: remember(items) { items.filterIsInstance<DriveItem.Folder>() }
+        val fileItems = preSplitFiles ?: remember(items) { items.filterIsInstance<DriveItem.File>() }
 
         if (isGridView) {
             LazyVerticalGrid(
@@ -5461,7 +5545,7 @@ fun DriveGridItem(
         return
     }
 
-    val gridImageRequest = rememberThumbnailRequest(item as? DriveItem.File, "grid_thumb")
+    val gridImageRequest = rememberThumbnailRequest(item as? DriveItem.File, "grid_thumb", decodeSizePx = 540)
 
     OutlinedCard(
         modifier = modifier

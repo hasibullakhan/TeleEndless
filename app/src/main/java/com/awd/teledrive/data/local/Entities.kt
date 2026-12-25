@@ -18,7 +18,10 @@ import androidx.room.PrimaryKey
         Index(value = ["virtualParentId"], name = "idx_drive_items_virtual_parent"),
         Index(value = ["isStarred", "isTrashed"], name = "idx_drive_items_starred"),
         Index(value = ["isOffline", "isTrashed"], name = "idx_drive_items_offline"),
-        Index(value = ["splitGroupId", "parentChatId"], name = "idx_drive_items_split_group")
+        Index(value = ["splitGroupId", "parentChatId"], name = "idx_drive_items_split_group"),
+        Index(value = ["virtualParentId", "isTrashed", "isFolder", "createdAt"], name = "idx_drive_items_virtual_browse"),
+        Index(value = ["parentChatId", "isTrashed", "virtualParentId", "isFolder", "createdAt"], name = "idx_drive_items_chat_root_browse"),
+        Index(value = ["isTrashed", "trashedAt"], name = "idx_drive_items_trash_date")
     ]
 )
 data class DriveItemEntity(

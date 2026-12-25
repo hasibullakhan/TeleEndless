@@ -59,6 +59,9 @@ class DriveKeyRing @Inject constructor(
     private val locks = ConcurrentHashMap<String, Mutex>()
     private fun lock(slot: String) = locks.getOrPut(slot) { Mutex() }
 
+    /** RAM-only cache of decoded Drive keys per slot, purged on app lock or logout (E-04). */
+    private val ramKeys = ConcurrentHashMap<String, List<StoredKey>>()
+
     private fun slot(): String = accounts.activeSlotId.value.ifBlank { "default" }
 
     class KeyUnavailableException(message: String) : Exception(message)
@@ -113,9 +116,15 @@ class DriveKeyRing @Inject constructor(
         }
     }
 
+    /** Purges in-memory cached Drive keys (called on app lock / secure session lock, E-04). */
+    fun purgeRamCache() {
+        ramKeys.clear()
+    }
+
     /** Forgets this phone's copy of an account's keys (account removed). The cloud copy stays. */
     fun forget(slot: String) {
         val clean = slot.ifBlank { "default" }
+        ramKeys.remove(clean)
         secureSettings.saveString(PREF_PREFIX + clean, "")
     }
 
@@ -140,15 +149,18 @@ class DriveKeyRing @Inject constructor(
     // ---- local copy (encrypted settings) ------------------------------------------------------------
 
     private fun loadLocal(slot: String): List<StoredKey> {
+        ramKeys[slot]?.let { return it }
         val raw = secureSettings.getString(PREF_PREFIX + slot).orEmpty()
         if (raw.isBlank()) return emptyList()
         return try {
             val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
+            val parsed = (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val pw = o.optString("k")
                 if (isValidKey(pw)) StoredKey(o.optLong("m"), pw) else null
             }
+            if (parsed.isNotEmpty()) ramKeys[slot] = parsed
+            parsed
         } catch (e: Exception) {
             Log.e(TAG, "Local key list unreadable", e)
             emptyList()
@@ -156,6 +168,7 @@ class DriveKeyRing @Inject constructor(
     }
 
     private fun saveLocal(slot: String, keys: List<StoredKey>) {
+        ramKeys[slot] = keys.toList()
         val arr = JSONArray()
         keys.forEach { arr.put(JSONObject().put("m", it.messageId).put("k", it.password)) }
         secureSettings.saveString(PREF_PREFIX + slot, arr.toString())
@@ -211,7 +224,7 @@ class DriveKeyRing @Inject constructor(
 
     private class KeyDownloadFailed : Exception()
 
-    /** The key in a key document; null when its content is not a valid key (skipped). */
+    /** The key in a key document; null when its content is not a valid key (skipped). Deletes TDLib cached file after reading (E-04). */
     private suspend fun readKey(slot: String, message: TdApi.Message): StoredKey? {
         val fileId = (message.content as? TdApi.MessageDocument)?.document?.document?.id ?: return null
         val path = telegram.downloadFile(slot, fileId, 32, 60_000L) ?: throw KeyDownloadFailed()
@@ -222,6 +235,11 @@ class DriveKeyRing @Inject constructor(
         } catch (e: Exception) {
             Log.e(TAG, "Key document unreadable", e)
             null
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                if (fileId != 0) runCatching { telegram.send(slot, TdApi.DeleteFile(fileId)) }
+                runCatching { File(path).delete() }
+            }
         }
     }
 
@@ -242,6 +260,7 @@ class DriveKeyRing @Inject constructor(
             Log.e(TAG, "Could not store the Drive key", e)
             null
         } finally {
+            bytes.fill(0)
             file.delete()
         }
     }

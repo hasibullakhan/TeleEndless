@@ -213,6 +213,7 @@ fun StarredContent(
                 Text(stringResource(R.string.no_starred_items))
             }
         } else {
+            val animateItems = items.size <= 100
             if (isGridView) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
@@ -246,7 +247,7 @@ fun StarredContent(
                             onDownloadClick = {
                                 if (item is DriveItem.File) onDownloadClick(item.id, item.parentChatId, item.name)
                             },
-                            modifier = Modifier.animateItem()
+                            modifier = if (animateItems) Modifier.animateItem() else Modifier
                         )
                     }
                 }
@@ -277,7 +278,7 @@ fun StarredContent(
                             onDownloadClick = {
                                 if (item is DriveItem.File) onDownloadClick(item.id, item.parentChatId, item.name)
                             },
-                            modifier = Modifier.animateItem()
+                            modifier = if (animateItems) Modifier.animateItem() else Modifier
                         )
                     }
                 }

@@ -1,0 +1,398 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 8,
+    "identityHash": "44df52dfabe907169fd94ddb15e99952",
+    "entities": [
+      {
+        "tableName": "drive_items",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `name` TEXT NOT NULL, `size` INTEGER NOT NULL, `mimeType` TEXT NOT NULL, `telegramFileId` INTEGER NOT NULL, `parentChatId` INTEGER NOT NULL, `isFolder` INTEGER NOT NULL, `isStarred` INTEGER NOT NULL, `thumbnailPath` TEXT, `localPath` TEXT, `createdAt` INTEGER NOT NULL, `thumbnailFileId` INTEGER, `remoteUniqueId` TEXT, `thumbnailRemoteUniqueId` TEXT, `splitGroupId` TEXT, `partIndex` INTEGER NOT NULL, `totalParts` INTEGER NOT NULL, `isVirtual` INTEGER NOT NULL, `virtualId` TEXT, `virtualParentId` TEXT, `isSecure` INTEGER NOT NULL, `isEncrypted` INTEGER NOT NULL, `isTrashed` INTEGER NOT NULL, `trashedAt` INTEGER, `isOffline` INTEGER NOT NULL, `offlinePath` TEXT, PRIMARY KEY(`id`, `parentChatId`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "name",
+            "columnName": "name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "size",
+            "columnName": "size",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mimeType",
+            "columnName": "mimeType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "telegramFileId",
+            "columnName": "telegramFileId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "parentChatId",
+            "columnName": "parentChatId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isFolder",
+            "columnName": "isFolder",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isStarred",
+            "columnName": "isStarred",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "thumbnailPath",
+            "columnName": "thumbnailPath",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "localPath",
+            "columnName": "localPath",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "thumbnailFileId",
+            "columnName": "thumbnailFileId",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "remoteUniqueId",
+            "columnName": "remoteUniqueId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "thumbnailRemoteUniqueId",
+            "columnName": "thumbnailRemoteUniqueId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "splitGroupId",
+            "columnName": "splitGroupId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "partIndex",
+            "columnName": "partIndex",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalParts",
+            "columnName": "totalParts",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isVirtual",
+            "columnName": "isVirtual",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "virtualId",
+            "columnName": "virtualId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "virtualParentId",
+            "columnName": "virtualParentId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "isSecure",
+            "columnName": "isSecure",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isEncrypted",
+            "columnName": "isEncrypted",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isTrashed",
+            "columnName": "isTrashed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "trashedAt",
+            "columnName": "trashedAt",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "isOffline",
+            "columnName": "isOffline",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "offlinePath",
+            "columnName": "offlinePath",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id",
+            "parentChatId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_drive_items_folder_lookup",
+            "unique": false,
+            "columnNames": [
+              "parentChatId",
+              "virtualParentId",
+              "isTrashed",
+              "createdAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_folder_lookup` ON `${TABLE_NAME}` (`parentChatId`, `virtualParentId`, `isTrashed`, `createdAt`)"
+          },
+          {
+            "name": "idx_drive_items_type_trash_date",
+            "unique": false,
+            "columnNames": [
+              "isFolder",
+              "isTrashed",
+              "createdAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_type_trash_date` ON `${TABLE_NAME}` (`isFolder`, `isTrashed`, `createdAt`)"
+          },
+          {
+            "name": "idx_drive_items_remote_uid",
+            "unique": false,
+            "columnNames": [
+              "remoteUniqueId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_remote_uid` ON `${TABLE_NAME}` (`remoteUniqueId`)"
+          },
+          {
+            "name": "idx_drive_items_thumb_uid",
+            "unique": false,
+            "columnNames": [
+              "thumbnailRemoteUniqueId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_thumb_uid` ON `${TABLE_NAME}` (`thumbnailRemoteUniqueId`)"
+          },
+          {
+            "name": "idx_drive_items_virtual_id",
+            "unique": false,
+            "columnNames": [
+              "virtualId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_virtual_id` ON `${TABLE_NAME}` (`virtualId`)"
+          },
+          {
+            "name": "idx_drive_items_virtual_parent",
+            "unique": false,
+            "columnNames": [
+              "virtualParentId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_virtual_parent` ON `${TABLE_NAME}` (`virtualParentId`)"
+          },
+          {
+            "name": "idx_drive_items_starred",
+            "unique": false,
+            "columnNames": [
+              "isStarred",
+              "isTrashed"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_starred` ON `${TABLE_NAME}` (`isStarred`, `isTrashed`)"
+          },
+          {
+            "name": "idx_drive_items_offline",
+            "unique": false,
+            "columnNames": [
+              "isOffline",
+              "isTrashed"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_offline` ON `${TABLE_NAME}` (`isOffline`, `isTrashed`)"
+          },
+          {
+            "name": "idx_drive_items_split_group",
+            "unique": false,
+            "columnNames": [
+              "splitGroupId",
+              "parentChatId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_split_group` ON `${TABLE_NAME}` (`splitGroupId`, `parentChatId`)"
+          },
+          {
+            "name": "idx_drive_items_virtual_browse",
+            "unique": false,
+            "columnNames": [
+              "virtualParentId",
+              "isTrashed",
+              "isFolder",
+              "createdAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_virtual_browse` ON `${TABLE_NAME}` (`virtualParentId`, `isTrashed`, `isFolder`, `createdAt`)"
+          },
+          {
+            "name": "idx_drive_items_chat_root_browse",
+            "unique": false,
+            "columnNames": [
+              "parentChatId",
+              "isTrashed",
+              "virtualParentId",
+              "isFolder",
+              "createdAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_chat_root_browse` ON `${TABLE_NAME}` (`parentChatId`, `isTrashed`, `virtualParentId`, `isFolder`, `createdAt`)"
+          },
+          {
+            "name": "idx_drive_items_trash_date",
+            "unique": false,
+            "columnNames": [
+              "isTrashed",
+              "trashedAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_drive_items_trash_date` ON `${TABLE_NAME}` (`isTrashed`, `trashedAt`)"
+          }
+        ]
+      },
+      {
+        "tableName": "transfers",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`remoteUniqueId` TEXT NOT NULL, `fileId` INTEGER NOT NULL, `fileName` TEXT NOT NULL, `progress` REAL NOT NULL, `isDownload` INTEGER NOT NULL, `status` TEXT NOT NULL, `totalSize` INTEGER NOT NULL, `downloadedSize` INTEGER NOT NULL, `localPath` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`remoteUniqueId`))",
+        "fields": [
+          {
+            "fieldPath": "remoteUniqueId",
+            "columnName": "remoteUniqueId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fileId",
+            "columnName": "fileId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fileName",
+            "columnName": "fileName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "progress",
+            "columnName": "progress",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isDownload",
+            "columnName": "isDownload",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalSize",
+            "columnName": "totalSize",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "downloadedSize",
+            "columnName": "downloadedSize",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "localPath",
+            "columnName": "localPath",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "remoteUniqueId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_transfers_file_id",
+            "unique": false,
+            "columnNames": [
+              "fileId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_transfers_file_id` ON `${TABLE_NAME}` (`fileId`)"
+          },
+          {
+            "name": "idx_transfers_local_path",
+            "unique": false,
+            "columnNames": [
+              "localPath"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_transfers_local_path` ON `${TABLE_NAME}` (`localPath`)"
+          },
+          {
+            "name": "idx_transfers_status",
+            "unique": false,
+            "columnNames": [
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_transfers_status` ON `${TABLE_NAME}` (`status`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '44df52dfabe907169fd94ddb15e99952')"
+    ]
+  }
+}

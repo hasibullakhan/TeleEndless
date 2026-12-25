@@ -866,11 +866,15 @@ class TransferRepository @Inject constructor(
      * a single atomic lock so the in-app Download banner appears immediately with exact `0 / N`
      * count and total size instead of trickling in across dozens of TDLib RPCs.
      */
-    fun enqueueDownloadsBatch(entries: List<BatchDownloadEntry>) {
+    fun enqueueDownloadsBatch(
+        entries: List<BatchDownloadEntry>,
+        slot: String? = null
+    ) {
         if (entries.isEmpty()) return
         val enqueuedAt = System.currentTimeMillis()
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val ownerSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            val ownerSlot = slot?.takeIf { it.isNotBlank() }
+                ?: accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
             val droppedCallbacks = mutableListOf<() -> Unit>()
             var enqueuedAny = false
 
@@ -1041,12 +1045,14 @@ class TransferRepository @Inject constructor(
         onDropped: (() -> Unit)? = null,
         isBigUpload: Boolean = UploadLaneScheduler.isBigFile(totalSize),
         bypassUploadLane: Boolean = false,
+        slot: String? = null,
         block: suspend () -> Unit
     ) {
         val enqueuedAt = System.currentTimeMillis()
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val key = if (remoteUniqueId.isNotEmpty()) remoteUniqueId else "temp_${System.currentTimeMillis()}_$fileId"
-            val ownerSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+            val ownerSlot = slot?.takeIf { it.isNotBlank() }
+                ?: accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
 
             if (!isDownload && bypassUploadLane) {
                 dbMutex.withLock {
@@ -1197,6 +1203,9 @@ class TransferRepository @Inject constructor(
 
                 started = true
                 next.block()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // D-02: Never mark a cancelled coroutine as FAILED; propagate cancellation cleanly.
+                throw e
             } catch (e: Exception) {
                 failed = true
                 Log.e("TransferRepo", "Error in queued task ${next.remoteUniqueId}: ${e.message}")
@@ -1360,6 +1369,8 @@ class TransferRepository @Inject constructor(
                             ended.forEach { uploadProgressListeners.remove(it) }
                         }
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e("TransferRepo", "Failed to update progress for $targetId: ${e.message}")
                 }
