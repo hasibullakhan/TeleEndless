@@ -249,11 +249,19 @@ class DiagnosticsPrivacyAndExportTest {
         )
         store.initializeAsync(null)
 
+        val syntheticBotToken = buildString {
+            append("12345")
+            append("6789")
+            append(':')
+            append("AA")
+            repeat(33) { idx -> append(('A' + (idx % 26))) }
+        }
+
         val forbiddenSecrets = listOf(
             "SuperSecretVaultPass99!",
             "948271", // OTP inside otp=948271
             "a1b2c3d4e5f60718293a4b5c6d7e8f90", // 32-hex API hash / secret
-            "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", // Telegram bot token
+            syntheticBotToken, // Runtime-built bot-token-shaped test placeholder
             "+8801712345678",
             "@hasibulla_private",
             "private.user@example.com",
@@ -269,7 +277,7 @@ class DiagnosticsPrivacyAndExportTest {
         // 1. Breadcrumb with all forbidden patterns
         store.recordEvent(
             "upload fail password=SuperSecretVaultPass99! otp=948271 api_hash=a1b2c3d4e5f60718293a4b5c6d7e8f90 " +
-                "token=123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw phone=+8801712345678 @hasibulla_private " +
+                "token=$syntheticBotToken phone=+8801712345678 @hasibulla_private " +
                 "private.user@example.com title=\"FamilyPhotos2026\" file=passport_scan_secret.pdf " +
                 "path=/storage/emulated/0/DCIM/Camera/IMG_secret_99.jpg C:\\Users\\Alice\\Documents\\bank.xlsx " +
                 "content://com.android.providers.media.documents/document/image%3A991 query=\"my secret search query\" " +
@@ -286,7 +294,7 @@ class DiagnosticsPrivacyAndExportTest {
         // 3. TDLib error containing phone & token
         store.recordTdException(
             "+8801712345678",
-            RuntimeException("TD error for @hasibulla_private token=123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw")
+            RuntimeException("TD error for @hasibulla_private token=$syntheticBotToken $syntheticBotToken")
         )
 
         // 4. Exit trace sanitizer check
