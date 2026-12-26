@@ -3,6 +3,23 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.2 (2026-12-26)
+
+**STABLE RELEASE (`versionCode = 106`) — Vault-Parity Home Uploads, Instant Single-Transition Cancel All, and Real Upload Lifecycle Diagnostics**
+
+- **Queue-First Instant Home Upload Start (< 1s, Zero `Waiting 0/N · 0 B` Stall):**
+  - Moved active Home uploads in `TransferRepository` to a Vault-style lock-free in-memory `StateFlow` queue completely decoupled from Room SQLite and `dbMutex`, eliminating the multi-second SQLite lock contention caused by TDLib `UpdateFile` events on large Drive databases (Downloads remain on Room untouched).
+  - Removed the pre-enqueue staging barrier and predecessor `enqueueGates` chain in `DriveRepository`: all picked items appear immediately as queued in exact selection order (`selectionOrder`), and bounded upload workers (3 lanes, max 1 large/split ≥ 256 MB) pick up files immediately and perform a single-pass `URI → jobDir/f/<safeName>` copy with a plain 64 KB buffer, per-chunk cancel checks, a single stall watchdog, and live progress — eliminating double copies and per-chunk coroutine dispatch overhead.
+  - Bounded preview thumbnail generation (`3s` image / `5s` video racing the cancel signal) and moved local grid thumbnail generation off the critical path so thumbnails never delay `SendMessage`.
+- **Vault-Class Instant Cancel & Cancel All (Single Frame, Permanent):**
+  - Individual Cancel and Cancel All now clear folder rows, the Home upload banner (`uploadBatchSummary`), `Transfers`, and `TransferService` notification in one atomic in-memory transition (< 1 ms on UI thread) instead of cancelling 20 Room rows one by one (~3.26 s/row).
+  - All disk cleanup (`UploadJobStore`/`SplitUploadStore` journals, staged cache copies, persisted URI permissions) and TDLib `CancelPreliminaryUploadFile` / `DeleteMessages` cleanup run in parallel off the UI thread with zero blocking on `dbMutex` or `SendMessage` responses.
+  - User cancellation stays strictly permanent across reconnects and app restarts (with before-and-after async journal guards preventing cancel-race resurrection), while uncancelled uploads interrupted by network drop or app kill recover cleanly via URI/path-backed `UploadJobStore` journals in exact selection order without duplicates.
+- **Upload Lifecycle Diagnostics & Real `dur_ms` / `mbps`:**
+  - Added privacy-safe upload lifecycle telemetry (`enqueue`, `worker_pickup`, `copy_start`, `first_byte`, `send_start`, `cancel_req`, `cancel_visible`, `cleanup_done`) via `CrashLog` (no raw filenames, paths, URIs, or secrets).
+  - Fixed the `releaseUpload()` timing race that logged `dur_ms=0` and inflated `mbps` on upload completion/cancel so every upload operation records true wall duration and real throughput.
+- **Strict Freeze & Scope Lock:** Vault (`vault/*`), `GalleryTelegram.kt`, Copy/Move (`MoveCopy*`), `TelegramSendGate.kt`, Delete/Trash (`DeleteHelpers.kt`), Diagnostics internals (`core/diagnostics/*`, `core/CrashLog.kt`), Room schema (`version = 8`), manifest format/markers, `[ENC]` hard stop, package name (`com.awd.teledrive`), folder count fix, stable-only update channel, downloads, and gallery backup remain untouched.
+
 ## 3.18.1 (2026-12-26)
 
 **STABLE RELEASE (`versionCode = 105`) — Instant Home Uploads, Immediate & Permanent Cancel, Exact Selection Order, and Waiting Visibility in Transfers**

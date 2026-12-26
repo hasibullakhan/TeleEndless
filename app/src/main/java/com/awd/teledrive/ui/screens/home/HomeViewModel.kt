@@ -206,12 +206,14 @@ class HomeViewModel @Inject constructor(
 
     private val uploadBatchTracker = TransferBatchSessionTracker(isDownload = false)
     private val downloadBatchTracker = TransferBatchSessionTracker(isDownload = true)
+    private val _uploadBannerResetTick = MutableStateFlow(0L)
 
     val uploadBatchSummary: StateFlow<TransferBatchSummary?> = combine(
         transferRepository.transfers,
         driveRepository.homeIncomingUploads,
-        authRepository.activeSlotId
-    ) { transfersMap, incomingList, rawSlot ->
+        authRepository.activeSlotId,
+        _uploadBannerResetTick
+    ) { transfersMap, incomingList, rawSlot, _ ->
         val activeSlot = rawSlot.ifBlank { "default" }
         val aliases = LinkedHashMap<String, String>(transferRepository.migrationAliasesSnapshot())
         val slotIncoming = incomingList.filter { IncomingUploadMatcher.normalizeSlot(it.slot) == activeSlot }
@@ -556,6 +558,12 @@ class HomeViewModel @Inject constructor(
         fetchItems()
         var lastObservedSlot = authRepository.activeSlotId.value
         viewModelScope.launch {
+            transferRepository.cancelAllUploadsEvents.collect {
+                uploadBatchTracker.reset()
+                _uploadBannerResetTick.value = System.nanoTime()
+            }
+        }
+        viewModelScope.launch {
             authRepository.activeSlotId.collect { slot ->
                 if (slot != lastObservedSlot) {
                     lastObservedSlot = slot
@@ -564,6 +572,7 @@ class HomeViewModel @Inject constructor(
                     _searchQuery.value = ""
                     _filterType.value = FilterType.ALL
                     uploadBatchTracker.reset()
+                    _uploadBannerResetTick.value = System.nanoTime()
                     downloadBatchTracker.reset()
                     secureSessionManager.clearSession()
                     fetchItems()
@@ -623,6 +632,8 @@ class HomeViewModel @Inject constructor(
     }
 
     fun cancelAllUploads() {
+        uploadBatchTracker.reset()
+        _uploadBannerResetTick.value = System.nanoTime()
         transferRepository.cancelAllUploads()
         driveRepository.cancelAllHomeUploads()
     }

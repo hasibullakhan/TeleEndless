@@ -32,7 +32,9 @@ data class UploadJob(
     val sentAt: Long = 0L,
     val attempts: Int = 0,
     /** Monotonic user selection sequence so resumed batches preserve exact selection order (T-UPLOAD-01). */
-    val selectionOrder: Long = 0L
+    val selectionOrder: Long = 0L,
+    /** Optional content URI for queue-first uploads not yet copied into the job dir before app kill (T-UPLOAD-02). */
+    val sourceUri: String? = null
 )
 
 class UploadJobStore(private val dir: File) {
