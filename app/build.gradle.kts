@@ -14,8 +14,8 @@ android {
     applicationId = "com.awd.teledrive"
     minSdk = 24
     targetSdk = 36
-    versionCode = 103
-    versionName = "3.18.0-beta.6"
+    versionCode = 104
+    versionName = "3.18.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {

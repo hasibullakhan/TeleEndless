@@ -70,14 +70,9 @@ class UpdateRepository @Inject constructor(
 
         try {
             val currentVersion = VersionUtils.getVersionName(context)
-            val isBeta = UpdateVersionLogic.isBetaBuild(currentVersion)
-            // Stable builds check /releases/latest (stable-only). Pre-release (-beta) builds check
-            // recent releases so beta testers receive newer betas and stable releases alike.
-            val endpoint = if (isBeta) {
-                "https://api.github.com/repositories/$GITHUB_REPO_ID/releases?per_page=20"
-            } else {
-                "https://api.github.com/repositories/$GITHUB_REPO_ID/releases/latest"
-            }
+            // Strictly stable-only: in-app updates check /releases/latest only.
+            // Pre-releases/betas remain GitHub-only and voluntary/manual.
+            val endpoint = "https://api.github.com/repositories/$GITHUB_REPO_ID/releases/latest"
             val url = URL(endpoint)
             val connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
@@ -89,13 +84,8 @@ class UpdateRepository @Inject constructor(
             try {
                 if (connection.responseCode == 200) {
                     val responseBody = connection.inputStream.bufferedReader().readText()
-                    val eligibleRelease = if (isBeta) {
-                        val releases = json.decodeFromString<List<GitHubRelease>>(responseBody)
-                        UpdateVersionLogic.pickEligibleUpdate(releases, currentVersion)
-                    } else {
-                        val decoded = json.decodeFromString<GitHubRelease>(responseBody)
-                        UpdateVersionLogic.pickEligibleStableUpdate(decoded, currentVersion)
-                    }
+                    val decoded = json.decodeFromString<GitHubRelease>(responseBody)
+                    val eligibleRelease = UpdateVersionLogic.pickEligibleStableUpdate(decoded, currentVersion)
 
                     val ignoredTag = secureSettings.getString(KEY_IGNORED_UPDATE_TAG, "") ?: ""
 

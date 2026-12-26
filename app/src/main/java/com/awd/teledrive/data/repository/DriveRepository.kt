@@ -49,8 +49,10 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
@@ -111,6 +113,8 @@ class DriveRepository @Inject constructor(
     private val uploadJobStore by lazy { UploadJobStore(java.io.File(context.noBackupFilesDir, "upload_jobs")) }
     /** Durable journals for Home Drive Move & Copy batches (survive app kill / network drop). */
     private val moveCopyJobStore by lazy { MoveCopyJobStore(java.io.File(context.noBackupFilesDir, "move_copy_jobs")) }
+    /** Atomic per-slot first-frame folder count/size cache (zero-flash cold start, no Room schema change). */
+    private val folderStatsCacheStore by lazy { FolderStatsCacheStore(java.io.File(context.noBackupFilesDir, "folder_stats_cache")) }
     private val moveCopyLaunchLock = Any()
     private val activeMoveCopyJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val activeMoveCopySlots = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -200,8 +204,41 @@ class DriveRepository @Inject constructor(
             manifestFileStore.saveIfLatest(slot, seq, snap)
         }
     }
+    private data class SlotLiveFolderStats(
+        val slot: String,
+        val index: AggregateFolderStatsIndex
+    )
+
     @Volatile private var lastDeleteMutationAtMs: Long = 0L
     @Volatile private var latestFolderStatsIndex: FolderStatsLookup? = null
+    @Volatile private var latestLiveFolderStats: SlotLiveFolderStats? = null
+    @Volatile private var cachedFolderStatsLookup: CachedFolderStatsLookup? = null
+    private var folderStatsCachePersistJob: kotlinx.coroutines.Job? = null
+
+    private fun getCachedFolderStatsForSlot(slot: String): CachedFolderStatsLookup? {
+        val clean = slot.ifBlank { "default" }
+        cachedFolderStatsLookup?.takeIf { it.slot == clean }?.let { return it }
+        val loaded = folderStatsCacheStore.load(clean)
+        if (loaded != null) {
+            cachedFolderStatsLookup = loaded
+        }
+        return loaded
+    }
+
+    private fun schedulePersistFolderStatsCache(
+        slot: String,
+        allFolders: List<DriveItemEntity>,
+        stats: AggregateFolderStatsIndex
+    ) {
+        val clean = slot.ifBlank { "default" }
+        val snapshot = FolderStatsCacheStore.buildSnapshotFromIndex(allFolders, stats)
+        cachedFolderStatsLookup = CachedFolderStatsLookup(clean, snapshot)
+        folderStatsCachePersistJob?.cancel()
+        folderStatsCachePersistJob = scope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(250L)
+            folderStatsCacheStore.save(clean, snapshot)
+        }
+    }
 
     private val trashMutex = kotlinx.coroutines.sync.Mutex()
     private val manifestLock = Any()
@@ -690,6 +727,11 @@ class DriveRepository @Inject constructor(
             failedMessageSends.clear()
             failedSendErrors.clear()
             userRequestedFileIds.clear()
+            folderStatsCachePersistJob?.cancel()
+            folderStatsCachePersistJob = null
+            latestLiveFolderStats = null
+            latestFolderStatsIndex = null
+            cachedFolderStatsLookup = null
             loadLocalManifest()
             _folderColorVersion.value = System.currentTimeMillis()
         } }
@@ -3406,56 +3448,71 @@ class DriveRepository @Inject constructor(
         }
     }
 
+    private suspend fun computeAggregateFolderStatsSnapshot(
+        meta: FoldersMetaSnapshot,
+        slot: String
+    ): SlotLiveFolderStats {
+        val cleanSlot = slot.ifBlank { "default" }
+        val rawAggs = driveDao.getActiveNonSplitFolderAggregates()
+        val activeAggs = rawAggs.filter { row ->
+            isFileContainerInActiveDrive(
+                row.parentChatId,
+                row.virtualParentId,
+                meta.allFoldersById,
+                meta.allVirtualFoldersById
+            )
+        }
+        val rawSplits = loadSplitPartsPaged(includeTrashed = false)
+        val activeSplits = rawSplits.filter { row ->
+            !row.isTrashed &&
+                !currentManifest.trashedFileIds.containsKey("${row.parentChatId}_${row.id}") &&
+                !(row.parentChatId == savedMessagesChatId && currentManifest.trashedFileIds.containsKey("0_${row.id}")) &&
+                isFileContainerInActiveDrive(
+                    row.parentChatId,
+                    row.virtualParentId,
+                    meta.allFoldersById,
+                    meta.allVirtualFoldersById
+                )
+        }
+        val splits = AggregateFolderStatsIndex.buildSplitIndexFromRows(activeSplits)
+        latestSplitIndex = splits
+        val manifestParents = synchronized(manifestLock) {
+            currentManifest.virtualFolders.mapValues { it.value.parentId }
+        }
+        val stats = AggregateFolderStatsIndex(
+            nonSplitAggs = activeAggs,
+            splitRows = activeSplits,
+            allFolders = meta.uniqueAllFolders,
+            manifestVirtualFolderParents = manifestParents,
+            splits = splits,
+            splitSizeResolver = { chatId, gid, totalParts, headSize ->
+                resolveSplitLogicalSize(chatId, gid, totalParts, headSize, splits)
+            }
+        )
+        val slotSnapshot = SlotLiveFolderStats(cleanSlot, stats)
+        if (activeSlot() == cleanSlot) {
+            latestFolderStatsIndex = stats
+            latestLiveFolderStats = slotSnapshot
+            schedulePersistFolderStatsCache(cleanSlot, meta.uniqueAllFolders, stats)
+        }
+        return slotSnapshot
+    }
+
     /**
      * CursorWindow-safe folder statistics index built exclusively from SQL `GROUP BY` aggregates
-     * (~60 tiny rows) + narrow split-part rows. Zero calls to wide `driveDao.getAllFiles()`.
+     * (~60 tiny rows) + narrow split-part rows. Emits immediately on cold start (0ms first-emit
+     * delay via [coalesceAfterFirst]) and coalesces bursts during active Move/Copy jobs.
      */
     @OptIn(FlowPreview::class)
-    private val folderStatsAggregateFlow: Flow<AggregateFolderStatsIndex> by lazy {
+    private val slotFolderStatsFlow: Flow<SlotLiveFolderStats> by lazy {
         combine(
             driveDao.observeActiveFilesRevision().distinctUntilChanged(),
             foldersMetaFlow
         ) { _, meta -> meta }
-            .debounce { if (activeMoveCopyJobs.isEmpty()) 150L else 1_200L }
+            .conflate()
+            .coalesceAfterFirst { if (activeMoveCopyJobs.isEmpty()) 150L else 1_200L }
             .map { meta ->
-                val rawAggs = driveDao.getActiveNonSplitFolderAggregates()
-                val activeAggs = rawAggs.filter { row ->
-                    isFileContainerInActiveDrive(
-                        row.parentChatId,
-                        row.virtualParentId,
-                        meta.allFoldersById,
-                        meta.allVirtualFoldersById
-                    )
-                }
-                val rawSplits = loadSplitPartsPaged(includeTrashed = false)
-                val activeSplits = rawSplits.filter { row ->
-                    !row.isTrashed &&
-                        !currentManifest.trashedFileIds.containsKey("${row.parentChatId}_${row.id}") &&
-                        !(row.parentChatId == savedMessagesChatId && currentManifest.trashedFileIds.containsKey("0_${row.id}")) &&
-                        isFileContainerInActiveDrive(
-                            row.parentChatId,
-                            row.virtualParentId,
-                            meta.allFoldersById,
-                            meta.allVirtualFoldersById
-                        )
-                }
-                val splits = AggregateFolderStatsIndex.buildSplitIndexFromRows(activeSplits)
-                latestSplitIndex = splits
-                val manifestParents = synchronized(manifestLock) {
-                    currentManifest.virtualFolders.mapValues { it.value.parentId }
-                }
-                val stats = AggregateFolderStatsIndex(
-                    nonSplitAggs = activeAggs,
-                    splitRows = activeSplits,
-                    allFolders = meta.uniqueAllFolders,
-                    manifestVirtualFolderParents = manifestParents,
-                    splits = splits,
-                    splitSizeResolver = { chatId, gid, totalParts, headSize ->
-                        resolveSplitLogicalSize(chatId, gid, totalParts, headSize, splits)
-                    }
-                )
-                latestFolderStatsIndex = stats
-                stats
+                computeAggregateFolderStatsSnapshot(meta, activeSlot())
             }
             .retryWhen { error, attempt ->
                 if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
@@ -3469,7 +3526,18 @@ class DriveRepository @Inject constructor(
             .shareIn(scope, SharingStarted.WhileSubscribed(120_000), replay = 1)
     }
 
-    @OptIn(FlowPreview::class)
+    private val folderStatsAggregateFlow: Flow<AggregateFolderStatsIndex> by lazy {
+        slotFolderStatsFlow.map { it.index }
+    }
+
+    private data class FilteredFolderView(
+        val meta: FoldersMetaSnapshot,
+        val filtered: List<DriveItemEntity>,
+        val visibleFolders: List<DriveItemEntity>,
+        val localSplitIndex: SplitGroupIndex
+    )
+
+    @OptIn(FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun getItems(chatId: Long?, virtualParentId: String = "0", searchQuery: String = ""): Flow<List<DriveItem>> {
         val targetChatId = chatId ?: savedMessagesChatId
         val isVirtualView = virtualParentId.isNotEmpty() && virtualParentId != "0"
@@ -3490,20 +3558,19 @@ class DriveRepository @Inject constructor(
             else -> kotlinx.coroutines.flow.flowOf(emptyList())
         }
 
-        return combine(
+        val baseViewFlow: Flow<FilteredFolderView> = combine(
             folderQueryFlow,
             foldersMetaFlow,
             _folderColorVersion
         ) { entities, meta, _ ->
             val allFoldersById = meta.allFoldersById
             val allVirtualFoldersById = meta.allVirtualFoldersById
-            val uniqueAllFolders = meta.uniqueAllFolders
-            val statsIndex = latestFolderStatsIndex
             val hasSplitInFolder = entities.any { !it.isFolder && it.splitGroupId != null }
             val localSplitIndex = if (hasSplitInFolder) buildSplitIndex(entities) else latestSplitIndex
             val seenVirtualIds = HashSet<String>()
             val seenPhysicalFolderIds = HashSet<Long>()
             val filtered = ArrayList<DriveItemEntity>(entities.size)
+            val visibleFolders = ArrayList<DriveItemEntity>()
             for (entity in entities) {
                 if (!isEntityInActiveDrive(entity, allFoldersById, allVirtualFoldersById)) continue
                 if (entity.isVirtual && entity.name.startsWith("Recovered_")) continue
@@ -3517,19 +3584,55 @@ class DriveRepository @Inject constructor(
                         if (!seenPhysicalFolderIds.add(entity.id)) continue
                     }
                     filtered.add(entity)
+                    visibleFolders.add(entity)
                 } else if (entity.partIndex == 0) {
                     filtered.add(entity)
                 }
             }
-            val mapped = ArrayList<DriveItem>(filtered.size)
-            for (entity in filtered) {
-                if (entity.isFolder) {
-                    mapped.add(mapEntityToDriveItem(entity, emptyList(), uniqueAllFolders, statsIndex))
-                } else {
-                    mapped.add(mapFileEntityFast(entity, localSplitIndex))
+            FilteredFolderView(
+                meta = meta,
+                filtered = filtered,
+                visibleFolders = visibleFolders,
+                localSplitIndex = localSplitIndex
+            )
+        }
+
+        return baseViewFlow.flatMapLatest { view ->
+            if (view.visibleFolders.isEmpty()) {
+                val mappedFiles = ArrayList<DriveItem>(view.filtered.size)
+                for (entity in view.filtered) {
+                    mappedFiles.add(mapFileEntityFast(entity, view.localSplitIndex))
                 }
+                kotlinx.coroutines.flow.flowOf(uniqueDriveItems(mappedFiles))
+            } else {
+                slotFolderStatsFlow
+                    .map<SlotLiveFolderStats, SlotLiveFolderStats?> { it }
+                    .onStart { emit(latestLiveFolderStats) }
+                    .map { emittedSlotStats ->
+                        val currentSlot = activeSlot()
+                        val effectiveLive = emittedSlotStats?.takeIf { it.slot == currentSlot }
+                            ?: latestLiveFolderStats?.takeIf { it.slot == currentSlot }
+                        val resolvedStats = FolderStatsFirstFrameResolver.resolve(
+                            activeSlot = currentSlot,
+                            liveSlot = effectiveLive?.slot,
+                            liveIndex = effectiveLive?.index,
+                            cachedLookup = getCachedFolderStatsForSlot(currentSlot),
+                            visibleFolders = view.visibleFolders,
+                            computeInlineLive = {
+                                computeAggregateFolderStatsSnapshot(view.meta, currentSlot).index
+                            }
+                        )
+                        val mapped = ArrayList<DriveItem>(view.filtered.size)
+                        for (entity in view.filtered) {
+                            if (entity.isFolder) {
+                                mapped.add(mapEntityToDriveItem(entity, emptyList(), view.meta.uniqueAllFolders, resolvedStats))
+                            } else {
+                                mapped.add(mapFileEntityFast(entity, view.localSplitIndex))
+                            }
+                        }
+                        uniqueDriveItems(mapped)
+                    }
             }
-            uniqueDriveItems(mapped)
         }.distinctUntilChanged()
             .retryWhen { error, attempt ->
                 if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
@@ -9451,6 +9554,14 @@ class DriveRepository @Inject constructor(
         toStop.forEach { runCatching { it.join() } }
         runCatching { moveCopyJobStore.deleteForSlot(clean) }
         runCatching { telegramSendGate.resetSlotForLogout(clean) }
+        runCatching { folderStatsCacheStore.deleteForSlot(clean) }
+        if (activeSlot() == clean) {
+            folderStatsCachePersistJob?.cancel()
+            folderStatsCachePersistJob = null
+            latestLiveFolderStats = null
+            latestFolderStatsIndex = null
+            cachedFolderStatsLookup = null
+        }
     }
 
     fun clearSplitNotices() { skippedSplits.value = emptyList() }

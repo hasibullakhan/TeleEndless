@@ -4,7 +4,7 @@ import com.awd.teledrive.data.model.GitHubRelease
 import com.awd.teledrive.data.model.GitHubReleaseAsset
 
 /**
- * Pure version comparison, beta release selection (A6.3), and SHA-256 parsing helpers (#30)
+ * Pure version comparison, stable-only release selection, and SHA-256 parsing helpers (#30)
  * extracted from [UpdateRepository] for direct unit testing.
  */
 object UpdateVersionLogic {
@@ -69,19 +69,6 @@ object UpdateVersionLogic {
         }
     }
 
-    /** Picks the highest non-draft release that actually ships an `.apk` asset (beta channel). */
-    fun pickBestBetaRelease(releases: List<GitHubRelease>): GitHubRelease? {
-        return releases
-            .filter { r ->
-                !r.draft &&
-                    r.tag_name.isNotBlank() &&
-                    r.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browser_download_url.isNotBlank() }
-            }
-            .fold<GitHubRelease, GitHubRelease?>(null) { best, candidate ->
-                if (best == null || isNewerVersion(candidate.tag_name, best.tag_name)) candidate else best
-            }
-    }
-
     /**
      * True only for published main/stable releases (never drafts, pre-releases, or `-beta`/`-rc`
      * tags) that include a downloadable `.apk` asset.
@@ -93,9 +80,6 @@ object UpdateVersionLogic {
         return release.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browser_download_url.isNotBlank() }
     }
 
-    /** True when [versionName] is a pre-release build (e.g. `3.17.1-beta`). */
-    fun isBetaBuild(versionName: String): Boolean = versionName.trim().contains('-')
-
     /** Returns [release] only when it is a stable/main release strictly newer than [currentVersion]. */
     fun pickEligibleStableUpdate(release: GitHubRelease?, currentVersion: String): GitHubRelease? {
         if (release == null || !isStableRelease(release)) return null
@@ -103,20 +87,17 @@ object UpdateVersionLogic {
     }
 
     /**
-     * Picks the newest eligible update from [releases] for [currentVersion]:
-     * - Stable builds strictly receive published stable releases only.
-     * - Pre-release builds (`versionName` contains `-`) also consider newer pre-releases and stable releases.
+     * Picks the newest eligible published stable release from [releases] for [currentVersion].
+     * Strictly stable-only for all builds: never selects drafts, pre-releases, or `-beta`/`-rc`
+     * tags, while still allowing manual beta installs (e.g. `3.18.0-beta.6`) to upgrade to final
+     * stable (`v3.18.0`).
      */
     fun pickEligibleUpdate(releases: List<GitHubRelease>, currentVersion: String): GitHubRelease? {
-        val candidate = if (isBetaBuild(currentVersion)) {
-            pickBestBetaRelease(releases)
-        } else {
-            releases
-                .filter { isStableRelease(it) }
-                .fold<GitHubRelease, GitHubRelease?>(null) { best, r ->
-                    if (best == null || isNewerVersion(r.tag_name, best.tag_name)) r else best
-                }
-        }
+        val candidate = releases
+            .filter { isStableRelease(it) }
+            .fold<GitHubRelease, GitHubRelease?>(null) { best, r ->
+                if (best == null || isNewerVersion(r.tag_name, best.tag_name)) r else best
+            }
         return candidate?.takeIf { isNewerVersion(it.tag_name, currentVersion) }
     }
 

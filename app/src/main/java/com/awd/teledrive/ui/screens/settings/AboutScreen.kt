@@ -64,19 +64,21 @@ fun AboutScreen(
         val currentVersionChangelog = remember(viewModel.versionName, viewModel.versionCode) {
             buildString {
                 append("Version ${viewModel.versionName} (Build ${viewModel.versionCode}) — Latest Release\n")
-                append("• 30-Day Recycle Bin (Trash): Soft-delete files & folders with instant 1-tap Restore to original folder or Delete Forever\n")
-                append("• Available Offline Vault: Save single or batch files for permanent offline viewing without internet (protected from cache clearing)\n")
-                append("• Recent Uploads Section: Quickly view all files uploaded in the last 7 days from the navigation drawer\n")
-                append("• External Share to TeleEndless: Share 1 to 1,000+ files directly from any Android app into any TeleEndless folder\n")
-                append("• Redesigned Upload Mode Selector: Distinct Original Lossless vs Encrypted (E2EE) cards with destination folder picker\n")
-                append("• Smart In-App APK Updater: Automatic startup update popup with direct in-app download & package installer\n")
-                append("• 3-Way Theme Mode: Switch seamlessly between Light, Dark, and Use System Default\n")
-                append("• 100% Exact Decimal File Size & Zero-Compression Lossless Document Upload\n")
-                append("• Smart Scroll-Aware '+ New' Button & Branded Status Bar Notification Icon")
+                append("• Instant First-Frame Folder Counts & Sizes: Persistent per-slot folder stats cache + live nested folder reconciliation eliminates the 0 files / 0 B flash on app open\n")
+                append("• Account-Safe Flood Pacing for Copy, Move & Uploads: Shared persistent Telegram send gate with dual token buckets, latency brake, automatic cool-downs, and full flood-wait persistence across restarts\n")
+                append("• Accurate Progress Truth & Smooth Sequential Counts: Copy/Move percentage by file count, Upload/Download percentage by size (MB/GB), and smooth 1-2-3 live item counts\n")
+                append("• Stable-Only In-App Updates: Automatic startup checks and Settings update checks strictly offer verified stable releases only (betas stay GitHub-only)\n")
+                append("• Crash-Proof Delete Engine & Diagnostics Black Box: Faster, safer Trash/Delete/Restore with privacy-first diagnostics exports\n")
+                append("• Instant Saved↔Saved Local Move, 30-Day Recycle Bin, Offline Vault & Lossless Split Uploads")
             }
         }
         val historicalChangelogs = remember {
             listOf(
+                "Version 3.17.10\n" +
+                    "• 30-Day Recycle Bin (Trash): Soft-delete files & folders with instant 1-tap Restore to original folder or Delete Forever\n" +
+                    "• Available Offline Vault: Save single or batch files for permanent offline viewing without internet (protected from cache clearing)\n" +
+                    "• Recent Uploads Section & External Share to TeleEndless (1 to 1,000+ files)\n" +
+                    "• Original Lossless vs Encrypted (E2EE) upload selector, 3-Way Theme Mode & exact decimal file sizes",
                 "Version 2.8.0\n" +
                     "• Google Drive-style Grid & List layouts with custom 24-color folder palette\n" +
                     "• Pin any Channel or Virtual Folder directly to the Android Home Screen\n" +

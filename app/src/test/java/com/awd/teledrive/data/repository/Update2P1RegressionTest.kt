@@ -502,34 +502,46 @@ class Update2P1RegressionTest {
         assertEquals(1, closedCount.get())
     }
 
-    // ---- PART D: Beta prerelease gating check (3.18.0-beta.2) ----
+    // ---- PART D: Strictly stable-only update gating (3.18.0) ----
 
     @Test
-    fun partD_updateChecker_blocksBeta2ForStableAndOffersBeta2ToBeta1() {
-        assertTrue(UpdateVersionLogic.isBetaBuild("3.18.0-beta.2"))
-        assertFalse(UpdateVersionLogic.isBetaBuild("3.17.10"))
-
-        val beta2Release = GitHubRelease(
-            tag_name = "v3.18.0-beta.2",
-            name = "TeleEndless v3.18.0-beta.2",
-            body = "Update 2 beta",
-            html_url = "https://github.com/hasibullakhan/TeleEndless/releases/tag/v3.18.0-beta.2",
+    fun partD_updateChecker_isStrictlyStableOnlyAndPromotesManualBetaToFinalStable() {
+        val betaRelease = GitHubRelease(
+            tag_name = "v3.18.0-beta.6",
+            name = "TeleEndless v3.18.0-beta.6",
+            body = "Beta prerelease",
+            html_url = "https://github.com/hasibullakhan/TeleEndless/releases/tag/v3.18.0-beta.6",
             prerelease = true,
             draft = false,
             assets = listOf(
                 GitHubReleaseAsset(
-                    name = "TeleEndless-v3.18.0-beta.2.apk",
-                    browser_download_url = "https://github.com/hasibullakhan/TeleEndless/releases/download/v3.18.0-beta.2/TeleEndless-v3.18.0-beta.2.apk",
+                    name = "TeleEndless-v3.18.0-beta.6.apk",
+                    browser_download_url = "https://github.com/hasibullakhan/TeleEndless/releases/download/v3.18.0-beta.6/TeleEndless-v3.18.0-beta.6.apk",
                     size = 30_000_000L
                 )
             )
         )
-        // Stable 3.17.10 must NOT receive prerelease 3.18.0-beta.2.
-        assertNull(UpdateVersionLogic.pickEligibleStableUpdate(beta2Release, "3.17.10"))
-        // Beta 3.18.0-beta.1 MUST receive newer beta 3.18.0-beta.2.
-        assertEquals(
-            "v3.18.0-beta.2",
-            UpdateVersionLogic.pickEligibleUpdate(listOf(beta2Release), "3.18.0-beta.1")?.tag_name
+        val stableRelease = GitHubRelease(
+            tag_name = "v3.18.0",
+            name = "TeleEndless v3.18.0",
+            body = "Direct stable release",
+            html_url = "https://github.com/hasibullakhan/TeleEndless/releases/tag/v3.18.0",
+            prerelease = false,
+            draft = false,
+            assets = listOf(
+                GitHubReleaseAsset(
+                    name = "TeleEndless-v3.18.0.apk",
+                    browser_download_url = "https://github.com/hasibullakhan/TeleEndless/releases/download/v3.18.0/TeleEndless-v3.18.0.apk",
+                    size = 30_000_000L
+                )
+            )
         )
+        // Neither stable 3.17.10 nor manual beta 3.18.0-beta.1 ever receives prerelease betas in-app.
+        assertNull(UpdateVersionLogic.pickEligibleStableUpdate(betaRelease, "3.17.10"))
+        assertNull(UpdateVersionLogic.pickEligibleUpdate(listOf(betaRelease), "3.18.0-beta.1"))
+        // Both 3.17.10 and manual 3.18.0-beta.6 cleanly receive final stable v3.18.0.
+        assertEquals("v3.18.0", UpdateVersionLogic.pickEligibleStableUpdate(stableRelease, "3.17.10")?.tag_name)
+        assertEquals("v3.18.0", UpdateVersionLogic.pickEligibleStableUpdate(stableRelease, "3.18.0-beta.6")?.tag_name)
+        assertEquals("v3.18.0", UpdateVersionLogic.pickEligibleUpdate(listOf(betaRelease, stableRelease), "3.18.0-beta.6")?.tag_name)
     }
 }

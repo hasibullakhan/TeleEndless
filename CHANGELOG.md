@@ -3,6 +3,23 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.0 (2026-12-26)
+
+**STABLE RELEASE (`versionCode = 104`) — Instant First-Frame Folder Counts & Sizes, Stable-Only Updates, Account-Safe Flood Pacing, and Progress Truth**
+
+- **Instant First-Frame Folder Counts & Sizes (Zero `0 files • 0 B` Flash):**
+  - Added an atomic, per-slot persisted folder-stats cache (`FolderStatsCacheStore` in `noBackupFilesDir`, zero Room schema change) storing pre-aggregated recursive counts and logical sizes for virtual folders, nested virtual hierarchies, and channel folders.
+  - Wired `DriveRepository.getItems(...)` directly to reactive slot-tagged live SQL `GROUP BY` stats (`coalesceAfterFirst` with `0ms` cold-start delay) plus an inline SQL first-frame fallback on fresh installs/cleared caches — eliminating the 5+ second `0 files • 0 B` cold-start bug and keeping folder counts live on mutations without pull-to-refresh.
+  - Added strict per-account slot isolation on account switching and cache cleanup on logout.
+- **Strictly Stable-Only In-App Updates:**
+  - Removed the in-app beta update channel completely from `UpdateRepository` and `UpdateVersionLogic`.
+  - Both automatic startup update popups and manual **Settings → About → Check for Updates** now query `/releases/latest` exclusively and reject drafts, prereleases, and `-beta`/`-rc` tags (while allowing testers who manually installed `3.18.0-beta.6` from GitHub to upgrade cleanly to final stable `v3.18.0`). Betas remain GitHub-only and voluntary/manual.
+- **Includes All Verified `3.18.0` Cycle Improvements:**
+  - Account-global persistent flood-safe send gate (`TelegramSendGate`) with dual token buckets, adaptive burst ramp, confirm-latency brake, hourly volume step-downs/cool-downs, and unclamped persisted flood waits with auto-resume (`≤ 30 min`).
+  - Unified progress truth: Copy/Move percentage strictly by file count, Upload/Download percentage strictly by byte size (MB/GB), and smooth sequential `1 → 2 → 3` counts across all directions (`Saved↔Saved`, `Saved↔Channel`, `Channel↔Channel`).
+  - Crash-proof delete engine (`Trash`/`Delete`/`Restore`/`Empty Trash`), privacy-first Diagnostics Black Box, and updated in-app **About → What's New** summary.
+- **Strict Scope Lock:** Preserves the delete engine, Room database schema (`version = 8`), cloud manifest format & markers (`[ENC]`, `[VF:]`, `[OTIME:]`, `[TD_SPLIT|...]`), package name (`com.awd.teledrive`), `[ENC]` hard stop, and Vault encryption untouched.
+
 ## 3.18.0-beta.6 (2026-12-26)
 
 **BETA RELEASE — Slice 4: Account-Safe Flood Pacing + File-Count Copy/Move Progress + Smooth Sequential Counts (Owner Testing Only — Not for Stable Auto-Update)**
