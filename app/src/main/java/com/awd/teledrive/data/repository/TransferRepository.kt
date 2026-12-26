@@ -126,6 +126,7 @@ class TransferRepository @Inject constructor(
         val total: Int,
         val waitingForNetwork: Boolean = false,
         val waitingFloodSec: Int = 0,
+        val waitingCoolDownSec: Int = 0,
         val waitingTelegramPacing: Boolean = false,
         val startedAtMs: Long = System.currentTimeMillis(),
         val currentFileName: String = "",
@@ -148,9 +149,7 @@ class TransferRepository @Inject constructor(
             get() = when {
                 percentageOverride != null -> percentageOverride.coerceIn(0, 100)
                 isIndeterminate -> 0
-                totalBytes > 0L -> OperationProgressStore.floorSizePercent(completedBytes, totalBytes)
-                kind == BackgroundOpKind.VAULT_MOVE && total > 0 ->
-                    kotlin.math.floor((completed.toDouble() * 100.0) / total.toDouble()).toInt().coerceIn(0, 100)
+                total > 0 -> OperationProgressStore.floorCountPercent(completed, total).coerceIn(0, if (isTerminal) 100 else 99)
                 else -> 0
             }
 
@@ -158,9 +157,7 @@ class TransferRepository @Inject constructor(
             get() = when {
                 progressFractionOverride != null -> progressFractionOverride.coerceIn(0f, 1f)
                 isIndeterminate -> 0f
-                totalBytes > 0L -> (completedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
-                kind == BackgroundOpKind.VAULT_MOVE && total > 0 ->
-                    (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                total > 0 -> (completed.toFloat() / total.toFloat()).coerceIn(0f, if (isTerminal) 1f else 0.99f)
                 else -> 0f
             }
     }
@@ -313,6 +310,53 @@ class TransferRepository @Inject constructor(
         })
     }
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    private val serviceUploadBatchTracker = TransferBatchSessionTracker(isDownload = false)
+    private val serviceDownloadBatchTracker = TransferBatchSessionTracker(isDownload = true)
+
+    /**
+     * Unified session-scoped Upload summary (strict byte-size %, exact sequential 1→2→3 count,
+     * never counting stale historical COMPLETED rows from earlier batches — F9 fix).
+     */
+    val sessionUploadSummary: StateFlow<TransferBatchSummary?> = transfers
+        .map { map ->
+            val aliases = migrationAliasesSnapshot()
+            val items = map.entries.mapNotNull { (mapKey, info) ->
+                if (info.isDownload) return@mapNotNull null
+                BatchTrackableItem(
+                    key = info.remoteUniqueId.ifBlank { mapKey },
+                    fileName = info.fileName,
+                    totalBytes = info.totalSize.coerceAtLeast(0L),
+                    doneBytes = info.downloadedSize.coerceAtLeast(0L),
+                    progress = info.progress.coerceIn(0f, 1f),
+                    state = classifyTransferStatus(info.status)
+                )
+            }
+            serviceUploadBatchTracker.update(items, aliases)
+        }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
+    /**
+     * Unified session-scoped Download summary (strict byte-size %, exact sequential 1→2→3 count,
+     * never counting stale historical COMPLETED rows from earlier batches — F9 fix).
+     */
+    val sessionDownloadSummary: StateFlow<TransferBatchSummary?> = transfers
+        .map { map ->
+            val aliases = migrationAliasesSnapshot()
+            val items = map.entries.mapNotNull { (mapKey, info) ->
+                if (!info.isDownload) return@mapNotNull null
+                BatchTrackableItem(
+                    key = info.remoteUniqueId.ifBlank { mapKey },
+                    fileName = info.fileName,
+                    totalBytes = info.totalSize.coerceAtLeast(0L),
+                    doneBytes = info.downloadedSize.coerceAtLeast(0L),
+                    progress = info.progress.coerceIn(0f, 1f),
+                    state = classifyTransferStatus(info.status)
+                )
+            }
+            serviceDownloadBatchTracker.update(items, aliases)
+        }
+        .stateIn(scope, SharingStarted.Eagerly, null)
 
     init {
         scope.launch {

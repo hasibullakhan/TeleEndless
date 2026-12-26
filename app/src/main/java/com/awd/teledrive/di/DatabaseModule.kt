@@ -687,4 +687,14 @@ object DatabaseModule {
     fun provideTransferDao(accountDatabaseManager: AccountDatabaseManager): TransferDao {
         return SwitchableTransferDao(accountDatabaseManager)
     }
+
+    @Provides
+    @Singleton
+    fun provideTelegramSendGate(
+        @dagger.hilt.android.qualifiers.ApplicationContext context: android.content.Context
+    ): com.awd.teledrive.data.repository.TelegramSendGate {
+        return com.awd.teledrive.data.repository.TelegramSendGate(
+            persistence = com.awd.teledrive.data.repository.SharedPreferencesSlotGatePersistence(context)
+        )
+    }
 }

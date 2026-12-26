@@ -19,7 +19,7 @@ class OperationProgressStoreTest {
     private fun testScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Test
-    fun q3_fiftyFiles75GB_unequalSizes_percentStrictlyFromBytesNotFileCount() {
+    fun q4b_uploadUsesSizePercent_whileCopyUsesFileCountPercentOnUnequalSizes() {
         val scope = testScope()
         try {
             val store = OperationProgressStore(scope)
@@ -28,31 +28,44 @@ class OperationProgressStoreTest {
             val specs = (1..49).map { OperationItemSpec("f_$it", "small_$it.bin", 1 * gb) } +
                 OperationItemSpec("f_50", "huge_50.mkv", 26 * gb)
 
-            val init = store.freezeAndStart("op_75gb", "slot_1", OperationKind.COPY, specs, destLabel = "Archive")
-            assertEquals(50, init.totalCount)
-            assertEquals(75 * gb, init.totalBytes)
-            assertEquals(0, init.doneCount)
-            assertEquals(0, init.percentage)
-            assertTrue(init.hasValidInvariant())
+            // 1. UPLOAD: percentage strictly by SIZE (26/75 GB = 34%, 50/75 GB = 66%)
+            val initUp = store.freezeAndStart("op_75gb_up", "slot_1", OperationKind.UPLOAD, specs, destLabel = "Archive")
+            assertEquals(50, initUp.totalCount)
+            assertEquals(75 * gb, initUp.totalBytes)
+            assertEquals(0, initUp.percentage)
+            assertTrue(initUp.hasValidInvariant())
 
-            // Complete ONLY the 26 GB file -> count is 1/50 (2% by count), but size-percent MUST be 34% (26/75 = 34.66% -> floor 34)!
-            val afterHuge = store.updateItemState("op_75gb", "f_50", ItemProgressState.DONE)!!
-            assertEquals(1, afterHuge.doneCount)
-            assertEquals(50, afterHuge.totalCount)
-            assertEquals(26 * gb, afterHuge.confirmedBytes)
-            assertEquals(34, afterHuge.percentage)
-            assertTrue(afterHuge.hasValidInvariant())
+            val afterHugeUp = store.updateItemState("op_75gb_up", "f_50", ItemProgressState.DONE)!!
+            assertEquals(1, afterHugeUp.doneCount)
+            assertEquals(26 * gb, afterHugeUp.confirmedBytes)
+            assertEquals(34, afterHugeUp.percentage)
+            assertTrue(afterHugeUp.hasValidInvariant())
 
-            // Complete 24 small 1 GB files -> 25/50 count (50% by count), 50/75 GB -> 66% by size!
-            for (i in 1..24) {
-                store.updateItemState("op_75gb", "f_$i", ItemProgressState.DONE)
-            }
-            val mid = store.snapshotOf("op_75gb")!!
-            assertEquals(25, mid.doneCount)
-            assertEquals(50, mid.totalCount)
-            assertEquals(50 * gb, mid.confirmedBytes)
-            assertEquals(66, mid.percentage)
-            assertTrue(mid.hasValidInvariant())
+            for (i in 1..24) store.updateItemState("op_75gb_up", "f_$i", ItemProgressState.DONE)
+            val midUp = store.snapshotOf("op_75gb_up")!!
+            assertEquals(25, midUp.doneCount)
+            assertEquals(50 * gb, midUp.confirmedBytes)
+            assertEquals(66, midUp.percentage)
+            assertTrue(midUp.hasValidInvariant())
+
+            // 2. COPY: percentage strictly by FILE COUNT (1/50 = 2%, 25/50 = 50%), bytes still tracked for subtitle!
+            val initCopy = store.freezeAndStart("op_75gb_copy", "slot_1", OperationKind.COPY, specs, destLabel = "Archive")
+            assertEquals(50, initCopy.totalCount)
+            assertEquals(75 * gb, initCopy.totalBytes)
+            assertEquals(0, initCopy.percentage)
+
+            val afterHugeCopy = store.updateItemState("op_75gb_copy", "f_50", ItemProgressState.DONE)!!
+            assertEquals(1, afterHugeCopy.doneCount)
+            assertEquals(26 * gb, afterHugeCopy.confirmedBytes)
+            assertEquals(2, afterHugeCopy.percentage)
+            assertTrue(afterHugeCopy.hasValidInvariant())
+
+            for (i in 1..24) store.updateItemState("op_75gb_copy", "f_$i", ItemProgressState.DONE)
+            val midCopy = store.snapshotOf("op_75gb_copy")!!
+            assertEquals(25, midCopy.doneCount)
+            assertEquals(50 * gb, midCopy.confirmedBytes)
+            assertEquals(50, midCopy.percentage)
+            assertTrue(midCopy.hasValidInvariant())
         } finally {
             scope.cancel()
         }

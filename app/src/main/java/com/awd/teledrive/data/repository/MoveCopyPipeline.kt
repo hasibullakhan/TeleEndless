@@ -24,17 +24,17 @@ import java.util.concurrent.atomic.AtomicInteger
  *   source deletes are triggered only after confirmed destination persistence.
  */
 object MoveCopyPipeline {
-    const val CHANNEL_CONFIRM_CAP: Int = 8
-    const val SAVED_CONFIRM_CAP: Int = 12
-    const val MIN_FLOOD_CONFIRM_CAP: Int = 2
-    const val MAX_IN_FLIGHT_DISPATCH_UNITS: Int = 4
+    const val CHANNEL_CONFIRM_CAP: Int = 2
+    const val SAVED_CONFIRM_CAP: Int = 2
+    const val MIN_FLOOD_CONFIRM_CAP: Int = 1
+    const val MAX_IN_FLIGHT_DISPATCH_UNITS: Int = 2
     const val JOURNAL_COALESCE_BATCH_MUTATIONS: Int = 20
     const val JOURNAL_COALESCE_INTERVAL_MS: Long = 2_000L
     const val RESUME_RECONCILE_MAX_PAGES: Int = 10
     const val RESUME_RECONCILE_PAGE_SIZE: Int = 100
 
     fun confirmCapFor(involvesChannel: Boolean, resumed: Boolean): Int = when {
-        involvesChannel && resumed -> minOf(4, CHANNEL_CONFIRM_CAP)
+        resumed -> MIN_FLOOD_CONFIRM_CAP
         involvesChannel -> CHANNEL_CONFIRM_CAP
         else -> SAVED_CONFIRM_CAP
     }
@@ -148,7 +148,9 @@ object MoveCopyPipeline {
         dispatchBatchUnit: suspend (MoveCopyQueuePlanner.CrossChatWorkUnit) -> DispatchedUnit<M>?,
         confirmBatchItem: suspend (sourceChatId: Long, itemIndex: Int, tempMsg: M?) -> C?,
         onUnitConfirmed: suspend (sourceChatId: Long, indices: List<Int>, tempMessages: List<M?>, results: List<C?>) -> List<Int>,
-        processSingleItem: suspend (itemIndex: Int) -> Unit
+        processSingleItem: suspend (itemIndex: Int) -> Unit,
+        onItemConfirmed: (suspend (sourceChatId: Long, itemIndex: Int, tempMsg: M?, result: C?) -> Unit)? = null,
+        maxInFlightUnits: Int = MAX_IN_FLIGHT_DISPATCH_UNITS
     ) = coroutineScope {
         val batchUnits = plannedUnits.filter {
             it is MoveCopyQueuePlanner.CrossChatWorkUnit.BatchForward ||
@@ -172,10 +174,8 @@ object MoveCopyPipeline {
             launch {
                 for (idx in singleChannel) {
                     if (isStopped()) break
-                    confirmCap.withPermit {
-                        if (!isStopped()) {
-                            processSingleItem(idx)
-                        }
+                    if (!isStopped()) {
+                        processSingleItem(idx)
                     }
                 }
             }
@@ -183,7 +183,7 @@ object MoveCopyPipeline {
 
         // Bound how many batch/album units are actively awaiting confirmation at once so memory
         // stays small and backpressure pauses dispatch when confirms are slow.
-        val inFlightUnitGate = kotlinx.coroutines.sync.Semaphore(MAX_IN_FLIGHT_DISPATCH_UNITS)
+        val inFlightUnitGate = kotlinx.coroutines.sync.Semaphore(maxInFlightUnits.coerceIn(1, MAX_IN_FLIGHT_DISPATCH_UNITS))
         val activeConfirmJobs = ArrayList<kotlinx.coroutines.Job>(batchUnits.size)
 
         try {
@@ -198,20 +198,26 @@ object MoveCopyPipeline {
                     dispatched.fallbackSingleIndices.forEach { enqueueSingle(it) }
                     if (dispatched.indices.isEmpty()) continue
 
-                    // Launch async confirmation for this dispatched unit so the next batch or
-                    // 2-item album can dispatch immediately without waiting on full-unit confirm!
+                    // Launch async confirmation for this dispatched unit. Each confirmed item
+                    // triggers [onItemConfirmed] immediately for smooth 1-2-3 UI count updates
+                    // without waiting for the entire batch to finish.
                     val job = launch {
                         try {
                             val confirmResults = dispatched.indices.mapIndexed { pos, idx ->
                                 async {
-                                    confirmCap.withPermit {
+                                    val tempMsg = dispatched.tempMessages.getOrNull(pos)
+                                    val result = confirmCap.withPermit {
                                         if (isStopped()) null
                                         else confirmBatchItem(
                                             dispatched.sourceChatId,
                                             idx,
-                                            dispatched.tempMessages.getOrNull(pos)
+                                            tempMsg
                                         )
                                     }
+                                    if (result != null && onItemConfirmed != null && !isStopped()) {
+                                        onItemConfirmed(dispatched.sourceChatId, idx, tempMsg, result)
+                                    }
+                                    result
                                 }
                             }.awaitAll()
 

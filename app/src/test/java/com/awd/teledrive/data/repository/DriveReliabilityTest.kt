@@ -100,8 +100,8 @@ class DriveReliabilityTest {
             assertEquals(20, p.window)
             val resumed = planner.profile(true, destination, true)
             assertEquals(1, resumed.workers)
-            assertEquals(8, resumed.batchSize)
-            assertEquals(16, resumed.window)
+            assertEquals(4, resumed.batchSize)
+            assertEquals(10, resumed.window)
         }
         assertEquals(2, planner.profile(false, true, false).workers)
     }
@@ -153,7 +153,7 @@ class DriveReliabilityTest {
                 planner.classifyItem(it, false, 100) == MoveCopyQueuePlanner.ResumeAction.DELETE_CONFIRMED_SOURCE
             }
             assertEquals(rows.take(10), deletes)
-            assertEquals(8, planner.profile(true, false, resume.totalResumeCount > 0).batchSize)
+            assertEquals(4, planner.profile(true, false, resume.totalResumeCount > 0).batchSize)
             assertEquals(MoveCopyQueuePlanner.ResumeAction.SKIP_UNSUPPORTED_SPLIT,
                 planner.classifyItem(item.copy(isSplit = true), false, -1))
             assertEquals(MoveCopyQueuePlanner.ResumeAction.COPY_OR_MOVE_SPLIT,
@@ -166,8 +166,8 @@ class DriveReliabilityTest {
     @Test fun savedToSavedGoldenMoveAndCopyPlanAndCaption() {
         assertEquals(MoveCopyQueuePlanner.ResumeAction.SYNC_CAPTION, planner.classifyItem(item, false, 100))
         assertEquals(MoveCopyQueuePlanner.ResumeAction.COPY_OR_MOVE, planner.classifyItem(item, true, 100))
-        assertEquals(MoveCopyQueuePlanner.TransferProfile(20, 4, 25, false), planner.profile(false, false, false))
-        assertEquals(planner.profile(false, false, false), planner.profile(false, false, true))
+        assertEquals(MoveCopyQueuePlanner.TransferProfile(20, 2, 20, true), planner.profile(false, false, false))
+        assertEquals(MoveCopyQueuePlanner.TransferProfile(4, 1, 10, true), planner.profile(false, false, true))
         assertFalse(planner.shouldSkipBlockingSameChatCaptionSync(15))
         assertTrue(planner.shouldSkipBlockingSameChatCaptionSync(16))
         assertArrayEquals("photo.jpg [VF:vf_7] [OTIME:1700000000000] [ENC]".toByteArray(),

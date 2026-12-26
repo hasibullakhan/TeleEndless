@@ -227,11 +227,21 @@ class TransferService : Service() {
             kotlinx.coroutines.flow.combine(
                 transferRepository.transfers,
                 transferRepository.keepAlive,
-                transferRepository.backgroundOps
-            ) { t, k, bg -> Triple(t, k, bg) }
-                .collectLatest { (transfers, holds, bgOps) ->
+                transferRepository.backgroundOps,
+                transferRepository.sessionUploadSummary,
+                transferRepository.sessionDownloadSummary
+            ) { t, k, bg, upSummary, downSummary ->
+                ServiceNotificationSnapshot(t, k, bg, upSummary, downSummary)
+            }
+                .collectLatest { snap ->
                 try {
                 if (isStopping) return@collectLatest
+                val transfers = snap.transfers
+                val holds = snap.holds
+                val bgOps = snap.bgOps
+                val upSummary = snap.uploadSummary
+                val downSummary = snap.downloadSummary
+
                 val allValues = transfers.values.toList()
                 val transferring = allValues.filter {
                     it.status != TransferRepository.Status.COMPLETED &&
@@ -240,7 +250,6 @@ class TransferService : Service() {
                         !it.status.startsWith("Gagal") &&
                         !it.status.startsWith("Failed")
                 }
-                val completed = allValues.filter { it.status == TransferRepository.Status.COMPLETED }
 
                 val activeBgOps = bgOps.values.filter { !it.isTerminal }.sortedBy { it.startedAtMs }
                 if (transferring.isEmpty() && activeBgOps.isNotEmpty()) {
@@ -260,6 +269,7 @@ class TransferService : Service() {
                     val isIndeterminate = isPreparing || primary.isIndeterminate || totalItems <= 0
                     val waitingNet = primary.waitingForNetwork
                     val floodSec = primary.waitingFloodSec
+                    val coolDownSec = primary.waitingCoolDownSec
                     val waitingPacing = primary.waitingTelegramPacing
 
                     // Privacy rule: Vault notifications NEVER expose file or folder names.
@@ -281,7 +291,14 @@ class TransferService : Service() {
                     }
                     val notifContent = when {
                         waitingNet -> "$baseText · ${getString(R.string.bg_op_waiting_network)}"
-                        floodSec > 0 -> "$baseText · ${getString(R.string.bg_op_waiting_flood, floodSec)}"
+                        floodSec > 0 -> {
+                            val waitLabel = com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(floodSec)
+                            "$baseText · ${getString(R.string.bg_op_waiting_flood_formatted, waitLabel)}"
+                        }
+                        coolDownSec > 0 -> {
+                            val waitLabel = com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(coolDownSec)
+                            "$baseText · ${getString(R.string.bg_op_cooling_down, waitLabel)}"
+                        }
                         waitingPacing -> "$baseText · ${getString(R.string.bg_op_waiting_telegram)}"
                         else -> baseText
                     }
@@ -330,23 +347,22 @@ class TransferService : Service() {
                 }
                 if (transferring.isEmpty()) {
                     lastNotifKey = null
-                    if (!summaryShown && sawActiveEver && completed.isNotEmpty()) {
-                        val completedUploads = completed.filter { !it.isDownload }
-                        val completedDownloads = completed.filter { it.isDownload }
-
+                    val completedUpCount = upSummary?.takeIf { it.isTerminal }?.completedCount ?: 0
+                    val completedDownCount = downSummary?.takeIf { it.isTerminal }?.completedCount ?: 0
+                    if (!summaryShown && sawActiveEver && (completedUpCount > 0 || completedDownCount > 0)) {
                         val summaryText = when {
-                            completedUploads.isNotEmpty() -> {
-                                if (completedUploads.size == 1) {
+                            completedUpCount > 0 -> {
+                                if (completedUpCount == 1) {
                                     getString(R.string.upload_completed_single)
                                 } else {
-                                    getString(R.string.uploads_completed_count, completedUploads.size)
+                                    getString(R.string.uploads_completed_count, completedUpCount)
                                 }
                             }
-                            completedDownloads.isNotEmpty() -> {
-                                if (completedDownloads.size == 1) {
+                            completedDownCount > 0 -> {
+                                if (completedDownCount == 1) {
                                     getString(R.string.download_completed_single)
                                 } else {
-                                    getString(R.string.downloads_completed_count, completedDownloads.size)
+                                    getString(R.string.downloads_completed_count, completedDownCount)
                                 }
                             }
                             else -> getString(R.string.all_transfers_completed)
@@ -378,36 +394,37 @@ class TransferService : Service() {
                     // Prioritize uploads if any uploads are active so stale downloads never hijack upload notifications
                     val isUploadingSession = activeUploads.isNotEmpty()
                     val activeSessionItems = if (isUploadingSession) activeUploads else activeDownloads
-                    val completedSessionItems = if (isUploadingSession) {
-                        completed.filter { !it.isDownload }
+                    val sessionSummary = if (isUploadingSession) {
+                        upSummary?.takeIf { !it.isTerminal }
                     } else {
-                        completed.filter { it.isDownload }
+                        downSummary?.takeIf { !it.isTerminal }
                     }
 
-                    val totalBatchCount = activeSessionItems.size + completedSessionItems.size
-                    val allBatchItems = completedSessionItems + activeSessionItems
-
-                    val totalBatchBytes = allBatchItems.sumOf { it.totalSize.coerceAtLeast(0L) }
-                    val transferredBatchBytes = completedSessionItems.sumOf { it.totalSize.coerceAtLeast(0L) } +
-                        activeSessionItems.sumOf {
-                            val itemSize = it.totalSize.coerceAtLeast(0L)
-                            maxOf(it.downloadedSize.coerceAtLeast(0L), (it.progress.coerceIn(0f, 1f) * itemSize).toLong())
-                                .coerceAtMost(itemSize)
-                        }
-
-                    // Q3: percentage strictly from bytes (floor, capped at 99% while active); never count-based.
-                    val isIndeterminate = totalBatchBytes <= 0L
+                    // Unified session truth (F9): totalCount, completedCount, and byte-size percentage come from
+                    // TransferBatchSessionTracker so stale historical DB rows never pollute counts or %.
+                    val totalBatchCount = sessionSummary?.totalCount?.coerceAtLeast(activeSessionItems.size)
+                        ?: activeSessionItems.size
+                    val completedCount = (sessionSummary?.completedCount ?: 0).coerceIn(0, totalBatchCount)
+                    val isIndeterminate = sessionSummary?.isIndeterminate ?: (activeSessionItems.sumOf { it.totalSize.coerceAtLeast(0L) } <= 0L)
                     val percentage = if (isIndeterminate) {
                         0
                     } else {
-                        com.awd.teledrive.data.repository.OperationProgressStore
-                            .floorSizePercent(transferredBatchBytes, totalBatchBytes)
-                            .coerceIn(0, 99)
+                        (sessionSummary?.percentage ?: run {
+                            val totalBytes = activeSessionItems.sumOf { it.totalSize.coerceAtLeast(0L) }
+                            val doneBytes = activeSessionItems.sumOf {
+                                val itemSize = it.totalSize.coerceAtLeast(0L)
+                                maxOf(it.downloadedSize.coerceAtLeast(0L), (it.progress.coerceIn(0f, 1f) * itemSize).toLong())
+                                    .coerceAtMost(itemSize)
+                            }
+                            com.awd.teledrive.data.repository.OperationProgressStore
+                                .floorSizePercent(doneBytes, totalBytes)
+                                .coerceIn(0, 99)
+                        }).coerceIn(0, 99)
                     }
                     val progress = if (isIndeterminate) {
                         0f
                     } else {
-                        (transferredBatchBytes.toFloat() / totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
+                        (sessionSummary?.progressFraction ?: (percentage / 100f)).coerceIn(0f, 0.99f)
                     }
 
                     val notifContent: String
@@ -428,9 +445,9 @@ class TransferService : Service() {
                         notifUniqueId = transfer.remoteUniqueId
                         notifIsMulti = false
                     } else {
-                        // Exact completed/total count matching Home & Transfers (no +1 off-by-one).
-                        val completedCount = completedSessionItems.size.coerceIn(0, totalBatchCount)
-                        val runningCount = activeSessionItems.count { it.status != TransferRepository.Status.QUEUED }
+                        // Exact sequential completed/total count matching Home & Transfers (no +1 off-by-one, no stale rows).
+                        val runningCount = sessionSummary?.runningCount
+                            ?: activeSessionItems.count { it.status != TransferRepository.Status.QUEUED }
                         val text = if (isUploadingSession) {
                             if (runningCount > 1) {
                                 getString(R.string.uploading_parallel_notif, completedCount, totalBatchCount, runningCount)
@@ -600,4 +617,12 @@ class TransferService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private data class ServiceNotificationSnapshot(
+        val transfers: Map<String, com.awd.teledrive.data.model.TransferInfo>,
+        val holds: Map<String, String>,
+        val bgOps: Map<String, TransferRepository.BackgroundOpProgress>,
+        val uploadSummary: com.awd.teledrive.data.repository.TransferBatchSummary?,
+        val downloadSummary: com.awd.teledrive.data.repository.TransferBatchSummary?
+    )
 }

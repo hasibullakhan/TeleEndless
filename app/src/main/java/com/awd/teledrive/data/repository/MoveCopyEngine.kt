@@ -13,6 +13,7 @@ import org.drinkless.tdlib.TdApi
 @Serializable
 enum class MoveCopyErrorKind {
     FLOOD_WAIT,
+    PEER_FLOOD,
     PROTECTED_CONTENT,
     CAPTION_LIMIT,
     NOT_FOUND,
@@ -70,6 +71,23 @@ object MoveCopyEngine {
      * and a plain-language reason shown in the job summary.
      */
     fun classifyTdError(code: Int, message: String?, retryAfterHintSec: Double = 0.0): ClassifiedTdError {
+        if (TdErrors.isPeerFlood(message)) {
+            return ClassifiedTdError(
+                kind = MoveCopyErrorKind.PEER_FLOOD,
+                retryable = false,
+                retryAfterSec = null,
+                userReason = "Telegram account spam limit (PEER_FLOOD). Check @SpamBot and pause bulk operations for 24+ hours."
+            )
+        }
+        if (TdErrors.isPremiumFloodWait(message)) {
+            val sec = TdErrors.premiumFloodRetryAfterSec(message, retryAfterHintSec) ?: 5
+            return ClassifiedTdError(
+                kind = MoveCopyErrorKind.NETWORK,
+                retryable = true,
+                retryAfterSec = sec,
+                userReason = "Telegram file-transfer bandwidth wait (${sec}s)"
+            )
+        }
         val retrySec = TdErrors.retryAfterSec(code, message, retryAfterHintSec)
         if (retrySec != null || code == 429) {
             val sec = retrySec ?: 5
@@ -240,10 +258,9 @@ object MoveCopyEngine {
         val hasLargeMedia = itemSizes.any { it >= LARGE_MEDIA_THRESHOLD_BYTES }
         val involvesChannel = sourceIsChannel || destIsChannel
         val cap = when {
-            involvesChannel && (hasLargeMedia || resumed) -> 1
+            resumed || hasLargeMedia -> 1
             involvesChannel -> 2
-            hasLargeMedia -> 2
-            else -> 4
+            else -> 2
         }
         return minOf(cap, itemSizes.size)
     }

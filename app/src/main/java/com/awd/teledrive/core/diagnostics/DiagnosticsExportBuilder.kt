@@ -433,7 +433,10 @@ object DiagnosticsExportBuilder {
         appendLine("========================================================================")
         appendLine("=== 1. SUMMARY & VERDICT ===")
         appendLine("file_name=$fileName")
-        appendLine("generated_utc=${formatIsoUtc(nowWall)} generated_ms=$nowWall")
+        val localTimeStr = runCatching {
+            java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date(nowWall))
+        }.getOrElse { formatIsoUtc(nowWall) }
+        appendLine("generated_utc=${formatIsoUtc(nowWall)} generated_local=$localTimeStr generated_ms=$nowWall")
         appendLine("schema_version=${DiagnosticsSchema.SCHEMA_VERSION} redaction_version=${DiagnosticsSchema.REDACTION_VERSION}")
         appendLine("export_scope=${scope.wire} filename_mode=${filenameMode.wire} completeness=$completeness")
         appendLine("detailed_date_range=$detailedRange ops_in_scope=$opsCount failed_or_partial=$failedOpsCount cancelled=$cancelledOpsCount")

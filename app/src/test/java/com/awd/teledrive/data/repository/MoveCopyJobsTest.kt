@@ -143,10 +143,12 @@ class MoveCopyJobsTest {
         assertTrue(MoveCopyQueuePlanner.isTerminalTelegramError(400, "MESSAGE_ID_INVALID"))
         assertTrue(MoveCopyQueuePlanner.isMessageNotModified(400, "MESSAGE_NOT_MODIFIED"))
 
-        assertEquals(19_000L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 0, floodWaitSec = 18))
-        assertEquals(1_500L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 0, floodWaitSec = null))
-        assertEquals(3_000L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 1, floodWaitSec = null))
-        assertTrue(MoveCopyQueuePlanner.computeBackoffMs(attempt = 10, floodWaitSec = null) <= 25_000L)
+        // Beta.6 safety margin: X + max(30s, 10%X) + default jitter(2s) => 18 + 30 + 2 = 50s
+        assertEquals(50_000L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 0, floodWaitSec = 18))
+        // Beta.6 non-flood exponential backoff: 2s, 4s, 8s, 16s, 32s (cap 60s)
+        assertEquals(2_000L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 0, floodWaitSec = null))
+        assertEquals(4_000L, MoveCopyQueuePlanner.computeBackoffMs(attempt = 1, floodWaitSec = null))
+        assertTrue(MoveCopyQueuePlanner.computeBackoffMs(attempt = 10, floodWaitSec = null) <= 60_000L)
     }
 
     @Test
@@ -269,7 +271,7 @@ class MoveCopyJobsTest {
         assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(429, "Too Many Requests: retry after 10"))
         assertFalse(MoveCopyQueuePlanner.isTerminalTelegramError(502, "Bad Gateway"))
 
-        assertEquals(3, MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS)
+        assertEquals(5, MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS)
         assertFalse(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS - 1))
         assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS))
         assertTrue(MoveCopyQueuePlanner.hasReachedAttemptCap(MoveCopyQueuePlanner.MAX_NON_FLOOD_ATTEMPTS + 2))
@@ -302,15 +304,21 @@ class MoveCopyJobsTest {
             )
         }
 
-        // COPIED_AWAITING_DELETE is NOT counted as done until source delete is confirmed (P4/Q3).
+        // Beta.6 Q3=A: COPIED_AWAITING_DELETE counts smoothly on confirmed copy (batched source deletes run behind),
+        // while 100% is STILL withheld until all source deletes complete (isComplete && doneCount == totalCount)!
         assertEquals(0, makeJob(done = 0, awaitingDelete = 0).displayCompletedCount)
-        assertEquals(0, makeJob(done = 0, awaitingDelete = 24).displayCompletedCount)
-        // Internal crash-loop progressUnits still tracks copied-awaiting-delete so resume knows work happened.
-        assertEquals(24, makeJob(done = 0, awaitingDelete = 24).progressUnits)
+        val jAwaiting = makeJob(done = 0, awaitingDelete = 24)
+        assertEquals(24, jAwaiting.displayCompletedCount)
+        assertEquals(80, jAwaiting.fileCountPercentage) // floor(24*100/30) = 80%
+        assertEquals(24, jAwaiting.progressUnits)
+        val jAllCopiedNotDeleted = makeJob(done = 0, awaitingDelete = 30)
+        assertEquals(30, jAllCopiedNotDeleted.displayCompletedCount)
+        assertEquals(99, jAllCopiedNotDeleted.fileCountPercentage) // capped at 99% until source deletes finish!
 
-        // Once 1 huge file (1000B out of 1290B total) is confirmed DONE, count=1/30 while sizePercentage=77%!
+        // Once 1 huge file (1000B out of 1290B total) is confirmed DONE: fileCountPercentage=3% (1/30), sizePercentage=77%!
         val jOneHuge = makeJob(done = 1, awaitingDelete = 0)
         assertEquals(1, jOneHuge.displayCompletedCount)
+        assertEquals(3, jOneHuge.fileCountPercentage)
         assertEquals(77, jOneHuge.sizePercentage)
 
         // Skipped items are NEVER counted as done and terminal partial job never fakes 100%.
@@ -318,12 +326,14 @@ class MoveCopyJobsTest {
         assertEquals(28, jPartial.displayCompletedCount)
         assertEquals(2, jPartial.skippedCount)
         assertTrue(jPartial.isComplete)
+        assertEquals(93, jPartial.fileCountPercentage)
         assertTrue(jPartial.sizePercentage < 100)
 
         // Clean 30/30 completion reaches 100%.
         val jClean = makeJob(done = 30, awaitingDelete = 0)
         assertEquals(30, jClean.displayCompletedCount)
         assertTrue(jClean.isComplete)
+        assertEquals(100, jClean.fileCountPercentage)
         assertEquals(100, jClean.sizePercentage)
     }
 

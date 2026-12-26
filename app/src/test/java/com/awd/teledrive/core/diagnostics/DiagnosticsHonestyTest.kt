@@ -40,8 +40,29 @@ class DiagnosticsHonestyTest {
             val line = store.formatOperationLine(summary)
             assertTrue("Must keep planned items=247: $line", line.contains("|items=247|ok=0|"))
             assertTrue("Must emit ok_bytes=0: $line", line.contains("|bytes=10000000|ok_bytes=0|"))
-            assertTrue("Cancelled ok=0 MUST log ips=0.0: $line", line.contains("|ips=0.0|"))
-            assertTrue("Cancelled ok_bytes=0 MUST log mbps=0.0: $line", line.contains("|mbps=0.0|"))
+            assertFalse("Cancelled op MUST NOT emit misleading ips=: $line", line.contains("|ips="))
+            assertFalse("Cancelled op MUST NOT emit misleading mbps=: $line", line.contains("|mbps="))
+
+            val okWithGate = summary.copy(
+                opId = "copy_ok_gate",
+                outcome = OpOutcome.OK,
+                successCount = 100,
+                confirmedBytes = 5_000_000L,
+                copyMove = CopyMoveTelemetry(
+                    gateTier = "own_private",
+                    gateRateIps = 2.50,
+                    gatePeakConc = 2,
+                    floodServerSec = 0,
+                    floodUntilMs = 0L,
+                    resumeRateIps = 0.0,
+                    itemsBeforeFlood = 0,
+                    countdownSource = "none"
+                )
+            )
+            val okLine = store.formatOperationLine(okWithGate)
+            assertTrue("Expected gate_tier in $okLine", okLine.contains("|gate_tier=own_private|"))
+            assertTrue("Expected gate_ips in $okLine", okLine.contains("|gate_ips=2.50|"))
+            assertTrue("Expected gate_peak_conc in $okLine", okLine.contains("|gate_peak_conc=2|"))
         } finally {
             dir.deleteRecursively()
         }

@@ -1092,8 +1092,10 @@ class DiagnosticsStore(
             append("|ok_bytes=").append(effectiveConfirmedBytes)
         }
         append("|size_bkt=").append(DiagnosticsBuckets.bytesBucket(s.totalBytes))
-        append("|ips=").append(DiagnosticsBuckets.itemsPerSecString(s.successCount, s.durationMs))
-        if (s.totalBytes > 0L) append("|mbps=").append(DiagnosticsBuckets.mbPerSecString(effectiveConfirmedBytes, s.durationMs))
+        if (s.outcome != OpOutcome.CANCEL) {
+            append("|ips=").append(DiagnosticsBuckets.itemsPerSecString(s.successCount, s.durationMs))
+            if (s.totalBytes > 0L) append("|mbps=").append(DiagnosticsBuckets.mbPerSecString(effectiveConfirmedBytes, s.durationMs))
+        }
         if (s.retryCount > 0) append("|retry=").append(s.retryCount).append("|backoff_ms=").append(s.retryBackoffTotalMs)
         if (s.rateLimit429Count > 0) append("|rl429=").append(s.rateLimit429Count).append("|rl_wait_s=").append(s.rateLimitWaitTotalSec)
         if (s.timeoutCount > 0) append("|timeouts=").append(s.timeoutCount)
@@ -1147,6 +1149,14 @@ class DiagnosticsStore(
                 val pm = cm.phaseMs.entries.joinToString(",") { "${it.key}:${it.value}ms" }
                 append("|cm_phases=").append(pm)
             }
+            if (cm.gateTier.isNotBlank()) append("|gate_tier=").append(cm.gateTier)
+            if (cm.gateRateIps > 0.0) append("|gate_ips=").append(String.format(java.util.Locale.US, "%.2f", cm.gateRateIps))
+            if (cm.gatePeakConc > 0) append("|gate_peak_conc=").append(cm.gatePeakConc)
+            if (cm.floodServerSec > 0) append("|flood_srv_s=").append(cm.floodServerSec)
+            if (cm.floodUntilMs > 0L) append("|flood_until_ms=").append(cm.floodUntilMs)
+            if (cm.resumeRateIps > 0.0) append("|resume_ips=").append(String.format(java.util.Locale.US, "%.2f", cm.resumeRateIps))
+            if (cm.itemsBeforeFlood > 0) append("|items_pre_flood=").append(cm.itemsBeforeFlood)
+            if (cm.countdownSource.isNotBlank()) append("|cd_src=").append(cm.countdownSource)
         }
 
         if (s.hashedNameTokens.isNotEmpty()) {

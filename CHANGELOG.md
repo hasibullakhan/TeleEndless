@@ -3,6 +3,23 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.0-beta.6 (2026-12-26)
+
+**BETA RELEASE — Slice 4: Account-Safe Flood Pacing + File-Count Copy/Move Progress + Smooth Sequential Counts (Owner Testing Only — Not for Stable Auto-Update)**
+- **Strict Scope Lock:** Preserves the frozen delete engine (`beta.3`), diagnostics black box (`beta.4`), Saved↔Saved instant local Move, Room database schema/migrations/DAO, cloud manifest JSON format & markers, restore-after-reinstall exactness, Trash/Starred, and Vault encryption. Stable `v3.17.10` remains untouched.
+- **Persistent Account-Global Flood Gate (`TelegramSendGate`) & Dual Token Buckets:**
+  - Replaced volatile per-chat `AdaptivePerChatPacer` with a persistent, account-global send gate shared across Copy, Move, Drive Uploads, Gallery/Vault Uploads, Cloud Manifest writes, and Auto-Backup — surviving back-to-back jobs, app restarts, and force-kills without forgetting flood wait or burst budgets.
+  - **Dual Token Buckets (Option B):** Own/private/Saved destinations (`capacity = 400`, `refill = 60/min`, adaptive burst `2.0 → 3.0/s` ramping `+0.25/s` per 30 clean seconds, batch `≤ 20`, bounded concurrency `≤ 2` burst / `≤ 1` sustained); Public or unknown/unresolvable destinations fail-safe to tighter limits (`capacity = 200`, `refill = 30/min`, burst `1.5 → 2.0/s`, batch `≤ 10`).
+  - **Confirm-Latency Brake & Hourly Step-Down:** Automatically cuts burst speed when confirm-latency EMA rises (`≥ 2.5s` / `≥ 5.0s`) before Telegram triggers a flood wait, halves refill after 1,500 items/hr, steps down to 15/min after 2,500 items/hr, and inserts automatic 5-minute cool-downs every 250 items at/above 2,500/hr.
+  - **Zero Retry Storms & Honest Full Flood Wait:** Eliminated `par=12` fan-out (strictly bounded `≤ 2` in-flight confirmations, releasing permits before sleeping), coalesced concurrent flood waves within 2.5s, removed the 900s flood clamp (`X + max(30s, 10%X) + jitter`), enforced zero sends/probes during wait, auto-resumes waits `≤ 30 min` (`1800s`) at half speed with a 1-item trial batch, cleanly pauses waits `> 30 min` with live countdown in Transfers, hard-stops on `PEER_FLOOD` with `@SpamBot` guidance, and isolates `FLOOD_PREMIUM_WAIT_X` from the send gate.
+  - Kept **Saved↔Saved local Move** instant (`< 200ms`) with async cloud manifest sync so local folder organization never stalls.
+- **Progress Truth & Smooth Sequential `1 → 2 → 3` Counts:**
+  - **Copy & Move** percentage is now strictly by **file count** (`floor(done * 100 / total)`, capped at `99%`, `100%` only on clean completion including Move source deletes), with count + `%` prominent in the title and byte size (`done / total`) in the small subtitle.
+  - **Upload & Download** percentage remains strictly by **size (MB/GB)**, and `TransferService` now reads unified session-scoped trackers so stale historical `COMPLETED` rows never corrupt notification counts or percentages.
+  - Counts update smoothly `1 → 2 → 3` per confirmed copy (never waiting for batch barriers or batched Move source deletes) and Home UI no longer coalesces sequential count ticks or 1-second flood/cool-down countdowns (`Xm Ys`).
+- **Scoped Pacing & Flood Diagnostics:**
+  - Added privacy-first gate telemetry fields (`gate_tier`, `gate_ips`, `gate_peak_conc`, `flood_srv_s`, `flood_until_ms`, `resume_ips`, `items_pre_flood`, `cd_src`) to Copy/Move operation summaries, recorded observed peak concurrency in `par=`/`cm_confirm_par=`, suppressed misleading `ips=`/`mbps=` on `CANCEL`, and added `generated_local=...` alongside `generated_utc=...` in exports (filenames remain excluded by default).
+
 ## 3.18.0-beta.5 (2026-12-25)
 
 **BETA RELEASE — Slice 3: Channel Copy/Move Speed + Unified Progress Truth (Owner Testing Only — Not for Stable Auto-Update)**

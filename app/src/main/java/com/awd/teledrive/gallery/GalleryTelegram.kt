@@ -25,7 +25,8 @@ import kotlin.coroutines.resume
  */
 @Singleton
 class GalleryTelegram @Inject constructor(
-    private val telegramClient: TelegramClient
+    private val telegramClient: TelegramClient,
+    private val telegramSendGate: com.awd.teledrive.data.repository.TelegramSendGate
 ) {
     data class EffectiveSendError(
         val code: Int,
@@ -383,8 +384,15 @@ class GalleryTelegram @Inject constructor(
             true,
             TdApi.FormattedText(caption, emptyArray())
         )
+        telegramSendGate.awaitGlobalFloodGateOnly(slot) { shouldAbort() != null }
+        shouldAbort()?.let { reason -> throw UploadAborted(reason) }
         val sent = send(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
-        if (sent is TdApi.Error) throw TelegramError(sent.code, sent.message)
+        if (sent is TdApi.Error) {
+            com.awd.teledrive.core.TdErrors.retryAfterSec(sent.code, sent.message)?.let { retrySec ->
+                telegramSendGate.recordFloodWait(slot, chatId, retrySec, jobCtx = null, source = "gallery_send_429")
+            }
+            throw TelegramError(sent.code, sent.message)
+        }
         if (sent !is TdApi.Message) throw TelegramError(0, "No answer from Telegram")
         if (sent.sendingState == null) return sent
 

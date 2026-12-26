@@ -125,7 +125,15 @@ data class CopyMoveTelemetry(
     val largeFileCount: Int = 0,
     val splitFileCount: Int = 0,
     val resumed: Boolean = false,
-    val phaseMs: Map<String, Long> = emptyMap()
+    val phaseMs: Map<String, Long> = emptyMap(),
+    val gateTier: String = "",
+    val gateRateIps: Double = 0.0,
+    val gatePeakConc: Int = 0,
+    val floodServerSec: Int = 0,
+    val floodUntilMs: Long = 0L,
+    val resumeRateIps: Double = 0.0,
+    val itemsBeforeFlood: Int = 0,
+    val countdownSource: String = ""
 )
 
 data class OperationSummary(

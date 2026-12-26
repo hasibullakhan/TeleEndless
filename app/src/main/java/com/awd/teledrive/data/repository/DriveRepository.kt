@@ -83,6 +83,7 @@ class DriveRepository @Inject constructor(
     private val gallerySettingsStore: com.awd.teledrive.gallery.GallerySettingsStore,
     private val homeIncomingUploadStore: HomeIncomingUploadStore,
     private val sharpPreviewManager: dagger.Lazy<SharpPreviewManager>,
+    private val telegramSendGate: TelegramSendGate,
     @param:ApplicationContext private val context: Context
 ) {
     private val repoExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -118,7 +119,7 @@ class DriveRepository @Inject constructor(
     private val moveCopyJobMutexes = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
     private val moveCopyDiagInitStats = java.util.concurrent.ConcurrentHashMap<String, Triple<Int, Int, Int>>()
     private val channelScanPrefetchCache = MoveCopyEngine.FifoBoundedMap<Pair<Long, Long>, TdApi.Message>(maxSize = 4_000)
-    private val moveCopyFloodUntilMs = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val moveCopySlotQueueMutexes = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
     private val moveCopyConnectionFlow = MutableStateFlow(true)
     /** Upload journals that are queued or running in this process (never started twice). */
     private val runningUploadJobs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -2457,6 +2458,16 @@ class DriveRepository @Inject constructor(
         val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
         val chatId = savedMessagesChatId
         if (chatId == 0L || !cloudManifestLoaded) return
+        // Beta.6 global flood gate: never send manifest RPCs while Telegram flood pause is active.
+        val activeFlood = telegramSendGate.activeWaitStatus(slot)
+        if (activeFlood != null && !activeFlood.isCoolDown) {
+            if (activeFlood.remainingSec <= 15) {
+                telegramSendGate.awaitGlobalFloodGateOnly(slot) { activeSlot() != slot }
+            } else {
+                CrashLog.record("manifest_sync deferred_flood rem_s=${activeFlood.remainingSec}")
+                return
+            }
+        }
         val inputs = mergedFiles
         val corruptToPrune = corruptManifestIdsToPrune
         val (rawSnapshot, curManifestMsgId, prevFileIds, prevTextIds) = synchronized(manifestLock) {
@@ -2681,6 +2692,7 @@ class DriveRepository @Inject constructor(
                     TdApi.FormattedText(caption, emptyArray())
                 )
                 if (!cloudManifestLoaded || slot != activeSlot()) return@launch
+                if (telegramSendGate.activeWaitStatus(slot)?.isCoolDown == false) return@launch
                 val response = sendForAccount(slot, TdApi.SendMessage(chatId, null, null, null, null, content))
                 val sent = (response as? TdApi.Message)?.let { confirmSentMessage(chatId, it, 60_000L, slot) }
                 if (sent != null && accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot) {
@@ -5656,6 +5668,10 @@ class DriveRepository @Inject constructor(
 
             /** Sends the message once and waits for its end (sent, failed, stalled or cancelled). */
             suspend fun sendOnce(): Pair<String, SendOutcome> {
+                telegramSendGate.awaitGlobalFloodGateOnly(uploadSlot) {
+                    cancelSignal.isCompleted || activeSlot() != uploadSlot
+                }
+                checkCancel()
                 val sendAck = kotlinx.coroutines.CompletableDeferred<Pair<String, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>?>>()
                 var temporaryMessageId = 0L
                 var sentFileId = 0
@@ -5751,6 +5767,11 @@ class DriveRepository @Inject constructor(
                     ?: Pair(tempId, null).also { sendAck.complete(it) }
                 val (activeUniqueId, messageSendDeferred) = ack
                 if (messageSendDeferred == null) {
+                    sendError?.let { err ->
+                        com.awd.teledrive.core.TdErrors.retryAfterSec(err.code, err.message)?.let { retrySec ->
+                            telegramSendGate.recordFloodWait(uploadSlot, targetChatId, retrySec, jobCtx = null, source = "upload_send_429")
+                        }
+                    }
                     return activeUniqueId to SendOutcome.Failed(sendError ?: TdApi.Error(0, "No answer from Telegram"))
                 }
                 if (sentFileId != 0) {
@@ -9366,13 +9387,14 @@ class DriveRepository @Inject constructor(
             val skippedCount = existingOp.skippedCount.coerceAtLeast(0)
             val cancelledRemaining = (existingOp.total - doneCount - skippedCount).coerceAtLeast(0)
             val doneBytes = existingOp.completedBytes.coerceIn(0L, existingOp.totalBytes)
-            val pct = if (existingOp.totalBytes > 0L) {
-                OperationProgressStore.floorSizePercent(doneBytes, existingOp.totalBytes).coerceIn(0, 99)
+            // Beta.6 rule: Copy/Move percentage strictly by completed FILE COUNT (capped at 99% on cancel).
+            val pct = if (existingOp.total > 0) {
+                OperationProgressStore.floorCountPercent(doneCount, existingOp.total).coerceIn(0, 99)
             } else {
                 0
             }
-            val frac = if (existingOp.totalBytes > 0L) {
-                (doneBytes.toFloat() / existingOp.totalBytes.toFloat()).coerceIn(0f, 0.99f)
+            val frac = if (existingOp.total > 0) {
+                (doneCount.toFloat() / existingOp.total.toFloat()).coerceIn(0f, 0.99f)
             } else {
                 0f
             }
@@ -9386,6 +9408,7 @@ class DriveRepository @Inject constructor(
                     isIndeterminate = false,
                     waitingForNetwork = false,
                     waitingFloodSec = 0,
+                    waitingCoolDownSec = 0,
                     waitingTelegramPacing = false,
                     phase = OperationPhase.CANCELLED
                 )
@@ -9427,6 +9450,7 @@ class DriveRepository @Inject constructor(
         }
         toStop.forEach { runCatching { it.join() } }
         runCatching { moveCopyJobStore.deleteForSlot(clean) }
+        runCatching { telegramSendGate.resetSlotForLogout(clean) }
     }
 
     fun clearSplitNotices() { skippedSplits.value = emptyList() }
@@ -9472,7 +9496,25 @@ class DriveRepository @Inject constructor(
             }
             if (job.slot != activeSlot() || activeMoveCopyJobs.containsKey(jobId)) return@launch
             if (resume) {
-                when (val decision = MoveCopyQueuePlanner.evaluateManualResume(job)) {
+                val activeWait = telegramSendGate.activeWaitStatus(job.slot)
+                if (activeWait != null && !activeWait.isCoolDown && activeWait.remainingSec > 0 && !job.isSameChatMove) {
+                    val waitLabel = TelegramSendGate.formatWaitCountdown(activeWait.remainingSec)
+                    val refreshed = job.copy(
+                        floodUntilMs = maxOf(job.floodUntilMs, activeWait.untilEpochMs),
+                        pauseReason = "Telegram rate limit active · wait $waitLabel before resuming."
+                    )
+                    runCatching { moveCopyJobStore.save(refreshed) }
+                    showPaused(refreshed)
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            "Telegram rate limit active — wait $waitLabel before resuming.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    return@launch
+                }
+                when (val decision = MoveCopyQueuePlanner.evaluateManualResume(job.copy(floodUntilMs = 0L))) {
                     is MoveCopyQueuePlanner.ResumeLaunchDecision.Launch -> {
                         moveCopyJobStore.save(decision.updatedJob)
                         pausedJobs.update { list -> list.filterNot { it.jobId == jobId } }
@@ -9506,6 +9548,7 @@ class DriveRepository @Inject constructor(
                 } is TdApi.AuthorizationStateReady
                 if (!ready) return@launch
                 val pendingJobs = runCatching { moveCopyJobStore.loadForSlot(slot) }.getOrDefault(emptyList())
+                val persistedGateWait = telegramSendGate.activeWaitStatus(slot)
                 for (job in pendingJobs) {
                     if (job.jobId in cancelledMoveCopyJobIds) {
                         runCatching { moveCopyJobStore.delete(job.jobId) }
@@ -9519,11 +9562,28 @@ class DriveRepository @Inject constructor(
                         activeMoveCopyJobs[job.jobId]?.isActive == true
                     }
                     if (alreadyRunning) continue
+                    // Q2=A: If a persisted >30m flood wait is still active after restart, keep job cleanly
+                    // paused with honest countdown instead of hammering Telegram on launch.
+                    val effectiveFloodUntil = maxOf(
+                        job.floodUntilMs,
+                        if (persistedGateWait != null && !persistedGateWait.isCoolDown) persistedGateWait.untilEpochMs else 0L
+                    )
+                    val remFloodSec = ((effectiveFloodUntil - System.currentTimeMillis() + 999L) / 1000L).toInt().coerceAtLeast(0)
+                    if (!job.isSameChatMove && remFloodSec > TelegramSendGate.AUTO_RESUME_MAX_WAIT_SEC) {
+                        val paused = job.copy(
+                            status = MoveCopyJobStatus.PAUSED_ERROR,
+                            floodUntilMs = effectiveFloodUntil,
+                            pauseReason = "Paused to protect your account · Telegram wait ${TelegramSendGate.formatWaitCountdown(remFloodSec)}."
+                        )
+                        runCatching { moveCopyJobStore.save(paused) }
+                        showPaused(paused)
+                        continue
+                    }
                     when (val decision = MoveCopyQueuePlanner.evaluateResumeLaunch(job)) {
                         is MoveCopyQueuePlanner.ResumeLaunchDecision.AbortCrashLoop -> {
                             runCatching { moveCopyJobStore.save(decision.updatedJob) }
                             showPaused(decision.updatedJob)
-                            if (!job.pausedDueToCrash) {
+                            if (!job.pausedDueToCrash && job.floodUntilMs <= 0L) {
                                 kotlinx.coroutines.withContext(Dispatchers.Main) {
                                     Toast.makeText(context, R.string.bg_op_stopped_crash_loop, Toast.LENGTH_LONG).show()
                                 }
@@ -10107,16 +10167,10 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    private fun recordMoveCopyFloodWait(slot: String, retryAfterSec: Int) {
-        val waitSec = (retryAfterSec + 1).coerceIn(2, MoveCopyQueuePlanner.MAX_FLOOD_WAIT_SEC)
-        val until = System.currentTimeMillis() + waitSec * 1000L
-        val gate = moveCopyFloodUntilMs.getOrPut(slot) { java.util.concurrent.atomic.AtomicLong(0L) }
-        while (true) {
-            val prev = gate.get()
-            if (prev >= until) break
-            if (gate.compareAndSet(prev, until)) break
-        }
-    }
+    private class JobPausedByGateException(
+        val reason: String,
+        val floodUntilMs: Long
+    ) : Exception(reason)
 
     private data class ConfirmedCopyRecord(
         val idx: Int,
@@ -10156,16 +10210,38 @@ class DriveRepository @Inject constructor(
         private var lastNonTerminalPublishMs = 0L
         private val activeSlowWaits = java.util.concurrent.atomic.AtomicInteger(0)
         private val manifestDirty = java.util.concurrent.atomic.AtomicBoolean(false)
-        private val monotonicDone = MoveCopyPipeline.MonotonicCounter(initialJob.doneCount)
-        private val monotonicDoneBytes = java.util.concurrent.atomic.AtomicLong(initialJob.doneBytes)
+        private val liveConfirmedCount = MoveCopyPipeline.MonotonicCounter(initialJob.confirmedCopyCount)
+        private val liveConfirmedBytes = java.util.concurrent.atomic.AtomicLong(initialJob.displayDoneBytes)
+        private val liveConfirmedIndices: MutableSet<Int> = java.util.Collections.synchronizedSet(
+            HashSet<Int>().apply {
+                initialJob.items.forEachIndexed { idx, it ->
+                    if (it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.COPIED_AWAITING_DELETE) {
+                        add(idx)
+                    }
+                }
+            }
+        )
+        private val itemDispatchStartMs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+        @Volatile
+        private var lastFloodWaveAtMs: Long = 0L
+        @Volatile
+        private var pausedByGate: Boolean = false
         @Volatile
         private var activeWindowStartMs = 0L
         private val currentFileNameRef = java.util.concurrent.atomic.AtomicReference("")
         private val rateEstimator = MoveCopyEngine.TransferRateEstimator(
             startedAtMs = System.currentTimeMillis(),
-            initialCompleted = initialJob.doneCount
+            initialCompleted = initialJob.confirmedCopyCount
         )
-        private val chatPacer = MoveCopyEngine.AdaptivePerChatPacer(savedMessagesChatId)
+        @Volatile
+        private var jobCtx: JobPacingContext = JobPacingContext(
+            jobId = jobId,
+            tier = if (savedMessagesChatId != 0L && initialJob.destChatId == savedMessagesChatId) {
+                DestinationTier.OWN_PRIVATE
+            } else {
+                DestinationTier.PUBLIC
+            }
+        )
         private val deleteFlushMutex = kotlinx.coroutines.sync.Mutex()
         private val opened = mutableSetOf<Long>()
         private val chats = mutableMapOf<Long, TdApi.Chat>()
@@ -10210,34 +10286,156 @@ class DriveRepository @Inject constructor(
         private fun isSameAccount(): Boolean =
             accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == slot
 
-        private fun isCancelled(): Boolean = jobId in cancelledMoveCopyJobIds
+        private fun isCancelled(): Boolean = jobId in cancelledMoveCopyJobIds || pausedByGate
+
+        private fun onSmoothItemConfirmed(idx: Int, confirmLatencyMs: Long) {
+            if (isCancelled() || !isSameAccount()) return
+            telegramSendGate.recordConfirmedItem(
+                slot = slot,
+                jobCtx = jobCtx,
+                confirmLatencyMs = confirmLatencyMs,
+                confirmedItemsInBatch = 1
+            )
+            if (liveConfirmedIndices.add(idx)) {
+                val itemSize = currentJob.items.getOrNull(idx)?.size?.coerceAtLeast(0L) ?: 0L
+                val nextCount = liveConfirmedIndices.size.coerceIn(0, currentJob.totalCount)
+                liveConfirmedCount.advanceTo(nextCount)
+                if (itemSize > 0L) {
+                    liveConfirmedBytes.addAndGet(itemSize)
+                }
+                publishProgress(currentJob, forceEmit = true)
+            }
+        }
+
+        private fun handleFloodSignal(retryAfterSec: Int, source: String) {
+            val now = System.currentTimeMillis()
+            val isSameWave = (now - lastFloodWaveAtMs) < 2_500L
+            lastFloodWaveAtMs = now
+            confirmCap.recordFloodWait()
+            val verdict = telegramSendGate.recordFloodWait(
+                slot = slot,
+                destChatId = currentJob.destChatId,
+                serverRetryAfterSec = retryAfterSec,
+                jobCtx = if (isSameWave) null else jobCtx,
+                source = source,
+                nowMs = now
+            )
+            if (!isSameWave) {
+                diagTracker.recordError("FLOOD_WAIT", 429, rateLimitSec = retryAfterSec)
+                diagTracker.recordRetry(verdict.totalWaitSec * 1000L)
+            }
+            if (verdict.shouldPauseJob || jobCtx.floodLimitExceeded) {
+                val reason = verdict.pauseReason.ifBlank {
+                    "Paused to protect your Telegram account · wait ${TelegramSendGate.formatWaitCountdown(verdict.totalWaitSec)}."
+                }
+                throw JobPausedByGateException(reason, verdict.floodUntilMs)
+            }
+        }
+
+        private fun handlePeerFlood(): Nothing {
+            val msg = telegramSendGate.recordPeerFlood(slot, jobCtx)
+            diagTracker.recordError("PEER_FLOOD", 400)
+            throw JobPausedByGateException(msg, System.currentTimeMillis() + 24L * 3600L * 1000L)
+        }
+
+        private suspend fun reserveAndWaitForSend(itemCount: Int) {
+            while (true) {
+                awaitNetworkAndFloodGate(0L, currentJob.destChatId)
+                val reservation = telegramSendGate.reserveForItems(
+                    slot = slot,
+                    destChatId = currentJob.destChatId,
+                    itemCount = itemCount.coerceAtLeast(1),
+                    jobCtx = jobCtx
+                )
+                if (reservation.floodWaitStatus != null) {
+                    continue
+                }
+                var remainingMs = reservation.waitMs
+                while (remainingMs > 0L) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (isCancelled() || !isSameAccount()) {
+                        throw kotlinx.coroutines.CancellationException("Move/Copy stopped while pacing")
+                    }
+                    val activeWait = telegramSendGate.activeWaitStatus(slot)
+                    if (activeWait != null) {
+                        break
+                    }
+                    val stepMs = minOf(remainingMs, 1_000L)
+                    kotlinx.coroutines.delay(stepMs)
+                    remainingMs -= stepMs
+                }
+                // Check #2: verify no flood arrived during pacing sleep before taking send permit
+                awaitNetworkAndFloodGate(0L, currentJob.destChatId)
+                return
+            }
+        }
+
+        private suspend fun reserveAndWaitControlRpc(weightItems: Int = 1) {
+            awaitNetworkAndFloodGate(0L, currentJob.destChatId)
+            val waitMs = telegramSendGate.reserveControlRpcDelayMs(
+                slot = slot,
+                destChatId = currentJob.destChatId,
+                tier = jobCtx.tier,
+                weightItems = weightItems
+            )
+            if (waitMs > 0L) {
+                kotlinx.coroutines.delay(minOf(waitMs, 5_000L))
+            }
+            awaitNetworkAndFloodGate(0L, currentJob.destChatId)
+        }
+
+        private suspend fun pauseJobCleanly(reason: String, floodUntilMs: Long) {
+            pausedByGate = true
+            runCatching { flushJournalNow() }
+            val paused = currentJob.copy(
+                status = MoveCopyJobStatus.PAUSED_ERROR,
+                pausedDueToCrash = false,
+                pauseReason = reason,
+                floodUntilMs = floodUntilMs
+            )
+            currentJob = paused
+            runCatching { moveCopyJobStore.save(paused) }
+            showPaused(paused)
+            transferRepository.removeBackgroundOp(jobId)
+            CrashLog.record("move paused_by_gate reason=${reason.take(80)} floodUntil=$floodUntilMs")
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
+            }
+        }
 
         private fun publishProgress(
             job: MoveCopyJob,
             waitingNet: Boolean = false,
             floodSec: Int = 0,
+            coolDownSec: Int = 0,
             waitingPacing: Boolean = activeSlowWaits.get() > 0,
             forceEmit: Boolean = false
         ) {
             if (isCancelled() || !isSameAccount()) return
-            // Strict confirmed-only monotonic progress (Q3 + P5: never inflate with unpersisted in-flight offsets).
-            val done = monotonicDone.advanceTo(job.doneCount).coerceIn(0, job.totalCount)
+            // Beta.6 smooth Q3=A progress: per-item confirmed count (1->2->3) and FILE-COUNT percentage.
+            val done = liveConfirmedCount.advanceTo(job.confirmedCopyCount).coerceIn(0, job.totalCount)
             val totalBytes = job.totalBytes
-            val doneBytes = monotonicDoneBytes.updateAndGet { prev -> maxOf(prev, job.doneBytes) }
+            val doneBytes = liveConfirmedBytes.updateAndGet { prev -> maxOf(prev, job.displayDoneBytes) }
                 .coerceIn(0L, totalBytes)
-            val cleanAllDone = job.isComplete && done == job.totalCount && job.skippedCount == 0
+            val cleanAllDone = job.isComplete && job.doneCount == job.totalCount && job.skippedCount == 0
             val pct = when {
                 cleanAllDone -> 100
-                totalBytes > 0L -> OperationProgressStore.floorSizePercent(doneBytes, totalBytes).coerceIn(0, 99)
+                job.totalCount > 0 -> OperationProgressStore.floorCountPercent(done, job.totalCount).coerceIn(0, 99)
                 else -> 0
             }
             val frac = when {
                 cleanAllDone -> 1f
-                totalBytes > 0L -> (doneBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f)
+                job.totalCount > 0 -> (done.toFloat() / job.totalCount.toFloat()).coerceIn(0f, 0.99f)
                 else -> 0f
             }
-            val indeterminate = !job.isComplete && totalBytes == 0L
-            val (rate, eta) = rateEstimator.estimate(done, job.totalCount, System.currentTimeMillis())
+            val indeterminate = !job.isComplete && job.totalCount <= 0
+            val (obsRate, _) = rateEstimator.estimate(done, job.totalCount, System.currentTimeMillis())
+            val remaining = (job.totalCount - done).coerceAtLeast(0)
+            val honestEta = if (remaining > 0 && !job.isSameChatMove) {
+                telegramSendGate.estimateRemainingSec(slot, job.destChatId, remaining, jobCtx)
+            } else {
+                0
+            }
             val next = TransferRepository.BackgroundOpProgress(
                 opId = job.jobId,
                 slot = slot,
@@ -10247,12 +10445,13 @@ class DriveRepository @Inject constructor(
                 total = job.totalCount,
                 waitingForNetwork = waitingNet,
                 waitingFloodSec = floodSec,
-                waitingTelegramPacing = waitingPacing && !waitingNet && floodSec <= 0,
+                waitingCoolDownSec = coolDownSec,
+                waitingTelegramPacing = waitingPacing && !waitingNet && floodSec <= 0 && coolDownSec <= 0,
                 startedAtMs = job.createdAt,
                 currentFileName = currentFileNameRef.get().orEmpty(),
                 skippedCount = job.skippedCount,
-                itemsPerSec = rate,
-                etaSeconds = eta,
+                itemsPerSec = obsRate,
+                etaSeconds = honestEta,
                 completedBytes = doneBytes,
                 totalBytes = totalBytes,
                 percentageOverride = pct,
@@ -10263,14 +10462,18 @@ class DriveRepository @Inject constructor(
             val shouldEmit = synchronized(publishProgressLock) {
                 if (!forceEmit && next == lastPublishedOp) return@synchronized false
                 val prev = lastPublishedOp
-                val statusChanged = forceEmit || prev == null ||
+                // NEVER drop a count increment (1->2->3) or countdown tick in the throttle!
+                val countOrStatusChanged = forceEmit || prev == null ||
+                    prev.completed != next.completed ||
+                    prev.skippedCount != next.skippedCount ||
                     prev.waitingForNetwork != next.waitingForNetwork ||
                     prev.waitingFloodSec != next.waitingFloodSec ||
+                    prev.waitingCoolDownSec != next.waitingCoolDownSec ||
                     prev.waitingTelegramPacing != next.waitingTelegramPacing ||
                     job.isComplete ||
                     next.completed >= next.total
                 val now = System.currentTimeMillis()
-                if (!statusChanged && now - lastNonTerminalPublishMs < 250L) {
+                if (!countOrStatusChanged && now - lastNonTerminalPublishMs < 250L) {
                     return@synchronized false
                 }
                 lastPublishedOp = next
@@ -10389,8 +10592,21 @@ class DriveRepository @Inject constructor(
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (isCancelled()) throw kotlinx.coroutines.CancellationException("Move/Copy cancelled")
                 if (!isSameAccount()) throw kotlinx.coroutines.CancellationException("Account switched")
+                if (jobCtx.peerFloodHit) {
+                    throw JobPausedByGateException(
+                        "Stopped to protect your Telegram account (PEER_FLOOD). Check @SpamBot and pause bulk operations for 24+ hours.",
+                        System.currentTimeMillis() + 24L * 3600L * 1000L
+                    )
+                }
+                if (jobCtx.floodLimitExceeded) {
+                    val rem = telegramSendGate.activeWaitStatus(slot)?.remainingSec ?: 60
+                    throw JobPausedByGateException(
+                        "Paused after ${TelegramSendGate.MAX_AUTO_FLOOD_RESUMES_PER_JOB} Telegram rate limits to protect your account (wait ${TelegramSendGate.formatWaitCountdown(rem)}).",
+                        telegramSendGate.floodUntilMs(slot)
+                    )
+                }
                 if (!tdConnectionReady) {
-                    publishProgress(currentJob, waitingNet = true, floodSec = 0, forceEmit = true)
+                    publishProgress(currentJob, waitingNet = true, floodSec = 0, coolDownSec = 0, forceEmit = true)
                     val reconnected = withTimeoutOrNull(10_000L) {
                         moveCopyConnectionFlow.first { it }
                     }
@@ -10406,28 +10622,29 @@ class DriveRepository @Inject constructor(
                     if (isCancelled() || !isSameAccount()) {
                         throw kotlinx.coroutines.CancellationException("Stopped while waiting for network")
                     }
-                    publishProgress(currentJob, waitingNet = !tdConnectionReady, floodSec = 0, forceEmit = true)
+                    publishProgress(currentJob, waitingNet = !tdConnectionReady, floodSec = 0, coolDownSec = 0, forceEmit = true)
                     continue
                 }
-                val now = System.currentTimeMillis()
-                val slotFloodUntil = moveCopyFloodUntilMs[slot]?.get() ?: 0L
-                val slotRemMs = slotFloodUntil - now
-                val chatRemSec = if (sourceChatId != 0L) chatPacer.floodRemainingSec(sourceChatId, destChatId, now) else 0
-                val remMs = maxOf(slotRemMs, chatRemSec * 1000L)
-                if (remMs > 0L) {
-                    val remSec = ((remMs + 999L) / 1000L).toInt().coerceAtLeast(1)
-                    publishProgress(currentJob, waitingNet = false, floodSec = remSec, forceEmit = true)
-                    kotlinx.coroutines.delay(minOf(remMs, 1000L))
+                val wait = telegramSendGate.activeWaitStatus(slot)
+                if (wait != null && wait.remainingSec > 0) {
+                    jobCtx.lastCountdownSource = wait.source
+                    // Q2=A: Auto-resume flood waits <= 30m; pause cleanly if > 30m
+                    if (!wait.isCoolDown && wait.remainingSec > TelegramSendGate.AUTO_RESUME_MAX_WAIT_SEC) {
+                        throw JobPausedByGateException(
+                            "Paused to protect your account · Telegram wait ${TelegramSendGate.formatWaitCountdown(wait.remainingSec)} (resume once countdown finishes).",
+                            wait.untilEpochMs
+                        )
+                    }
+                    if (wait.isCoolDown) {
+                        publishProgress(currentJob, waitingNet = false, floodSec = 0, coolDownSec = wait.remainingSec, forceEmit = true)
+                    } else {
+                        publishProgress(currentJob, waitingNet = false, floodSec = wait.remainingSec, coolDownSec = 0, forceEmit = true)
+                    }
+                    val remMs = (wait.untilEpochMs - System.currentTimeMillis()).coerceAtLeast(1L)
+                    kotlinx.coroutines.delay(minOf(remMs, 1_000L))
                     continue
                 }
                 return
-            }
-        }
-
-        private suspend fun paceChatTransfer(sourceChatId: Long, destChatId: Long) {
-            val waitMs = chatPacer.reserveDelayMs(sourceChatId, destChatId, System.currentTimeMillis())
-            if (waitMs > 0L) {
-                kotlinx.coroutines.delay(waitMs)
             }
         }
 
@@ -10463,7 +10680,13 @@ class DriveRepository @Inject constructor(
             val progressHeartbeatJob = scope.launch {
                 while (!isCancelled() && isSameAccount()) {
                     kotlinx.coroutines.delay(1_000L)
-                    publishProgress(currentJob, forceEmit = false)
+                    val wait = if (!currentJob.isSameChatMove) telegramSendGate.activeWaitStatus(slot) else null
+                    publishProgress(
+                        job = currentJob,
+                        floodSec = if (wait != null && !wait.isCoolDown) wait.remainingSec else 0,
+                        coolDownSec = if (wait != null && wait.isCoolDown) wait.remainingSec else 0,
+                        forceEmit = false
+                    )
                 }
             }
 
@@ -10472,53 +10695,18 @@ class DriveRepository @Inject constructor(
             startTransferService()
 
             try {
-                diagTracker.markStage("warmup")
-                var tPhase = System.currentTimeMillis()
-                warmUpChatsBestEffort()
-                diagTracker.recordPhase("warmup", System.currentTimeMillis() - tPhase)
-
-                diagTracker.markStage("same_chat_local")
-                tPhase = System.currentTimeMillis()
-                if (!commitSameChatBatchLocally()) return
-                diagTracker.recordPhase("same_chat_local", System.currentTimeMillis() - tPhase)
-
-                diagTracker.markStage("split_skips")
-                markIncompleteSplitSkips()
-
-                diagTracker.markStage("caption_sync")
-                tPhase = System.currentTimeMillis()
-                syncSameChatCaptions()
-                diagTracker.recordPhase("caption_sync", System.currentTimeMillis() - tPhase)
-
-                diagTracker.markStage("reconcile")
-                tPhase = System.currentTimeMillis()
-                reconcileAwaitingDeleteOnResume()
-                diagTracker.recordPhase("reconcile", System.currentTimeMillis() - tPhase)
-
-                diagTracker.markStage("split_groups")
-                tPhase = System.currentTimeMillis()
-                processSplitGroupItems()
-                diagTracker.recordPhase("split_groups", System.currentTimeMillis() - tPhase)
-
-                diagTracker.markStage("cross_chat")
-                tPhase = System.currentTimeMillis()
-                processCrossChatPipeline()
-                diagTracker.recordPhase("cross_chat", System.currentTimeMillis() - tPhase, ok = currentJob.doneCount, fail = currentJob.skippedCount)
-
-                diagTracker.markStage("delete_source")
-                tPhase = System.currentTimeMillis()
-                flushRemainingCrossChatDeletes()
-                diagTracker.recordPhase("delete_source", System.currentTimeMillis() - tPhase)
-
-                diagTracker.markStage("manifest_flush")
-                tPhase = System.currentTimeMillis()
-                if (manifestDirty.get()) {
-                    flushCloudManifestConfirmed()
+                if (currentJob.isSameChatMove) {
+                    runJobStages()
+                } else {
+                    val slotQueue = moveCopySlotQueueMutexes.getOrPut(slot) { kotlinx.coroutines.sync.Mutex() }
+                    slotQueue.withLock {
+                        if (!isCancelled() && isSameAccount()) {
+                            runJobStages()
+                        }
+                    }
                 }
-                diagTracker.recordPhase("manifest_flush", System.currentTimeMillis() - tPhase)
-
-                diagTracker.markStage("finalize")
-                finalizeIfComplete()
+            } catch (paused: JobPausedByGateException) {
+                pauseJobCleanly(paused.reason, paused.floodUntilMs)
             } finally {
                 progressHeartbeatJob.cancel()
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
@@ -10528,9 +10716,21 @@ class DriveRepository @Inject constructor(
                         diagTracker.recordWindowBarrierWait(System.currentTimeMillis() - openWindowStart)
                     }
                     opened.forEach { id -> telegramClient.sendToSlot(slot, TdApi.CloseChat(id)) {} }
-                    CrashLog.record("move stage=end done=${currentJob.doneCount} skipped=${currentJob.skippedCount}")
+                    runCatching { telegramSendGate.flushPersistence(slot) }
+                    val observedPeak = maxOf(jobCtx.observedPeakConcurrency, confirmCap.peakObserved())
+                    diagTracker.recordGateSnapshot(
+                        tier = jobCtx.tier.wireName,
+                        rateIps = jobCtx.adaptiveBurstRatePerSec,
+                        observedPeakConc = observedPeak,
+                        floodServerSec = jobCtx.lastFloodWaitServerSec,
+                        floodUntilMs = jobCtx.lastFloodUntilMs,
+                        resumeRateIps = jobCtx.lastResumeRatePerSec,
+                        itemsBeforeFlood = jobCtx.itemsDispatchedBeforeFirstFlood,
+                        countdownSource = jobCtx.lastCountdownSource
+                    )
+                    CrashLog.record("move stage=end done=${currentJob.doneCount} skipped=${currentJob.skippedCount} tier=${jobCtx.tier.wireName} peakConc=$observedPeak")
                     val finalOutcome = when {
-                        isCancelled() -> com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL
+                        jobId in cancelledMoveCopyJobIds -> com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL
                         currentJob.isComplete && currentJob.skippedCount == 0 -> com.awd.teledrive.core.diagnostics.OpOutcome.OK
                         currentJob.doneCount > 0 -> com.awd.teledrive.core.diagnostics.OpOutcome.PARTIAL
                         else -> com.awd.teledrive.core.diagnostics.OpOutcome.FAIL
@@ -10547,7 +10747,7 @@ class DriveRepository @Inject constructor(
                         confirmedBytes = currentJob.doneBytes,
                         problemNamesForHmac = problemNames
                     )
-                    if (!currentJob.isComplete && !isCancelled()) {
+                    if (!currentJob.isComplete && jobId !in cancelledMoveCopyJobIds) {
                         runCatching { flushJournalNow() }
                     } else {
                         debouncedSaveJob?.cancel()
@@ -10556,24 +10756,113 @@ class DriveRepository @Inject constructor(
             }
         }
 
-        private suspend fun warmUpChatsBestEffort() {
-            if (!involvesChannel) return
-            for (id in sourceIds + currentJob.destChatId) {
-                if (isCancelled() || !isSameAccount()) break
-                val chat = withTimeoutOrNull(4_000L) { sendForAccount(slot, TdApi.GetChat(id)) } as? TdApi.Chat
-                if (chat != null) {
-                    chats[id] = chat
-                } else if (id == savedMessagesChatId) {
-                    withTimeoutOrNull(4_000L) { sendForAccount(slot, TdApi.CreatePrivateChat(id, true)) }
-                }
-                val openRes = withTimeoutOrNull(4_000L) { sendForAccount(slot, TdApi.OpenChat(id)) }
-                if (openRes is TdApi.Ok) {
-                    opened.add(id)
+        private suspend fun runJobStages() {
+            diagTracker.markStage("warmup")
+            var tPhase = System.currentTimeMillis()
+            warmUpChatsBestEffort()
+            diagTracker.recordPhase("warmup", System.currentTimeMillis() - tPhase)
+
+            diagTracker.markStage("same_chat_local")
+            tPhase = System.currentTimeMillis()
+            if (!commitSameChatBatchLocally()) return
+            diagTracker.recordPhase("same_chat_local", System.currentTimeMillis() - tPhase)
+
+            diagTracker.markStage("split_skips")
+            markIncompleteSplitSkips()
+
+            diagTracker.markStage("caption_sync")
+            tPhase = System.currentTimeMillis()
+            syncSameChatCaptions()
+            diagTracker.recordPhase("caption_sync", System.currentTimeMillis() - tPhase)
+
+            diagTracker.markStage("reconcile")
+            tPhase = System.currentTimeMillis()
+            reconcileAwaitingDeleteOnResume()
+            diagTracker.recordPhase("reconcile", System.currentTimeMillis() - tPhase)
+
+            diagTracker.markStage("split_groups")
+            tPhase = System.currentTimeMillis()
+            processSplitGroupItems()
+            diagTracker.recordPhase("split_groups", System.currentTimeMillis() - tPhase)
+
+            diagTracker.markStage("cross_chat")
+            tPhase = System.currentTimeMillis()
+            processCrossChatPipeline()
+            diagTracker.recordPhase("cross_chat", System.currentTimeMillis() - tPhase, ok = currentJob.doneCount, fail = currentJob.skippedCount)
+
+            diagTracker.markStage("delete_source")
+            tPhase = System.currentTimeMillis()
+            flushRemainingCrossChatDeletes()
+            diagTracker.recordPhase("delete_source", System.currentTimeMillis() - tPhase)
+
+            diagTracker.markStage("manifest_flush")
+            tPhase = System.currentTimeMillis()
+            if (manifestDirty.get()) {
+                if (currentJob.isSameChatMove) {
+                    saveCloudManifest()
                 } else {
-                    Log.w("DriveRepo", "Best-effort OpenChat($id) returned $openRes; proceeding with per-item execution")
+                    flushCloudManifestConfirmed()
                 }
             }
-            CrashLog.record("move stage=warmup chats=${chats.size} opened=${opened.size}")
+            diagTracker.recordPhase("manifest_flush", System.currentTimeMillis() - tPhase)
+
+            diagTracker.markStage("finalize")
+            finalizeIfComplete()
+        }
+
+        private suspend fun warmUpChatsBestEffort() {
+            val destId = currentJob.destChatId
+            if (involvesChannel) {
+                for (id in sourceIds + destId) {
+                    if (isCancelled() || !isSameAccount()) break
+                    val chat = withTimeoutOrNull(4_000L) { sendForAccount(slot, TdApi.GetChat(id)) } as? TdApi.Chat
+                    if (chat != null) {
+                        chats[id] = chat
+                    } else if (id == savedMessagesChatId) {
+                        withTimeoutOrNull(4_000L) { sendForAccount(slot, TdApi.CreatePrivateChat(id, true)) }
+                    }
+                    val openRes = withTimeoutOrNull(4_000L) { sendForAccount(slot, TdApi.OpenChat(id)) }
+                    if (openRes is TdApi.Ok) {
+                        opened.add(id)
+                    } else {
+                        Log.w("DriveRepo", "Best-effort OpenChat($id) returned $openRes; proceeding with per-item execution")
+                    }
+                }
+            }
+            // Classify destination tier accurately (fail-safe PUBLIC when metadata unavailable).
+            val destChat = chats[destId] ?: if (destId != savedMessagesChatId) {
+                withTimeoutOrNull(4_000L) { sendForAccount(slot, TdApi.GetChat(destId)) } as? TdApi.Chat
+            } else null
+            val isPrivateChat: Boolean? = when (destChat?.type) {
+                is TdApi.ChatTypePrivate, is TdApi.ChatTypeSecret -> true
+                is TdApi.ChatTypeSupergroup, is TdApi.ChatTypeBasicGroup -> false
+                null -> if (savedMessagesChatId != 0L && destId == savedMessagesChatId) true else null
+                else -> null
+            }
+            val hasPublicUsername: Boolean? = when (val t = destChat?.type) {
+                is TdApi.ChatTypePrivate, is TdApi.ChatTypeSecret -> false
+                is TdApi.ChatTypeBasicGroup -> false
+                is TdApi.ChatTypeSupergroup -> {
+                    val sg = withTimeoutOrNull(4_000L) {
+                        sendForAccount(slot, TdApi.GetSupergroup(t.supergroupId))
+                    } as? TdApi.Supergroup
+                    sg?.let { it.usernames?.activeUsernames?.isNotEmpty() == true }
+                }
+                else -> if (savedMessagesChatId != 0L && destId == savedMessagesChatId) false else null
+            }
+            val tier = TelegramSendGate.classifyDestination(
+                destChatId = destId,
+                savedMessagesChatId = savedMessagesChatId,
+                isPrivateChat = isPrivateChat,
+                hasPublicUsername = hasPublicUsername
+            )
+            jobCtx = JobPacingContext(jobId = jobId, tier = tier).apply {
+                if (currentJob.totalResumeCount > 0) {
+                    burstDisabledForJob = true
+                    postFloodBatchCap = minOf(4, tier.maxBatchSize)
+                }
+            }
+            CrashLog.record("move stage=warmup chats=${chats.size} opened=${opened.size} tier=${tier.wireName}")
         }
 
         private suspend fun commitSameChatBatchLocally(): Boolean {
@@ -10651,15 +10940,19 @@ class DriveRepository @Inject constructor(
                         saveLocalManifest()
                     }
                 }
-                if (oldMetaIdsToDelete.isNotEmpty() && slotSavedChatId != 0L) {
+                if (oldMetaIdsToDelete.isNotEmpty() && slotSavedChatId != 0L && telegramSendGate.activeWaitStatus(slot) == null) {
                     oldMetaIdsToDelete.chunked(100).forEach { chunk ->
                         telegramClient.sendToSlot(slot, TdApi.DeleteMessages(slotSavedChatId, chunk.toLongArray(), true)) {}
                     }
                 }
-                flushCloudManifestConfirmed()
+                // F8 fix: Saved<->Saved Move commits local Room + prefs + local manifest synchronously
+                // and schedules cloud manifest upload asynchronously (respecting global flood gate) so
+                // same-chat moves finish instantaneously (<200ms) even if Telegram is in flood wait.
+                saveCloudManifest()
             }
 
-            val skipBlockingCaptionSync = MoveCopyQueuePlanner.shouldSkipBlockingSameChatCaptionSync(sameChatIndices.size)
+            val skipBlockingCaptionSync = MoveCopyQueuePlanner.shouldSkipBlockingSameChatCaptionSync(sameChatIndices.size) ||
+                telegramSendGate.activeWaitStatus(slot) != null
             val nextSameChatState = if (skipBlockingCaptionSync) MoveCopyItemState.DONE else MoveCopyItemState.PENDING_CAPTION_SYNC
             mutateJob(immediate = true) { job ->
                 val nextItems = job.items.toMutableList()
@@ -10707,26 +11000,36 @@ class DriveRepository @Inject constructor(
             val byChat = missingIndices.groupBy { currentJob.items[it].sourceChatId }
             for ((srcChatId, chatIndices) in byChat) {
                 for (chunk in chatIndices.chunked(MoveCopyQueuePlanner.PREFETCH_WINDOW_SIZE)) {
-                    awaitNetworkAndFloodGate(srcChatId, currentJob.destChatId)
                     val ids = chunk.map { currentJob.items[it].sourceMessageId }.distinct().toLongArray()
-                    val res = withTimeoutOrNull(30_000L) {
-                        sendForAccount(slot, TdApi.GetMessages(srcChatId, ids))
-                    }
-                    when (res) {
-                        is TdApi.Messages -> {
-                            res.messages?.forEach { m ->
-                                if (m != null) {
-                                    map[srcChatId to m.id] = m
-                                    channelScanPrefetchCache[srcChatId to m.id] = m
-                                }
-                            }
+                    // F10 fix: on GetMessages 429, close global gate, wait out flood, and retry batched
+                    // GetMessages (max 3 tries) instead of returning empty map & exploding to N single calls!
+                    for (prefetchTry in 0 until 3) {
+                        awaitNetworkAndFloodGate(srcChatId, currentJob.destChatId)
+                        val res = withTimeoutOrNull(30_000L) {
+                            sendForAccount(slot, TdApi.GetMessages(srcChatId, ids))
                         }
-                        is TdApi.Error -> {
-                            val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(res.code, res.message)
-                            if (retrySec != null) {
-                                chatPacer.recordFloodWait(srcChatId, currentJob.destChatId, retrySec, System.currentTimeMillis())
-                                recordMoveCopyFloodWait(slot, retrySec)
+                        when (res) {
+                            is TdApi.Messages -> {
+                                res.messages?.forEach { m ->
+                                    if (m != null) {
+                                        map[srcChatId to m.id] = m
+                                        channelScanPrefetchCache[srcChatId to m.id] = m
+                                    }
+                                }
+                                break
                             }
+                            is TdApi.Error -> {
+                                if (com.awd.teledrive.core.TdErrors.isPeerFlood(res.message)) {
+                                    handlePeerFlood()
+                                }
+                                val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(res.code, res.message)
+                                if (retrySec != null) {
+                                    handleFloodSignal(retrySec, "prefetch_429")
+                                    continue
+                                }
+                                break
+                            }
+                            else -> break
                         }
                     }
                 }
@@ -10858,18 +11161,20 @@ class DriveRepository @Inject constructor(
         }
 
         private suspend fun confirmSourceDeleteChunk(srcChatId: Long, ids: List<Long>): Set<Long> {
-            for (delTry in 0 until 2) {
-                awaitNetworkAndFloodGate(srcChatId, currentJob.destChatId)
+            for (delTry in 0 until 3) {
+                reserveAndWaitControlRpc(weightItems = 1)
                 val answer = withTimeoutOrNull(DELETE_ANSWER_TIMEOUT_MS) {
                     sendForAccount(slot, TdApi.DeleteMessages(srcChatId, ids.toLongArray(), true))
                 }
                 when (answer) {
                     is TdApi.Ok -> return ids.toHashSet()
                     is TdApi.Error -> {
+                        if (com.awd.teledrive.core.TdErrors.isPeerFlood(answer.message)) {
+                            handlePeerFlood()
+                        }
                         val retrySec = com.awd.teledrive.core.TdErrors.retryAfterSec(answer.code, answer.message)
                         if (retrySec != null) {
-                            chatPacer.recordFloodWait(srcChatId, currentJob.destChatId, retrySec, System.currentTimeMillis())
-                            recordMoveCopyFloodWait(slot, retrySec)
+                            handleFloodSignal(retrySec, "move_delete_429")
                             continue
                         }
                         Log.w("DriveRepo", "Move source delete not confirmed by Telegram: ${answer.code} ${answer.message}")
@@ -11149,8 +11454,7 @@ class DriveRepository @Inject constructor(
 
             for ((partIdx, srcPartId) in partIds.withIndex()) {
                 if (isCancelled() || !isSameAccount()) { splitFailedReason = "Cancelled"; break }
-                awaitNetworkAndFloodGate(item.sourceChatId, currentJob.destChatId)
-                paceChatTransfer(item.sourceChatId, currentJob.destChatId)
+                reserveAndWaitForSend(1)
                 val srcPartMsg = withTimeoutOrNull(30_000L) {
                     sendForAccount(slot, TdApi.GetMessage(item.sourceChatId, srcPartId))
                 } as? TdApi.Message
@@ -11178,20 +11482,28 @@ class DriveRepository @Inject constructor(
                     handledByCaller = true,
                     originalTimestamp = item.originalTimestamp
                 )
-                val sendRes = withSlowPacingIndicator {
-                    withTimeoutOrNull(60_000L) {
-                        sendCrossChatAndRegisterMeta(
-                            slot = slot,
-                            destChatId = currentJob.destChatId,
-                            request = TdApi.SendMessage(currentJob.destChatId, null, null, null, null, inputContent),
-                            sendMeta = sendMeta
-                        )
+                val partDispatchStartMs = System.currentTimeMillis()
+                val sendRes = telegramSendGate.withSendPermit(slot, jobCtx) {
+                    withSlowPacingIndicator {
+                        withTimeoutOrNull(60_000L) {
+                            sendCrossChatAndRegisterMeta(
+                                slot = slot,
+                                destChatId = currentJob.destChatId,
+                                request = TdApi.SendMessage(currentJob.destChatId, null, null, null, null, inputContent),
+                                sendMeta = sendMeta
+                            )
+                        }
                     }
                 }
                 val sentPart = when (sendRes) {
                     is TdApi.Message -> confirmSentMessage(currentJob.destChatId, sendRes, 90_000L, slot)
                     is TdApi.Error -> {
-                        splitFailedReason = MoveCopyEngine.classifyTdError(sendRes.code, sendRes.message).userReason
+                        val cls = MoveCopyEngine.classifyTdError(sendRes.code, sendRes.message)
+                        if (cls.kind == MoveCopyErrorKind.PEER_FLOOD) handlePeerFlood()
+                        if (cls.kind == MoveCopyErrorKind.FLOOD_WAIT && cls.retryAfterSec != null) {
+                            handleFloodSignal(cls.retryAfterSec, "split_send_429")
+                        }
+                        splitFailedReason = cls.userReason
                         null
                     }
                     else -> { splitFailedReason = "Timeout sending split part ${partIdx + 1}/$expectedParts"; null }
@@ -11200,6 +11512,7 @@ class DriveRepository @Inject constructor(
                     if (splitFailedReason == null) splitFailedReason = "Split part ${partIdx + 1}/$expectedParts was not confirmed"
                     break
                 }
+                telegramSendGate.recordConfirmedItem(slot, jobCtx, System.currentTimeMillis() - partDispatchStartMs, 1)
                 copiedDestMsgs.add(sentPart)
             }
 
@@ -11328,9 +11641,12 @@ class DriveRepository @Inject constructor(
                                 mediaAlbumId = albumId
                             )
                         }
-                        val adaptiveBatchCap = windowIndices.firstOrNull()?.let { idx ->
-                            chatPacer.currentBatchSize(currentJob.items[idx].sourceChatId, currentJob.destChatId)
-                        } ?: profile.batchSize
+                        val (gateBatchCap, gateConcCap) = telegramSendGate.currentPlanLimits(
+                            slot = slot,
+                            destChatId = currentJob.destChatId,
+                            jobCtx = jobCtx
+                        )
+                        val adaptiveBatchCap = gateBatchCap.coerceAtMost(jobCtx.tier.maxBatchSize)
                         val plannedUnits = MoveCopyQueuePlanner.planCrossChatBatches(
                             candidates = batchCandidates,
                             maxBatchSize = adaptiveBatchCap
@@ -11343,7 +11659,7 @@ class DriveRepository @Inject constructor(
                             diagTracker.recordBatchPlan(
                                 maxBatchSize = adaptiveBatchCap,
                                 totalWindows = 1,
-                                confirmParallelism = confirmCap.maxCap
+                                confirmParallelism = gateConcCap
                             )
                         }
                         val plannedSingleCount = plannedUnits.count { it is MoveCopyQueuePlanner.CrossChatWorkUnit.SingleItem }
@@ -11351,8 +11667,8 @@ class DriveRepository @Inject constructor(
                             itemSizes = windowIndices.map { currentJob.items[it].size },
                             sourceIsChannel = sourceIsChannel,
                             destIsChannel = destIsChannel,
-                            resumed = currentJob.totalResumeCount > 0
-                        ).coerceAtMost(confirmCap.maxCap)
+                            resumed = currentJob.totalResumeCount > 0 || jobCtx.floodCountInJob > 0
+                        ).coerceAtMost(gateConcCap)
                         if (plannedSingleCount > 0) {
                             diagTracker.recordSingleWorkers(
                                 planned = singleWorkerCount,
@@ -11374,7 +11690,15 @@ class DriveRepository @Inject constructor(
                             },
                             processSingleItem = { idx ->
                                 processSingleCrossChatItemSafe(idx, prefetchedWindow, fwdOptions)
-                            }
+                            },
+                            onItemConfirmed = { _, idx, _, res ->
+                                if (res?.second != null) {
+                                    val started = itemDispatchStartMs.remove(idx) ?: System.currentTimeMillis()
+                                    val latency = (System.currentTimeMillis() - started).coerceAtLeast(50L)
+                                    onSmoothItemConfirmed(idx, latency)
+                                }
+                            },
+                            maxInFlightUnits = gateConcCap
                         )
 
                         flushJournalNow()
@@ -11405,10 +11729,8 @@ class DriveRepository @Inject constructor(
             val fallbackSingles = ArrayList<Int>()
             var batchFloodRetries = 0
 
-            while (batchFloodRetries < 3) {
+            while (batchFloodRetries < TelegramSendGate.MAX_AUTO_FLOOD_RESUMES_PER_JOB) {
                 try {
-                    awaitNetworkAndFloodGate(unitSourceChatId, currentJob.destChatId)
-                    paceChatTransfer(unitSourceChatId, currentJob.destChatId)
                     val activeIndices = unitIndices.filter { currentJob.items[it].state == MoveCopyItemState.PENDING }
                     if (activeIndices.isEmpty()) {
                         return if (fallbackSingles.isEmpty()) null else MoveCopyPipeline.DispatchedUnit(
@@ -11436,6 +11758,9 @@ class DriveRepository @Inject constructor(
                         )
                     }
 
+                    // Dual-check gate + per-item token bucket reservation (sleeps outside send permit).
+                    reserveAndWaitForSend(sortedIndices.size)
+
                     val sendMetas = sortedIndices.map { idx ->
                         val item = currentJob.items[idx]
                         PendingSendMeta(
@@ -11449,28 +11774,30 @@ class DriveRepository @Inject constructor(
                         )
                     }
                     val sentNowMs = System.currentTimeMillis()
+                    for (idx in sortedIndices) itemDispatchStartMs[idx] = sentNowMs
                     mutateJob(immediate = false) { job ->
                         val nextItems = job.items.toMutableList()
                         for (idx in sortedIndices) nextItems[idx] = nextItems[idx].copy(sentAtMs = sentNowMs)
                         job.copy(items = nextItems)
                     }
-                    val rpcStartMs = System.currentTimeMillis()
-                    val fwdRes = withSlowPacingIndicator {
-                        withTimeoutOrNull(45_000L) {
-                            sendCrossChatBatchAndRegisterMeta(
-                                slot = slot,
-                                destChatId = currentJob.destChatId,
-                                request = TdApi.ForwardMessages(
-                                    currentJob.destChatId,
-                                    null,
-                                    unitSourceChatId,
-                                    chunkPlan.sortedMessageIds,
-                                    fwdOptions,
-                                    true,
-                                    false
-                                ),
-                                sendMetaByIndex = sendMetas
-                            )
+                    val fwdRes = telegramSendGate.withSendPermit(slot, jobCtx) {
+                        withSlowPacingIndicator {
+                            withTimeoutOrNull(45_000L) {
+                                sendCrossChatBatchAndRegisterMeta(
+                                    slot = slot,
+                                    destChatId = currentJob.destChatId,
+                                    request = TdApi.ForwardMessages(
+                                        currentJob.destChatId,
+                                        null,
+                                        unitSourceChatId,
+                                        chunkPlan.sortedMessageIds,
+                                        fwdOptions,
+                                        true,
+                                        false
+                                    ),
+                                    sendMetaByIndex = sendMetas
+                                )
+                            }
                         }
                     }
                     when (fwdRes) {
@@ -11492,8 +11819,6 @@ class DriveRepository @Inject constructor(
                                     fallbackSingleIndices = fallbackSingles
                                 )
                             }
-                            // S3 fix: feed ONLY RPC dispatch latency (not full confirmation wait) into pacer.
-                            chatPacer.recordSuccess(unitSourceChatId, currentJob.destChatId, System.currentTimeMillis() - rpcStartMs)
                             return MoveCopyPipeline.DispatchedUnit(
                                 sourceChatId = unitSourceChatId,
                                 indices = sortedIndices,
@@ -11508,12 +11833,10 @@ class DriveRepository @Inject constructor(
                                 for (idx in sortedIndices) nextItems[idx] = nextItems[idx].copy(sentAtMs = 0L)
                                 job.copy(items = nextItems)
                             }
-                            if (classified.kind == MoveCopyErrorKind.FLOOD_WAIT && classified.retryAfterSec != null) {
-                                diagTracker.recordError("FLOOD_WAIT", fwdRes.code, rateLimitSec = classified.retryAfterSec)
-                                diagTracker.recordRetry(classified.retryAfterSec * 1000L)
-                                confirmCap.recordFloodWait()
-                                chatPacer.recordFloodWait(unitSourceChatId, currentJob.destChatId, classified.retryAfterSec, System.currentTimeMillis())
-                                recordMoveCopyFloodWait(slot, classified.retryAfterSec)
+                            if (classified.kind == MoveCopyErrorKind.PEER_FLOOD) {
+                                handlePeerFlood()
+                            } else if (classified.kind == MoveCopyErrorKind.FLOOD_WAIT && classified.retryAfterSec != null) {
+                                handleFloodSignal(classified.retryAfterSec, "batch_fwd_429")
                                 batchFloodRetries++
                             } else if (classified.kind == MoveCopyErrorKind.PROTECTED_CONTENT || classified.kind == MoveCopyErrorKind.PERMISSION_DENIED) {
                                 diagTracker.recordError(classified.kind.name, fwdRes.code)
@@ -11544,6 +11867,8 @@ class DriveRepository @Inject constructor(
                     }
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
+                } catch (paused: JobPausedByGateException) {
+                    throw paused
                 } catch (t: Throwable) {
                     Log.w("DriveRepo", "Batch forward error for $jobId, falling back to single-item: ${t.message}", t)
                     fallbackSingles.addAll(unitIndices.filter { currentJob.items[it].state == MoveCopyItemState.PENDING })
@@ -11555,12 +11880,11 @@ class DriveRepository @Inject constructor(
                     )
                 }
             }
-            fallbackSingles.addAll(unitIndices.filter { currentJob.items[it].state == MoveCopyItemState.PENDING })
-            return MoveCopyPipeline.DispatchedUnit(
-                sourceChatId = unitSourceChatId,
-                indices = emptyList(),
-                tempMessages = emptyList(),
-                fallbackSingleIndices = fallbackSingles
+            // Never fan out to N singles after hitting max flood retries!
+            val remSec = telegramSendGate.activeWaitStatus(slot)?.remainingSec ?: 60
+            throw JobPausedByGateException(
+                "Paused after repeated Telegram rate limits (wait ${TelegramSendGate.formatWaitCountdown(remSec)}).",
+                telegramSendGate.floodUntilMs(slot)
             )
         }
 
@@ -11668,12 +11992,12 @@ class DriveRepository @Inject constructor(
                 slotDao.deleteItemCompletely(tempId, currentJob.destChatId)
                 telegramClient.sendToSlot(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(tempId), true)) {}
             }
+            if (failErr != null && com.awd.teledrive.core.TdErrors.isPeerFlood(failErr.message)) {
+                handlePeerFlood()
+            }
             val retrySec = failErr?.let { com.awd.teledrive.core.TdErrors.retryAfterSec(it.code, it.message) }
             if (retrySec != null) {
-                diagTracker.recordError("FLOOD_WAIT", failErr?.code ?: 429, rateLimitSec = retrySec)
-                confirmCap.recordFloodWait()
-                chatPacer.recordFloodWait(unitSourceChatId, currentJob.destChatId, retrySec, System.currentTimeMillis())
-                recordMoveCopyFloodWait(slot, retrySec)
+                handleFloodSignal(retrySec, "batch_confirm_429")
             } else if (timedOut) {
                 diagTracker.recordError("SEND_TIMEOUT", isTimeout = true)
             }
@@ -11690,6 +12014,8 @@ class DriveRepository @Inject constructor(
                 processSingleCrossChatItem(idx, prefetchedWindow, fwdOptions)
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
+            } catch (paused: JobPausedByGateException) {
+                throw paused
             } catch (t: Throwable) {
                 Log.e("DriveRepo", "Cross-chat Move/Copy failed for item index $idx in $jobId: ${t.message}", t)
                 runCatching {
@@ -11863,9 +12189,11 @@ class DriveRepository @Inject constructor(
             if (srcRes is TdApi.Message) return srcRes
             if (srcRes is TdApi.Error) {
                 val classified = MoveCopyEngine.classifyTdError(srcRes.code, srcRes.message)
+                if (classified.kind == MoveCopyErrorKind.PEER_FLOOD) {
+                    handlePeerFlood()
+                }
                 if (classified.kind == MoveCopyErrorKind.FLOOD_WAIT && classified.retryAfterSec != null) {
-                    chatPacer.recordFloodWait(item.sourceChatId, currentJob.destChatId, classified.retryAfterSec, System.currentTimeMillis())
-                    recordMoveCopyFloodWait(slot, classified.retryAfterSec)
+                    handleFloodSignal(classified.retryAfterSec, "single_getmsg_429")
                     return null
                 }
                 if (!classified.retryable) {
@@ -12013,8 +12341,7 @@ class DriveRepository @Inject constructor(
             protectedSource: Boolean,
             currentAttempt: Int
         ): SingleSendStep {
-            awaitNetworkAndFloodGate(item.sourceChatId, currentJob.destChatId)
-            paceChatTransfer(item.sourceChatId, currentJob.destChatId)
+            reserveAndWaitForSend(1)
             val sendStartMs = System.currentTimeMillis()
             val inputContent: TdApi.InputMessageContent? = if (!forceForwardFallback) {
                 buildCrossChatInputContent(srcMsgObj.content, formattedCaption)
@@ -12034,31 +12361,32 @@ class DriveRepository @Inject constructor(
             var lastClassifiedError: ClassifiedTdError? = null
             var usedForwardFallback = false
 
-            var rpcDispatchLatencyMs = 0L
             if (inputContent != null) {
-                val rpcStart = System.currentTimeMillis()
-                val sendRes = withSlowPacingIndicator {
-                    withTimeoutOrNull(45_000L) {
-                        sendCrossChatAndRegisterMeta(
-                            slot = slot,
-                            destChatId = currentJob.destChatId,
-                            request = TdApi.SendMessage(currentJob.destChatId, null, null, null, null, inputContent),
-                            sendMeta = sendMeta
-                        )
+                val sendRes = telegramSendGate.withSendPermit(slot, jobCtx) {
+                    withSlowPacingIndicator {
+                        withTimeoutOrNull(45_000L) {
+                            sendCrossChatAndRegisterMeta(
+                                slot = slot,
+                                destChatId = currentJob.destChatId,
+                                request = TdApi.SendMessage(currentJob.destChatId, null, null, null, null, inputContent),
+                                sendMeta = sendMeta
+                            )
+                        }
                     }
                 }
-                rpcDispatchLatencyMs = System.currentTimeMillis() - rpcStart
                 when (sendRes) {
                     is TdApi.Message -> initialSentMsg = sendRes
                     is TdApi.Error -> lastClassifiedError = MoveCopyEngine.classifyTdError(sendRes.code, sendRes.message)
                 }
             }
 
-            if (lastClassifiedError?.kind == MoveCopyErrorKind.FLOOD_WAIT && lastClassifiedError.retryAfterSec != null) {
-                confirmCap.recordFloodWait()
-                chatPacer.recordFloodWait(item.sourceChatId, currentJob.destChatId, lastClassifiedError.retryAfterSec, System.currentTimeMillis())
+            if (lastClassifiedError?.kind == MoveCopyErrorKind.PEER_FLOOD) {
                 updateItemAt(idx, immediate = false) { it.copy(sentAtMs = 0L) }
-                recordMoveCopyFloodWait(slot, lastClassifiedError.retryAfterSec)
+                handlePeerFlood()
+            }
+            if (lastClassifiedError?.kind == MoveCopyErrorKind.FLOOD_WAIT && lastClassifiedError.retryAfterSec != null) {
+                updateItemAt(idx, immediate = false) { it.copy(sentAtMs = 0L) }
+                handleFloodSignal(lastClassifiedError.retryAfterSec, "single_send_429")
                 return SingleSendStep.Retry(currentAttempt, forceForwardFallback)
             }
             if (lastClassifiedError != null && (lastClassifiedError.kind == MoveCopyErrorKind.PROTECTED_CONTENT || lastClassifiedError.kind == MoveCopyErrorKind.PERMISSION_DENIED)) {
@@ -12073,36 +12401,39 @@ class DriveRepository @Inject constructor(
                     fileName = item.fileName,
                     isEncrypted = item.isEncrypted
                 )
-                val fwdRpcStart = System.currentTimeMillis()
-                val fwdRes = withSlowPacingIndicator {
-                    withTimeoutOrNull(45_000L) {
-                        sendCrossChatAndRegisterMeta(
-                            slot = slot,
-                            destChatId = currentJob.destChatId,
-                            request = TdApi.ForwardMessages(
-                                currentJob.destChatId,
-                                null,
-                                item.sourceChatId,
-                                longArrayOf(item.sourceMessageId),
-                                fwdOptions,
-                                true,
-                                !keepExistingCaption
-                            ),
-                            sendMeta = sendMeta
-                        )
+                awaitNetworkAndFloodGate(item.sourceChatId, currentJob.destChatId)
+                val fwdRes = telegramSendGate.withSendPermit(slot, jobCtx) {
+                    withSlowPacingIndicator {
+                        withTimeoutOrNull(45_000L) {
+                            sendCrossChatAndRegisterMeta(
+                                slot = slot,
+                                destChatId = currentJob.destChatId,
+                                request = TdApi.ForwardMessages(
+                                    currentJob.destChatId,
+                                    null,
+                                    item.sourceChatId,
+                                    longArrayOf(item.sourceMessageId),
+                                    fwdOptions,
+                                    true,
+                                    !keepExistingCaption
+                                ),
+                                sendMeta = sendMeta
+                            )
+                        }
                     }
                 }
-                rpcDispatchLatencyMs = System.currentTimeMillis() - fwdRpcStart
                 when (fwdRes) {
                     is TdApi.Messages -> initialSentMsg = fwdRes.messages?.firstOrNull()
                     is TdApi.Error -> {
                         val cls = MoveCopyEngine.classifyTdError(fwdRes.code, fwdRes.message)
                         lastClassifiedError = cls
-                        if (cls.kind == MoveCopyErrorKind.FLOOD_WAIT && cls.retryAfterSec != null) {
-                            confirmCap.recordFloodWait()
-                            chatPacer.recordFloodWait(item.sourceChatId, currentJob.destChatId, cls.retryAfterSec, System.currentTimeMillis())
+                        if (cls.kind == MoveCopyErrorKind.PEER_FLOOD) {
                             updateItemAt(idx, immediate = false) { it.copy(sentAtMs = 0L) }
-                            recordMoveCopyFloodWait(slot, cls.retryAfterSec)
+                            handlePeerFlood()
+                        }
+                        if (cls.kind == MoveCopyErrorKind.FLOOD_WAIT && cls.retryAfterSec != null) {
+                            updateItemAt(idx, immediate = false) { it.copy(sentAtMs = 0L) }
+                            handleFloodSignal(cls.retryAfterSec, "single_fwd_429")
                             return SingleSendStep.Retry(currentAttempt, forceForwardFallback)
                         }
                         if (!cls.retryable) {
@@ -12187,11 +12518,13 @@ class DriveRepository @Inject constructor(
                     telegramClient.sendToSlot(slot, TdApi.DeleteMessages(currentJob.destChatId, longArrayOf(tempMsg.id), true)) {}
                 }
                 val cls = outcomeError?.let { MoveCopyEngine.classifyTdError(it.code, it.message) }
-                if (cls?.kind == MoveCopyErrorKind.FLOOD_WAIT && cls.retryAfterSec != null) {
-                    confirmCap.recordFloodWait()
-                    chatPacer.recordFloodWait(item.sourceChatId, currentJob.destChatId, cls.retryAfterSec, System.currentTimeMillis())
+                if (cls?.kind == MoveCopyErrorKind.PEER_FLOOD) {
                     updateItemAt(idx, immediate = false) { it.copy(sentAtMs = 0L) }
-                    recordMoveCopyFloodWait(slot, cls.retryAfterSec)
+                    handlePeerFlood()
+                }
+                if (cls?.kind == MoveCopyErrorKind.FLOOD_WAIT && cls.retryAfterSec != null) {
+                    updateItemAt(idx, immediate = false) { it.copy(sentAtMs = 0L) }
+                    handleFloodSignal(cls.retryAfterSec, "single_confirm_429")
                     return SingleSendStep.Retry(currentAttempt, forceForwardFallback)
                 }
                 if (cls != null && !cls.retryable) {
@@ -12218,9 +12551,10 @@ class DriveRepository @Inject constructor(
                 return SingleSendStep.Retry(nextAttempt, forceForwardFallback)
             }
 
-            // S3 fix: report RPC dispatch latency only, never full confirmation wait time.
-            chatPacer.recordSuccess(item.sourceChatId, currentJob.destChatId, rpcDispatchLatencyMs)
+            // Beta.6: feed real confirm latency into proactive brake + emit smooth 1->2->3 count!
+            val confirmLatencyMs = (System.currentTimeMillis() - sendStartMs).coerceAtLeast(50L)
             confirmCap.recordSuccess()
+            onSmoothItemConfirmed(idx, confirmLatencyMs)
             return SingleSendStep.Confirmed(confirmedMsg, tempMsg.id, usedForwardFallback)
         }
 
@@ -12241,8 +12575,9 @@ class DriveRepository @Inject constructor(
                 )
             var captionSynced = captionAlreadyUsable
             var capAttempt = 0
-            while (!captionSynced && !MoveCopyQueuePlanner.hasReachedAttemptCap(capAttempt)) {
-                awaitNetworkAndFloodGate(item.sourceChatId, currentJob.destChatId)
+            var capFloodRetries = 0
+            while (!captionSynced && !MoveCopyQueuePlanner.hasReachedAttemptCap(capAttempt) && capFloodRetries < TelegramSendGate.MAX_AUTO_FLOOD_RESUMES_PER_JOB) {
+                reserveAndWaitControlRpc(weightItems = 1)
                 val capRes = withSlowPacingIndicator {
                     withTimeoutOrNull(45_000L) {
                         sendForAccount(slot, TdApi.EditMessageCaption(currentJob.destChatId, finalMsg.id, null, formattedCaption, false))
@@ -12255,9 +12590,12 @@ class DriveRepository @Inject constructor(
                             captionSynced = true
                         } else {
                             val cls = MoveCopyEngine.classifyTdError(capRes.code, capRes.message)
+                            if (cls.kind == MoveCopyErrorKind.PEER_FLOOD) {
+                                handlePeerFlood()
+                            }
                             if (cls.kind == MoveCopyErrorKind.FLOOD_WAIT && cls.retryAfterSec != null) {
-                                chatPacer.recordFloodWait(item.sourceChatId, currentJob.destChatId, cls.retryAfterSec, System.currentTimeMillis())
-                                recordMoveCopyFloodWait(slot, cls.retryAfterSec)
+                                handleFloodSignal(cls.retryAfterSec, "caption_edit_429")
+                                capFloodRetries++
                                 continue
                             }
                             if (!cls.retryable) break
@@ -12326,10 +12664,11 @@ class DriveRepository @Inject constructor(
             }
             val terminalBytes = finalJob.doneBytes
             val totalBytes = finalJob.totalBytes
-            val terminalPct = finalJob.sizePercentage
+            // Beta.6 rule: Copy/Move terminal percentage strictly by completed FILE COUNT (100% ONLY on clean all-done).
+            val terminalPct = finalJob.fileCountPercentage
             val terminalFrac = when {
                 cleanAllDone -> 1f
-                totalBytes > 0L -> (terminalBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f)
+                finalJob.totalCount > 0 -> (finalJob.doneCount.toFloat() / finalJob.totalCount.toFloat()).coerceIn(0f, 0.99f)
                 else -> 0f
             }
             transferRepository.finishBackgroundOpWithShortDisplay(

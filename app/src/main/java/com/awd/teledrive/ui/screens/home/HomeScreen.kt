@@ -3760,7 +3760,14 @@ private fun HomeBackgroundOpsBanner(
                         stringResource(R.string.progress_calculating_size)
                     }
                     op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
-                    op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
+                    op.waitingFloodSec > 0 -> stringResource(
+                        R.string.bg_op_waiting_flood_formatted,
+                        com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(op.waitingFloodSec)
+                    )
+                    op.waitingCoolDownSec > 0 -> stringResource(
+                        R.string.bg_op_cooling_down,
+                        com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(op.waitingCoolDownSec)
+                    )
                     op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
                     op.isTerminal -> bytesPart.ifBlank {
                         if (op.destLabel.isNotBlank()) "To ${op.destLabel}" else ""
@@ -3771,7 +3778,7 @@ private fun HomeBackgroundOpsBanner(
                     op.destLabel.isNotBlank() -> stringResource(R.string.bg_op_to_folder_subtitle, op.destLabel)
                     else -> stringResource(R.string.bg_op_background_subtitle)
                 }
-                val subtitle = if (speedEtaPart.isNotEmpty() && !op.waitingForNetwork && op.waitingFloodSec <= 0) {
+                val subtitle = if (speedEtaPart.isNotEmpty() && !op.waitingForNetwork && op.waitingFloodSec <= 0 && op.waitingCoolDownSec <= 0) {
                     if (baseSubtitle.isNotBlank()) "$baseSubtitle · $speedEtaPart" else speedEtaPart
                 } else {
                     baseSubtitle

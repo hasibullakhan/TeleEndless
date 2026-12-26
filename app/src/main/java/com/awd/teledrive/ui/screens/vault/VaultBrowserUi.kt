@@ -991,11 +991,18 @@ private fun VaultMoveProgressBanner(
     ) {
         Column(Modifier.fillMaxWidth()) {
             activeOps.forEach { op ->
-                val pct = (op.progressFraction * 100f).toInt().coerceIn(0, 100)
+                val pct = op.percentage
                 val title = stringResource(R.string.bg_op_moving_banner_title, op.completed, op.total, pct)
                 val subtitle = when {
                     op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
-                    op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
+                    op.waitingFloodSec > 0 -> stringResource(
+                        R.string.bg_op_waiting_flood_formatted,
+                        com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(op.waitingFloodSec)
+                    )
+                    op.waitingCoolDownSec > 0 -> stringResource(
+                        R.string.bg_op_cooling_down,
+                        com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(op.waitingCoolDownSec)
+                    )
                     op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
                     else -> stringResource(R.string.bg_op_background_subtitle)
                 }

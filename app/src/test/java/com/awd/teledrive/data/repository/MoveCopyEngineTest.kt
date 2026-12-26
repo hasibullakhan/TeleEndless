@@ -253,6 +253,6 @@ class MoveCopyEngineTest {
         assertEquals(40, eta)
         assertEquals(2, MoveCopyEngine.workerCountFor(List(10) { 1024L }, sourceIsChannel = true, destIsChannel = false, resumed = false))
         assertEquals(1, MoveCopyEngine.workerCountFor(List(10) { MoveCopyEngine.LARGE_MEDIA_THRESHOLD_BYTES + 1L }, sourceIsChannel = true, destIsChannel = false, resumed = false))
-        assertEquals(4, MoveCopyEngine.workerCountFor(List(10) { 1024L }, sourceIsChannel = false, destIsChannel = false, resumed = false))
+        assertEquals(2, MoveCopyEngine.workerCountFor(List(10) { 1024L }, sourceIsChannel = false, destIsChannel = false, resumed = false))
     }
 }

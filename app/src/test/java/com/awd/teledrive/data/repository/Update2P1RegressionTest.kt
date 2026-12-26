@@ -338,7 +338,7 @@ class Update2P1RegressionTest {
                 .collect { emitted += it }
         }
 
-        fun progress(done: Int, waitingForNetwork: Boolean = false) =
+        fun progress(done: Int, etaSec: Int = 60, waitingForNetwork: Boolean = false) =
             listOf(
                 TransferRepository.BackgroundOpProgress(
                     opId = "op_1",
@@ -346,27 +346,36 @@ class Update2P1RegressionTest {
                     kind = TransferRepository.BackgroundOpKind.MOVE,
                     completed = done,
                     total = 100,
+                    etaSeconds = etaSec,
                     waitingForNetwork = waitingForNetwork
                 )
             )
 
         // Structural start emits immediately
-        source.send(progress(0))
+        source.send(progress(0, etaSec = 60))
         kotlinx.coroutines.delay(40)
-        // Burst of 20 rapid per-item updates inside 50ms window
+        // Burst of 20 rapid non-count metadata ticks (same completed=0) inside 50ms window -> throttled
         for (i in 1..20) {
             fakeClock += 2L
-            source.send(progress(i))
+            source.send(progress(0, etaSec = 60 - i))
         }
         // Advance beyond throttle interval and finish
         fakeClock += 400L
         kotlinx.coroutines.delay(360)
+        // Sequential 1->2->3 completed counts MUST emit every single count with zero jump
+        for (c in 1..3) {
+            fakeClock += 10L
+            source.send(progress(c, etaSec = 30))
+        }
+        kotlinx.coroutines.delay(40)
         source.send(emptyList())
         source.close()
         job.join()
 
-        assertTrue("Expected throttled emissions (got ${emitted.size}), far fewer than 22 raw updates", emitted.size in 2..5)
-        assertEquals(0, emitted.first().first().completed)
+        val countTicks = emitted.filter { it.isNotEmpty() }.map { it.first().completed }
+        assertTrue("Non-count burst must be throttled (total emissions=${emitted.size})", emitted.size in 5..8)
+        assertEquals(0, countTicks.first())
+        assertTrue("Sequential 1, 2, 3 must all be emitted without jumping: $countTicks", countTicks.containsAll(listOf(1, 2, 3)))
         assertTrue("Final empty state must be delivered immediately", emitted.last().isEmpty())
     }
 

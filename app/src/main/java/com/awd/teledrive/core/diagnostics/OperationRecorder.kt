@@ -272,6 +272,35 @@ class MoveCopyDiagnosticsTracker(
     @Volatile private var lastErrorCode: Int = 0
     @Volatile private var finished: Boolean = false
 
+    @Volatile private var gateTier: String = ""
+    @Volatile private var gateRateIps: Double = 0.0
+    @Volatile private var gatePeakConc: Int = 0
+    @Volatile private var floodServerSec: Int = 0
+    @Volatile private var floodUntilMs: Long = 0L
+    @Volatile private var resumeRateIps: Double = 0.0
+    @Volatile private var itemsBeforeFlood: Int = 0
+    @Volatile private var countdownSource: String = ""
+
+    fun recordGateSnapshot(
+        tier: String,
+        rateIps: Double,
+        observedPeakConc: Int,
+        floodServerSec: Int,
+        floodUntilMs: Long,
+        resumeRateIps: Double,
+        itemsBeforeFlood: Int,
+        countdownSource: String
+    ) {
+        gateTier = tier
+        gateRateIps = rateIps
+        if (observedPeakConc > gatePeakConc) gatePeakConc = observedPeakConc
+        if (floodServerSec > 0) this.floodServerSec = floodServerSec
+        if (floodUntilMs > this.floodUntilMs) this.floodUntilMs = floodUntilMs
+        if (resumeRateIps > 0.0) this.resumeRateIps = resumeRateIps
+        if (itemsBeforeFlood > this.itemsBeforeFlood) this.itemsBeforeFlood = itemsBeforeFlood
+        if (countdownSource.isNotBlank() && countdownSource != "none") this.countdownSource = countdownSource
+    }
+
     fun recordEligibility(eligible: Boolean, reason: String? = null) {
         if (eligible) {
             eligibleCount.incrementAndGet()
@@ -385,6 +414,7 @@ class MoveCopyDiagnosticsTracker(
         val spillDelta = (CrashLog.currentTdCriticalSpills() - tdSpillsAtStart).coerceAtLeast(0L).toInt()
         val finalHashedTokens = OperationTracker.mergeHashedTokens(problemNamesForHmac, hashedTokens)
 
+        val observedPar = maxOf(gatePeakConc, confirmConcurrency, 1)
         val cm = CopyMoveTelemetry(
             eligibleCount = eligibleCount.get(),
             ineligibleCount = ineligibleCount.get(),
@@ -396,7 +426,7 @@ class MoveCopyDiagnosticsTracker(
             execMode = execMode,
             plannedWorkers = plannedWorkers,
             actualWorkers = actualWorkers,
-            confirmConcurrency = confirmConcurrency,
+            confirmConcurrency = if (gatePeakConc > 0) gatePeakConc else confirmConcurrency,
             channelCapacity = CrashLog.currentTdFileInboxCapacity(),
             channelTruncatedCount = channelTruncatedCount.get(),
             channelDropCount = dropDelta,
@@ -407,7 +437,15 @@ class MoveCopyDiagnosticsTracker(
             largeFileCount = largeFileCount.get(),
             splitFileCount = splitFileCount.get(),
             resumed = resumed,
-            phaseMs = LinkedHashMap(phaseMs)
+            phaseMs = LinkedHashMap(phaseMs),
+            gateTier = gateTier,
+            gateRateIps = gateRateIps,
+            gatePeakConc = gatePeakConc,
+            floodServerSec = floodServerSec,
+            floodUntilMs = floodUntilMs,
+            resumeRateIps = resumeRateIps,
+            itemsBeforeFlood = itemsBeforeFlood,
+            countdownSource = countdownSource
         )
 
         CrashLog.recordOperation(
@@ -445,7 +483,7 @@ class MoveCopyDiagnosticsTracker(
                 batteryStartPct = batteryStart.first,
                 batteryEndPct = batteryEnd,
                 chargingAtStart = batteryStart.second,
-                parallelism = maxOf(actualWorkers, confirmConcurrency, 1),
+                parallelism = observedPar,
                 heapUsedMb = heapUsed,
                 heapMaxMb = heapMax,
                 stages = finalStages,

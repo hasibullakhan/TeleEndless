@@ -44,8 +44,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -221,14 +223,46 @@ private fun PausedMoveCopyRecoveryCard(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val verb = if (job.isCopy) "Copy paused" else "Move paused"
+    val completedCount = job.displayCompletedCount
+    val pct = job.fileCountPercentage
     val progress = when {
         job.isComplete && job.skippedCount == 0 && job.doneCount == job.totalCount -> 1f
-        job.totalBytes > 0L -> (job.doneBytes.toFloat() / job.totalBytes.toFloat()).coerceIn(0f, 0.99f)
+        job.totalCount > 0 -> (completedCount.toFloat() / job.totalCount.toFloat()).coerceIn(0f, 0.99f)
         else -> 0f
     }
-    val reasonText = job.pauseReason.ifBlank {
-        "Interrupted before completion. Already-copied files are safe at the destination."
+    var remainingFloodSec by remember(job.jobId, job.floodUntilMs) {
+        mutableIntStateOf(
+            if (job.floodUntilMs > 0L) {
+                ((job.floodUntilMs - System.currentTimeMillis() + 999L) / 1_000L).toInt().coerceAtLeast(0)
+            } else 0
+        )
+    }
+    LaunchedEffect(job.jobId, job.floodUntilMs) {
+        if (job.floodUntilMs <= 0L) {
+            remainingFloodSec = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            val rem = ((job.floodUntilMs - System.currentTimeMillis() + 999L) / 1_000L).toInt().coerceAtLeast(0)
+            remainingFloodSec = rem
+            if (rem <= 0) break
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+    val bytesSubtitle = if (job.totalBytes > 0L) {
+        val doneText = android.text.format.Formatter.formatShortFileSize(context, job.displayDoneBytes)
+        val totalText = android.text.format.Formatter.formatShortFileSize(context, job.totalBytes)
+        "$doneText / $totalText"
+    } else ""
+    val reasonText = when {
+        remainingFloodSec > 0 -> {
+            val waitLabel = com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(remainingFloodSec)
+            "${stringResource(R.string.bg_op_waiting_flood_formatted, waitLabel)} Already-copied files are safe at the destination."
+        }
+        job.pauseReason.isNotBlank() -> job.pauseReason
+        else -> "Interrupted before completion. Already-copied files are safe at the destination."
     }
 
     Card(
@@ -264,8 +298,9 @@ private fun PausedMoveCopyRecoveryCard(
                         color = MaterialTheme.colorScheme.onTertiaryContainer
                     )
                     Text(
-                        text = "${job.doneCount} done · ${job.remainingCount} remaining" +
-                            if (job.skippedCount > 0) " · ${job.skippedCount} skipped" else "",
+                        text = "$completedCount / ${job.totalCount} · $pct% · ${job.remainingCount} remaining" +
+                            (if (job.skippedCount > 0) " · ${job.skippedCount} skipped" else "") +
+                            (if (bytesSubtitle.isNotEmpty()) " · $bytesSubtitle" else ""),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                     )
@@ -306,9 +341,15 @@ private fun PausedMoveCopyRecoveryCard(
                 }
                 Button(
                     onClick = onResume,
+                    enabled = remainingFloodSec <= 0,
                     modifier = Modifier.testTag("paused_job_resume_${job.jobId}")
                 ) {
-                    Text("Resume")
+                    val resumeLabel = if (remainingFloodSec > 0) {
+                        "Wait ${com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(remainingFloodSec)}"
+                    } else {
+                        "Resume"
+                    }
+                    Text(resumeLabel)
                 }
             }
         }
@@ -341,18 +382,18 @@ private fun ActiveMoveCopyJobCard(
             }
             op.isTerminal -> {
                 append(if (isCopy) "Copied" else "Moved")
-                append(" ${op.completed}/${op.total} ($pct%)")
+                append(" ${op.completed}/${op.total} · $pct%")
             }
             else -> {
                 append(if (isCopy) "Copying" else "Moving")
                 if (op.isIndeterminate) {
                     append(" ${op.completed}/${op.total}")
                 } else {
-                    append(" ${op.completed}/${op.total} ($pct%)")
+                    append(" ${op.completed}/${op.total} · $pct%")
                 }
             }
         }
-        if (!isPreparing && !op.isTerminal) {
+        if (!isPreparing && !op.isTerminal && !op.waitingForNetwork && op.waitingFloodSec <= 0 && op.waitingCoolDownSec <= 0) {
             if (op.itemsPerSec >= 0.05f) {
                 append(String.format(java.util.Locale.US, " · %.1f/s", op.itemsPerSec))
             }
@@ -374,7 +415,14 @@ private fun ActiveMoveCopyJobCard(
     val detailLine = when {
         isPreparing -> if (op.destLabel.isNotBlank()) "To ${op.destLabel}" else stringResource(R.string.progress_calculating_size)
         op.waitingForNetwork -> stringResource(R.string.bg_op_waiting_network)
-        op.waitingFloodSec > 0 -> stringResource(R.string.bg_op_waiting_flood, op.waitingFloodSec)
+        op.waitingFloodSec > 0 -> stringResource(
+            R.string.bg_op_waiting_flood_formatted,
+            com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(op.waitingFloodSec)
+        )
+        op.waitingCoolDownSec > 0 -> stringResource(
+            R.string.bg_op_cooling_down,
+            com.awd.teledrive.data.repository.TelegramSendGate.formatWaitCountdown(op.waitingCoolDownSec)
+        )
         op.waitingTelegramPacing -> stringResource(R.string.bg_op_waiting_telegram)
         bytesPart.isNotEmpty() && op.currentFileName.isNotBlank() && !op.isTerminal -> "$bytesPart · ${op.currentFileName}"
         bytesPart.isNotEmpty() -> bytesPart

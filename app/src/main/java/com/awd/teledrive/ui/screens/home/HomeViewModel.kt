@@ -1267,7 +1267,9 @@ fun kotlinx.coroutines.flow.Flow<List<TransferRepository.BackgroundOpProgress>>.
     val lock = kotlinx.coroutines.sync.Mutex()
 
     fun structuralSignature(list: List<TransferRepository.BackgroundOpProgress>): List<String> =
-        list.map { "${it.opId}:${it.kind.name}:${it.phase.name}:${it.isIndeterminate}:${it.waitingForNetwork}:${it.waitingFloodSec > 0}:${it.waitingTelegramPacing}" }
+        list.map {
+            "${it.opId}:${it.kind.name}:${it.phase.name}:${it.completed}:${it.total}:${it.skippedCount}:${it.failedCount}:${it.isIndeterminate}:${it.waitingForNetwork}:${it.waitingFloodSec}:${it.waitingCoolDownSec}:${it.waitingTelegramPacing}"
+        }
 
     collect { current ->
         lock.withLock {

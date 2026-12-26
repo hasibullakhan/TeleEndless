@@ -687,6 +687,8 @@
     <string name="bg_op_vault_moving_notif">Vault: Moving %1$d/%2$d (%3$d%%)</string>
     <string name="bg_op_waiting_network">Waiting for network…</string>
     <string name="bg_op_waiting_flood">Waiting %1$ds for Telegram…</string>
+    <string name="bg_op_waiting_flood_formatted">Waiting %1$s for Telegram…</string>
+    <string name="bg_op_cooling_down">Cooling down %1$s to protect your account…</string>
     <string name="bg_op_waiting_telegram">Telegram is pacing this batch, continuing automatically…</string>
     <string name="bg_op_move_completed_single">Moved 1 item</string>
     <string name="bg_op_move_completed_count">Moved %1$d items</string>

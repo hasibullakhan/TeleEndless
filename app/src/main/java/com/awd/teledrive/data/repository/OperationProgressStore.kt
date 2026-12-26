@@ -151,6 +151,12 @@ class OperationProgressStore(
             if (bytes >= totalBytes) return 100
             return floor((bytes.toDouble() * 100.0) / totalBytes.toDouble()).toInt().coerceIn(0, 100)
         }
+
+        fun floorCountPercent(doneCount: Int, totalCount: Int): Int {
+            if (totalCount <= 0 || doneCount <= 0) return 0
+            if (doneCount >= totalCount) return 100
+            return floor((doneCount.toDouble() * 100.0) / totalCount.toDouble()).toInt().coerceIn(0, 100)
+        }
     }
 
     private data class ItemRecord(
@@ -273,15 +279,18 @@ class OperationProgressStore(
                 else -> -1
             }
 
+            val isCountBasedPercent = kind == OperationKind.COPY || kind == OperationKind.MOVE
             if (phase.isTerminal) {
                 val pct = when {
                     cleanAllDone -> 100
-                    totalBytes > 0L -> floorSizePercent(confirmedBytes, totalBytes).coerceIn(0, 99)
+                    isCountBasedPercent && totalCount > 0 -> floorCountPercent(doneCount, totalCount).coerceIn(0, 99)
+                    !isCountBasedPercent && totalBytes > 0L -> floorSizePercent(confirmedBytes, totalBytes).coerceIn(0, 99)
                     else -> 0
                 }
                 val fraction = when {
                     cleanAllDone -> 1f
-                    totalBytes > 0L -> (confirmedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 0.99f)
+                    isCountBasedPercent && totalCount > 0 -> (doneCount.toDouble() / totalCount.toDouble()).toFloat().coerceIn(0f, 0.99f)
+                    !isCountBasedPercent && totalBytes > 0L -> (confirmedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 0.99f)
                     else -> 0f
                 }
                 return OperationProgressSnapshot(
@@ -319,7 +328,52 @@ class OperationProgressStore(
                 )
             }
 
-            // RUNNING or PAUSED: Q3 monotonic live floor, size-only percentage, capped at 99%.
+            // RUNNING or PAUSED:
+            // - COPY/MOVE: strictly file-count percentage (beta.6 rule), monotonic, capped at 99%.
+            // - UPLOAD/DOWNLOAD: strictly byte-size percentage, monotonic, capped at 99%.
+            if (isCountBasedPercent) {
+                val indeterminate = totalCount <= 0
+                val rawPct = if (indeterminate) 0 else floorCountPercent(doneCount, totalCount).coerceIn(0, 99)
+                val effectivePct = maxOf(maxLivePctFloor, rawPct).coerceIn(0, 99)
+                maxLivePctFloor = effectivePct
+                val effectiveFraction = if (indeterminate) 0f else (doneCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 0.99f)
+                val rawLiveBytes = (confirmedBytes + activeStreamedBytes).coerceIn(0L, totalBytes.coerceAtLeast(0L))
+                val effectiveLiveBytes = maxOf(maxLiveBytesFloor, rawLiveBytes).coerceIn(0L, totalBytes.coerceAtLeast(0L))
+                maxLiveBytesFloor = effectiveLiveBytes
+                return OperationProgressSnapshot(
+                    opId = opId,
+                    slot = slot,
+                    kind = kind,
+                    phase = phase,
+                    destLabel = destLabel,
+                    startedAtMs = startedAtMs,
+                    preparingScannedCount = preparingScannedCount,
+                    totalCount = totalCount,
+                    queuedCount = queuedCount,
+                    runningCount = runningCount,
+                    confirmingCount = confirmingCount,
+                    doneCount = doneCount,
+                    failedCount = failedCount,
+                    cancelledCount = cancelledCount,
+                    skippedCount = skippedCount,
+                    totalBytes = totalBytes,
+                    confirmedBytes = confirmedBytes,
+                    liveBytes = effectiveLiveBytes,
+                    hasUnknownSizes = hasUnknownSizes,
+                    isIndeterminate = indeterminate,
+                    percentage = effectivePct,
+                    progressFraction = effectiveFraction,
+                    currentFileName = currentFileName,
+                    singleFileName = singleFileName,
+                    itemsPerSec = ips,
+                    bytesPerSec = bps,
+                    etaSeconds = eta,
+                    waitingForNetwork = waitingForNetwork,
+                    waitingFloodSec = waitingFloodSec,
+                    waitingTelegramPacing = waitingTelegramPacing
+                )
+            }
+
             if (totalBytes <= 0L) {
                 return OperationProgressSnapshot(
                     opId = opId,

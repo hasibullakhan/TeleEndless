@@ -67,23 +67,50 @@ data class MoveCopyJob(
     val pauseReason: String = "",
     val sourceChannelToOfferDelete: Long? = null,
     val sourceChannelName: String? = null,
-    val zeroProgressResumes: Int = 0
+    val zeroProgressResumes: Int = 0,
+    /** Persisted exact epoch ms if this job was paused due to a >30m Telegram flood wait (Q2=A). */
+    val floodUntilMs: Long = 0L
 ) {
     val totalCount: Int get() = items.size
     val doneCount: Int get() = items.count { it.state == MoveCopyItemState.DONE }
     val skippedCount: Int get() = items.count { it.state == MoveCopyItemState.SKIPPED }
     val awaitingDeleteCount: Int get() = items.count { it.state == MoveCopyItemState.COPIED_AWAITING_DELETE }
+    /**
+     * Smooth Q3=A confirmed copy count: includes confirmed destination copies (`DONE` +
+     * `COPIED_AWAITING_DELETE`) so Move counts increment 1-2-3 on copy confirm without waiting
+     * for batched source deletes. NEVER includes `SKIPPED`.
+     */
+    val confirmedCopyCount: Int get() = doneCount + awaitingDeleteCount
     /** Terminal item count (DONE + SKIPPED) used only for completion/remaining checks, never as doneCount. */
     val completedCount: Int get() = items.count { it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.SKIPPED }
     /** Internal progress counter for crash-loop detection (includes persisted awaiting-delete copies). */
     val progressUnits: Int get() = completedCount + awaitingDeleteCount
     /**
-     * Strict confirmed done count (P4/Q3): NEVER includes `SKIPPED` or `COPIED_AWAITING_DELETE`
-     * so failed/skipped items and uncompleted source deletes never masquerade as done.
+     * Display completed count (Q3=A): increments per item on copy confirm (`DONE` +
+     * `COPIED_AWAITING_DELETE`); NEVER includes `SKIPPED`.
      */
-    val displayCompletedCount: Int get() = doneCount.coerceIn(0, totalCount)
+    val displayCompletedCount: Int get() = confirmedCopyCount.coerceIn(0, totalCount)
     val totalBytes: Long get() = items.sumOf { it.size.coerceAtLeast(0L) }
     val doneBytes: Long get() = items.sumOf { if (it.state == MoveCopyItemState.DONE) it.size.coerceAtLeast(0L) else 0L }
+    val displayDoneBytes: Long
+        get() = items.sumOf {
+            if (it.state == MoveCopyItemState.DONE || it.state == MoveCopyItemState.COPIED_AWAITING_DELETE) {
+                it.size.coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        }
+    /**
+     * Beta.6 Copy/Move percentage rule: strictly by FILE COUNT (`floor(count * 100 / total)`),
+     * capped at 99% while active or awaiting source deletes, and 100% ONLY when all items are
+     * cleanly `DONE` with zero skips.
+     */
+    val fileCountPercentage: Int
+        get() = when {
+            isComplete && skippedCount == 0 && doneCount == totalCount && totalCount > 0 -> 100
+            totalCount > 0 -> OperationProgressStore.floorCountPercent(displayCompletedCount, totalCount).coerceIn(0, 99)
+            else -> 0
+        }
     val sizePercentage: Int
         get() = when {
             isComplete && skippedCount == 0 && doneCount == totalCount && totalCount > 0 -> 100
@@ -193,25 +220,24 @@ object MoveCopyQueuePlanner {
         COPY_OR_MOVE
     }
 
-    const val MAX_FLOOD_WAIT_SEC: Int = 15 * 60
+    const val MAX_FLOOD_WAIT_SEC: Int = Int.MAX_VALUE
     const val DEDUP_WINDOW_SLACK_SEC: Long = 120L
-    const val MAX_NON_FLOOD_ATTEMPTS: Int = 3
+    const val MAX_NON_FLOOD_ATTEMPTS: Int = TelegramSendGate.MAX_NON_FLOOD_ATTEMPTS
     const val MAX_CONSECUTIVE_CRASH_RESUMES: Int = 2
     const val MAX_TOTAL_AUTO_RESUMES: Int = 3
     const val SAME_CHAT_CAPTION_WORKERS: Int = 2
     const val SAME_CHAT_INLINE_CAPTION_LIMIT: Int = 15
     const val MAX_FORWARD_BATCH_SIZE: Int = 10
-    const val CHANNEL_FORWARD_BATCH_SIZE: Int = 15
+    const val CHANNEL_FORWARD_BATCH_SIZE: Int = 10
     const val SAVED_MESSAGES_FORWARD_BATCH_SIZE: Int = 20
-    const val PREFETCH_WINDOW_SIZE: Int = 25
+    const val PREFETCH_WINDOW_SIZE: Int = 20
 
     data class TransferProfile(val batchSize: Int, val workers: Int, val window: Int, val channelPacing: Boolean)
 
     fun profile(sourceChannel: Boolean, destChannel: Boolean, resumed: Boolean): TransferProfile = when {
-        resumed && (sourceChannel || destChannel) -> TransferProfile(8, 1, 16, true)
-        sourceChannel -> TransferProfile(10, 2, 20, true)
-        destChannel -> TransferProfile(12, 2, 20, true)
-        else -> TransferProfile(SAVED_MESSAGES_FORWARD_BATCH_SIZE, 4, PREFETCH_WINDOW_SIZE, false)
+        resumed -> TransferProfile(4, 1, 10, true)
+        sourceChannel || destChannel -> TransferProfile(10, 2, 20, true)
+        else -> TransferProfile(SAVED_MESSAGES_FORWARD_BATCH_SIZE, 2, PREFETCH_WINDOW_SIZE, true)
     }
 
     fun allowBatch(albumId: Long, protected: Boolean) = !protected
@@ -669,10 +695,9 @@ object MoveCopyQueuePlanner {
 
     fun computeBackoffMs(attempt: Int, floodWaitSec: Int?): Long {
         if (floodWaitSec != null && floodWaitSec > 0) {
-            return (floodWaitSec + 1).coerceIn(2, MAX_FLOOD_WAIT_SEC) * 1000L
+            return TelegramSendGate.computeFloodPauseSec(floodWaitSec, jitterSec = 2) * 1000L
         }
-        val step = attempt.coerceIn(0, 5)
-        return (1_500L shl step).coerceAtMost(25_000L)
+        return TelegramSendGate.computeNonFloodBackoffMs(attempt + 1, jitterMs = 0L)
     }
 
     /**
