@@ -42,6 +42,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -76,17 +77,18 @@ fun TransfersScreen(
     onBack: () -> Unit,
     viewModel: TransfersViewModel = hiltViewModel()
 ) {
-    val transfers by viewModel.transfers.collectAsState()
+    val visibleTransfers by viewModel.visibleTransfers.collectAsState()
     val pausedMoves by viewModel.pausedMoves.collectAsState()
     val activeBackgroundOps by viewModel.activeBackgroundOps.collectAsState()
 
     TransfersContent(
-        transfers = transfers.values.toList(),
+        transfers = visibleTransfers,
         pausedMoves = pausedMoves,
         activeBackgroundOps = activeBackgroundOps,
         onBack = onBack,
         onCancelTransfer = viewModel::cancelTransfer,
         onRemoveTransfer = viewModel::removeTransfer,
+        onCancelAllUploads = viewModel::cancelAllUploads,
         onClearCompleted = viewModel::clearCompleted,
         onResumePausedJob = viewModel::resumePausedJob,
         onDiscardPausedJob = viewModel::discardPausedJob,
@@ -104,6 +106,7 @@ fun TransfersContent(
     onBack: () -> Unit,
     onCancelTransfer: (String) -> Unit,
     onRemoveTransfer: (String) -> Unit,
+    onCancelAllUploads: () -> Unit = {},
     onClearCompleted: () -> Unit,
     onResumePausedJob: (String) -> Unit = {},
     onDiscardPausedJob: (String) -> Unit = {},
@@ -119,6 +122,7 @@ fun TransfersContent(
         }
     }
     val hasFinished = remember(transfers) { transfers.any { it.isFinished() } }
+    val hasActiveUploads = remember(transfers) { transfers.any { !it.isDownload && !it.isFinished() } }
     val showJobCards = filter == TransferFilter.ALL && (pausedMoves.isNotEmpty() || activeBackgroundOps.isNotEmpty())
 
     Scaffold(
@@ -131,6 +135,17 @@ fun TransfersContent(
                     }
                 },
                 actions = {
+                    if (hasActiveUploads) {
+                        TextButton(
+                            onClick = onCancelAllUploads,
+                            modifier = Modifier.testTag("transfers_cancel_all_uploads_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.cancel_all),
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onClearCompleted,
                         enabled = hasFinished,
@@ -537,18 +552,30 @@ private fun TransferCard(
     }
     val statusText = when (transfer.status) {
         status.QUEUED -> stringResource(R.string.status_queued)
+        TransfersViewModel.STATUS_PREPARING -> stringResource(R.string.incoming_phase_preparing)
+        TransfersViewModel.STATUS_ENCRYPTING -> stringResource(R.string.incoming_phase_locking)
         status.DOWNLOADING -> stringResource(R.string.downloading_file, "")
         status.UPLOADING -> stringResource(R.string.uploading_file, "")
         status.COMPLETED -> stringResource(R.string.completed)
         status.CANCELLED, "Dibatalkan" -> stringResource(R.string.transfer_cancelled)
         else -> transfer.status
     }
+    val isPreTransferIndeterminate = !isTerminal && transfer.progress <= 0f && (
+        transfer.status == status.QUEUED ||
+            transfer.status == TransfersViewModel.STATUS_PREPARING ||
+            transfer.status == TransfersViewModel.STATUS_ENCRYPTING ||
+            transfer.status.startsWith("Waiting", ignoreCase = true)
+        )
 
-    val details = if (isTerminal) "$statusText · $sizeText"
-        else "$statusText · $sizeText · ${(transfer.progress.coerceIn(0f, 1f) * 100).toInt()}%"
+    val details = when {
+        isTerminal || isPreTransferIndeterminate -> "$statusText · $sizeText"
+        else -> "$statusText · $sizeText · ${(transfer.progress.coerceIn(0f, 1f) * 100).toInt()}%"
+    }
 
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("transfer_card_${transfer.remoteUniqueId}"),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
@@ -585,21 +612,36 @@ private fun TransferCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 if (!isTerminal) {
-                    LinearProgressIndicator(
-                        progress = { animatedProgress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                            .clip(RoundedCornerShape(50))
-                    )
+                    if (isPreTransferIndeterminate) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { animatedProgress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                    }
                 }
             }
             if (!isTerminal) {
-                IconButton(onClick = { onCancel(transfer.remoteUniqueId) }) {
+                IconButton(
+                    onClick = { onCancel(transfer.remoteUniqueId) },
+                    modifier = Modifier.testTag("transfer_cancel_${transfer.remoteUniqueId}")
+                ) {
                     Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel))
                 }
             } else {
-                IconButton(onClick = { onRemove(transfer.remoteUniqueId) }) {
+                IconButton(
+                    onClick = { onRemove(transfer.remoteUniqueId) },
+                    modifier = Modifier.testTag("transfer_remove_${transfer.remoteUniqueId}")
+                ) {
                     Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.delete), tint = MaterialTheme.colorScheme.outline)
                 }
             }

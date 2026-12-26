@@ -61,6 +61,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -93,18 +94,25 @@ class DriveRepository @Inject constructor(
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + repoExceptionHandler)
     private val splitUploadMutex = kotlinx.coroutines.sync.Mutex()
-    private val smallStagingSemaphore = kotlinx.coroutines.sync.Semaphore(2)
+    /**
+     * Flat staging semaphores (T-UPLOAD-01 Fault 2 fix): acquired ONLY for local URI-to-cache copy
+     * and released immediately before awaiting queue handoff or TDLib upload. Eliminates the nested
+     * semaphore deadlock where staging permits could be wedged across stalled uploads.
+     */
+    private val uriStagingSemaphore = kotlinx.coroutines.sync.Semaphore(3)
     private val bigStagingSemaphore = kotlinx.coroutines.sync.Semaphore(1)
-    /** Separate per-class staging windows (B15) so large videos never starve small file uploads. */
-    private val smallStagingWindow = kotlinx.coroutines.sync.Semaphore(6)
-    private val bigStagingWindow = kotlinx.coroutines.sync.Semaphore(2)
+    private val uploadOrderSeq = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
     private var pendingManifestSaveJob: kotlinx.coroutines.Job? = null
     private val activeStagingCancels = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
+    private val activeStagingJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     /** Incoming IDs cancelled by the user (closes the cancel gap between staging end and transfer key bind, B19). */
     private val cancelledIncomingIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /** Upload job keys permanently cancelled by the user; never resumed on reconnect/relaunch (T-UPLOAD-01). */
+    private val permanentlyCancelledJobKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** Persisted read URI grants taken for picked uploads, released on finish/cancel (B7). */
     private val persistedUploadUris = java.util.concurrent.ConcurrentHashMap<String, android.net.Uri>()
+    private val homeUploadStagingHoldKey = "home_upload_staging"
     val homeIncomingUploads: kotlinx.coroutines.flow.StateFlow<List<HomeIncomingUpload>>
         get() = homeIncomingUploadStore.uploads
     /** Journal of big uploads in parts (on disk, so an interrupted upload can continue). */
@@ -361,6 +369,10 @@ class DriveRepository @Inject constructor(
         const val RECENT_WINDOW_MS = 7L * 24 * 60 * 60 * 1000L   // 7 Days
         /** How long an upload waits for Telegram's first answer before it fails (and the next one starts). */
         private const val SEND_ANSWER_TIMEOUT_MS = 120_000L
+        /** Maximum time to wait for Android ContentResolver.openInputStream before failing cleanly instead of hanging at Waiting. */
+        private const val STAGING_OPEN_TIMEOUT_MS = 20_000L
+        /** Maximum time a single read() from a picker URI stream may stall before failing cleanly. */
+        private const val STAGING_READ_TIMEOUT_MS = 25_000L
         /** A send whose file moved no byte this long (while connected) is stalled (3.17.8). */
         private const val UPLOAD_STALL_MS = 3 * 60_000L
         /** Telegram flood waits honoured per upload before it fails, each at most [MAX_FLOOD_WAIT_SEC]. */
@@ -446,15 +458,13 @@ class DriveRepository @Inject constructor(
         }
         scope.launch {
             transferRepository.cancelAllEvents.collect {
-                activeStagingCancels.values.forEach { it.complete(Unit) }
-                homeIncomingUploadStore.markAllActiveCancelled()
+                cancelAllHomeUploads(stage = "cancel_all")
                 activeMoveCopyJobs.keys.toList().forEach { cancelMoveCopyJob(it) }
             }
         }
         scope.launch {
             transferRepository.cancelAllUploadsEvents.collect {
-                activeStagingCancels.values.forEach { it.complete(Unit) }
-                homeIncomingUploadStore.markAllActiveCancelled()
+                cancelAllHomeUploads(stage = "cancel_all_uploads")
             }
         }
         scope.launch {
@@ -469,10 +479,15 @@ class DriveRepository @Inject constructor(
                 val item = homeIncomingUploadStore.findByTransferKey(cancelledKey)
                     ?: if (cancelledKey.startsWith("split_lane_")) {
                         homeIncomingUploadStore.findBySplitGroup(cancelledKey.removePrefix("split_lane_"))
+                    } else if (cancelledKey.startsWith("resume_")) {
+                        homeIncomingUploadStore.findByJobKey(cancelledKey.removePrefix("resume_"))
                     } else null
                 if (item != null) {
-                    activeStagingCancels[item.id]?.complete(Unit)
-                    homeIncomingUploadStore.remove(item.id)
+                    cancelHomeIncomingUpload(item.id, triggerTransferCancel = false)
+                } else if (cancelledKey.startsWith("resume_")) {
+                    val jobKey = cancelledKey.removePrefix("resume_")
+                    permanentlyCancelledJobKeys.add(jobKey)
+                    runCatching { uploadJobStore.delete(jobKey) }
                 }
             }
         }
@@ -4721,6 +4736,7 @@ class DriveRepository @Inject constructor(
         val incomingId = "job_${job.key}"
         if (homeIncomingUploadStore.get(incomingId) == null) {
             val mime = FileUtils.getMimeType(job.fileName)
+            val order = if (job.selectionOrder > 0L) job.selectionOrder else uploadOrderSeq.incrementAndGet()
             homeIncomingUploadStore.upsert(
                 HomeIncomingUpload(
                     id = incomingId,
@@ -4735,7 +4751,8 @@ class DriveRepository @Inject constructor(
                     phase = HomeIncomingPhase.WAITING,
                     jobKey = job.key,
                     retryFilePath = job.sourcePath,
-                    createdAt = job.createdAt
+                    createdAt = job.createdAt,
+                    selectionOrder = order
                 )
             )
             homeIncomingUploadStore.generateThumbnailAsync(incomingId, null, File(job.sourcePath), mime, job.fileName)
@@ -4781,10 +4798,23 @@ class DriveRepository @Inject constructor(
         homeIncomingUploadStore.onRealFilesObserved(slot, realIds, completedSplits)
     }
 
+    private fun syncHomeUploadServiceHold() {
+        val activeStagingCount = activeStagingJobs.size
+        if (activeStagingCount > 0) {
+            transferRepository.holdService(
+                homeUploadStagingHoldKey,
+                context.getString(R.string.uploading_file, "($activeStagingCount)")
+            )
+        } else {
+            transferRepository.releaseService(homeUploadStagingHoldKey)
+        }
+    }
+
     /**
-     * Registers placeholders immediately for every chosen file (0 ms wait), generates local thumbnails
-     * in the background, stages URI sources with big-vs-small isolation so small files never wait
-     * behind a large video copy, and feeds them into the 3-lane parallel upload pipeline.
+     * Registers placeholders immediately for every chosen file (0 ms wait), preserves exact user
+     * selection order across staging, queue, and Transfers, stages URI sources with flat bounded
+     * semaphores and explicit provider timeouts so the first file starts uploading immediately,
+     * and holds TransferService so backgrounding right after Upload Now never kills staging.
      */
     fun submitHomeUploadBatch(
         sources: List<PendingUploadSource>,
@@ -4816,6 +4846,7 @@ class DriveRepository @Inject constructor(
             val fromUri = source as? PendingUploadSource.FromUri
             val fromFile = source as? PendingUploadSource.FromFile
             val itemTimestamp = resolvedTimestamps[idx]
+            val order = uploadOrderSeq.incrementAndGet()
             val stampedSource = when (source) {
                 is PendingUploadSource.FromUri -> source.copy(originalTimestampMillis = itemTimestamp)
                 is PendingUploadSource.FromFile -> source.copy(originalTimestampMillis = itemTimestamp)
@@ -4835,41 +4866,50 @@ class DriveRepository @Inject constructor(
                 retryUri = fromUri?.uri?.toString(),
                 retryFilePath = fromFile?.file?.absolutePath,
                 stagedFromUri = fromUri != null,
-                createdAt = itemTimestamp
+                createdAt = itemTimestamp,
+                selectionOrder = order
             )
             placeholder to stampedSource
         }
 
-        // 1. Placeholders appear in the target folder on the very next frame.
+        // 1. Placeholders appear in the target folder and Transfers on the very next frame.
         homeIncomingUploadStore.addBatch(entries.map { it.first })
         startTransferService()
+        transferRepository.holdService(
+            homeUploadStagingHoldKey,
+            context.getString(R.string.uploading_file, "(${entries.size})")
+        )
 
-        // 2. Kick off local thumbnail generation immediately for non-empty placeholders.
+        // 2. Generate immediate thumbnails for local files only. URI sources generate their local
+        // thumbnail from the staged cache copy right after staging so 21 thumbnail decoders never
+        // contend with ContentResolver during staging (T-UPLOAD-01 Fault 3 fix).
         entries.forEach { (placeholder, source) ->
-            val knownEmpty = (source is PendingUploadSource.FromFile && source.file.length() == 0L) ||
-                (source is PendingUploadSource.FromUri && source.sizeBytes == 0L)
-            if (!knownEmpty) {
+            if (source is PendingUploadSource.FromFile && source.file.length() > 0L) {
                 homeIncomingUploadStore.generateThumbnailAsync(
                     id = placeholder.id,
-                    sourceUri = (source as? PendingUploadSource.FromUri)?.uri,
-                    sourceFile = (source as? PendingUploadSource.FromFile)?.file,
+                    sourceUri = null,
+                    sourceFile = source.file,
                     mimeType = placeholder.mimeType,
                     fileName = placeholder.fileName
                 )
             }
         }
 
-        // 3. Immediately try to persist URI read permissions (B7) and order small files before big files
-        // so non-persistable temporary grants are copied into private storage promptly in repository scope.
-        val orderedEntries = entries.sortedBy { (_, src) ->
-            UploadLaneScheduler.isBigFile(src.sizeBytes, isSplit = src.sizeBytes > FileUtils.MAX_FILE_SIZE)
-        }
-        orderedEntries.forEach { (placeholder, source) ->
-            var hasPersistableGrant = false
+        // 3. Stage in parallel (flat semaphore) while preserving exact user selection order when
+        // handing off to uploadFile(): item 0 starts uploading immediately as soon as it stages,
+        // and each item completes its gate in finally so cancel/failure never blocks successors.
+        val enqueueGates = List(entries.size) { kotlinx.coroutines.CompletableDeferred<Unit>() }
+        entries.forEachIndexed { idx, (placeholder, source) ->
             if (source is PendingUploadSource.FromUri) {
-                hasPersistableGrant = tryTakePersistableReadPermission(placeholder.id, source.uri)
+                tryTakePersistableReadPermission(placeholder.id, source.uri)
             }
-            launchHomeIncomingUpload(placeholder, source, hasPersistableGrant = hasPersistableGrant)
+            launchHomeIncomingUpload(
+                placeholder = placeholder,
+                source = source,
+                submittedAtMs = baseTime,
+                waitForPrevGate = if (idx > 0) enqueueGates[idx - 1] else null,
+                myGate = enqueueGates[idx]
+            )
         }
     }
 
@@ -4903,38 +4943,58 @@ class DriveRepository @Inject constructor(
     private fun launchHomeIncomingUpload(
         placeholder: HomeIncomingUpload,
         source: PendingUploadSource,
-        hasPersistableGrant: Boolean = false
+        submittedAtMs: Long = System.currentTimeMillis(),
+        waitForPrevGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+        myGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     ) {
         cancelledIncomingIds.remove(placeholder.id)
         val cancelSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val submittedAt = System.currentTimeMillis()
         activeStagingCancels[placeholder.id] = cancelSignal
         val isBig = UploadLaneScheduler.isBigFile(source.sizeBytes, isSplit = source.sizeBytes > FileUtils.MAX_FILE_SIZE)
-        val semaphore = if (isBig) bigStagingSemaphore else smallStagingSemaphore
-        val classWindow = if (isBig) bigStagingWindow else smallStagingWindow
+        val semaphore = if (isBig) bigStagingSemaphore else uriStagingSemaphore
         val itemTimestamp = source.originalTimestampMillis.takeIf { it > 0L } ?: placeholder.createdAt
+        val order = if (placeholder.selectionOrder > 0L) placeholder.selectionOrder else uploadOrderSeq.incrementAndGet()
 
-        scope.launch {
-            var windowAcquired = false
-            val windowReleased = java.util.concurrent.atomic.AtomicBoolean(false)
-            fun releaseWindow() {
-                if (windowAcquired && windowReleased.compareAndSet(false, true)) {
-                    classWindow.release()
-                }
-            }
+        val stagingJob = scope.launch {
+            var stagedFileRef: File? = null
+            var enqueued = false
+
             fun isCancelledHere(): Boolean =
                 cancelSignal.isCompleted ||
                     placeholder.id in cancelledIncomingIds ||
-                    transferRepository.cancelAllPressedSince(submittedAt)
+                    transferRepository.cancelAllPressedSince(submittedAtMs)
+
+            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+            suspend fun awaitPrevGateIfNotCancelled() {
+                if (waitForPrevGate == null || waitForPrevGate.isCompleted || isCancelledHere()) return
+                kotlinx.coroutines.selects.select<Unit> {
+                    waitForPrevGate.onAwait { }
+                    cancelSignal.onAwait { }
+                }
+            }
+
+            fun recordPreEnqueueCancel() {
+                transferRepository.recordUploadOperationDiag(
+                    diagKey = "staging_${placeholder.id}",
+                    status = TransferRepository.Status.CANCELLED,
+                    startWallMs = submittedAtMs,
+                    bytesDone = 0L,
+                    totalBytes = placeholder.totalSize,
+                    cancelStage = "staging"
+                )
+            }
 
             try {
                 when (source) {
                     is PendingUploadSource.FromFile -> {
+                        awaitPrevGateIfNotCancelled()
                         if (isCancelledHere()) {
                             homeIncomingUploadStore.markCancelled(placeholder.id)
                             releasePersistedReadPermission(placeholder.id)
+                            recordPreEnqueueCancel()
                             return@launch
                         }
+                        enqueued = true
                         uploadFile(
                             filePath = source.file.absolutePath,
                             originalFileName = source.displayName,
@@ -4945,6 +5005,8 @@ class DriveRepository @Inject constructor(
                             incomingId = placeholder.id,
                             stagedFromUri = false,
                             originalTimestampMillis = itemTimestamp,
+                            submittedAtMs = submittedAtMs,
+                            selectionOrder = order,
                             onFinished = { releasePersistedReadPermission(placeholder.id) }
                         )
                     }
@@ -4952,72 +5014,36 @@ class DriveRepository @Inject constructor(
                         if (isCancelledHere()) {
                             homeIncomingUploadStore.markCancelled(placeholder.id)
                             releasePersistedReadPermission(placeholder.id)
+                            recordPreEnqueueCancel()
                             return@launch
                         }
-                        // B15 + B7:
-                        // - Non-persistable small URIs copy promptly into private storage without waiting behind
-                        //   finished uploads so pressing Back never loses temporary provider grants.
-                        // - Persistable / big URIs acquire their own class window AFTER the class semaphore
-                        //   so big files can never starve small files.
-                        val useBoundedWindow = hasPersistableGrant || isBig
-                        val stagedFile: File? = if (useBoundedWindow) {
-                            semaphore.acquire()
-                            val staged = try {
-                                if (isCancelledHere()) {
-                                    homeIncomingUploadStore.markCancelled(placeholder.id)
-                                    null
-                                } else {
-                                    classWindow.acquire()
-                                    windowAcquired = true
-                                    if (isCancelledHere()) {
-                                        homeIncomingUploadStore.markCancelled(placeholder.id)
-                                        null
-                                    } else {
-                                        stageUriForIncomingUpload(
-                                            incomingId = placeholder.id,
-                                            uri = source.uri,
-                                            displayName = source.displayName,
-                                            expectedSize = source.sizeBytes,
-                                            originalTimestampMillis = itemTimestamp,
-                                            cancelSignal = cancelSignal
-                                        )
-                                    }
-                                }
-                            } finally {
-                                semaphore.release()
+                        // Acquire flat staging semaphore ONLY for the local disk copy, then release
+                        // immediately before awaiting predecessor gate or network upload (Fault 2 fix).
+                        semaphore.acquire()
+                        val stagedFile: File? = try {
+                            if (isCancelledHere()) {
+                                null
+                            } else {
+                                stageUriForIncomingUpload(
+                                    incomingId = placeholder.id,
+                                    uri = source.uri,
+                                    displayName = source.displayName,
+                                    expectedSize = source.sizeBytes,
+                                    originalTimestampMillis = itemTimestamp,
+                                    cancelSignal = cancelSignal,
+                                    submittedAtMs = submittedAtMs
+                                )
                             }
-                            staged
-                        } else {
-                            // Temporary grant (e.g. ACTION_GET_CONTENT): stage immediately in repo scope while
-                            // placeholders already show Preparing, bounded only by smallStagingSemaphore.
-                            semaphore.acquire()
-                            try {
-                                if (isCancelledHere()) {
-                                    homeIncomingUploadStore.markCancelled(placeholder.id)
-                                    null
-                                } else {
-                                    stageUriForIncomingUpload(
-                                        incomingId = placeholder.id,
-                                        uri = source.uri,
-                                        displayName = source.displayName,
-                                        expectedSize = source.sizeBytes,
-                                        originalTimestampMillis = itemTimestamp,
-                                        cancelSignal = cancelSignal
-                                    )
-                                }
-                            } finally {
-                                semaphore.release()
-                            }
+                        } finally {
+                            semaphore.release()
                         }
+                        stagedFileRef = stagedFile
 
                         if (stagedFile != null && !isCancelledHere()) {
-                            // Transition back to WAITING (0%) while waiting for one of the 3 active upload lanes,
-                            // and ensure a crisp local thumbnail from the staged disk file if URI decoding failed.
                             val stagedLength = stagedFile.length()
                             homeIncomingUploadStore.update(placeholder.id) { current ->
                                 if (current.totalSize <= 0L && stagedLength > 0L) current.copy(totalSize = stagedLength) else current
                             }
-                            homeIncomingUploadStore.updateProgress(placeholder.id, HomeIncomingPhase.WAITING, 0f)
                             if (stagedLength > 0L && homeIncomingUploadStore.get(placeholder.id)?.localThumbPath.isNullOrBlank()) {
                                 homeIncomingUploadStore.generateThumbnailAsync(
                                     id = placeholder.id,
@@ -5027,6 +5053,12 @@ class DriveRepository @Inject constructor(
                                     fileName = placeholder.fileName
                                 )
                             }
+                            awaitPrevGateIfNotCancelled()
+                        }
+
+                        if (stagedFile != null && !isCancelledHere()) {
+                            homeIncomingUploadStore.updateProgress(placeholder.id, HomeIncomingPhase.WAITING, 0f)
+                            enqueued = true
                             uploadFile(
                                 filePath = stagedFile.absolutePath,
                                 originalFileName = source.displayName,
@@ -5037,33 +5069,45 @@ class DriveRepository @Inject constructor(
                                 incomingId = placeholder.id,
                                 stagedFromUri = true,
                                 originalTimestampMillis = itemTimestamp,
-                                onFinished = {
-                                    releaseWindow()
-                                    releasePersistedReadPermission(placeholder.id)
-                                }
+                                submittedAtMs = submittedAtMs,
+                                selectionOrder = order,
+                                onFinished = { releasePersistedReadPermission(placeholder.id) }
                             )
                         } else {
                             if (stagedFile != null) {
                                 CacheFiles.deleteStagedUploadCopy(context, stagedFile)
                             }
                             homeIncomingUploadStore.markCancelled(placeholder.id)
-                            releaseWindow()
                             releasePersistedReadPermission(placeholder.id)
+                            recordPreEnqueueCancel()
                         }
                     }
                 }
             } catch (_: UploadCancelled) {
+                if (!enqueued) stagedFileRef?.let { CacheFiles.deleteStagedUploadCopy(context, it) }
                 homeIncomingUploadStore.markCancelled(placeholder.id)
-                releaseWindow()
                 releasePersistedReadPermission(placeholder.id)
+                if (!enqueued) recordPreEnqueueCancel()
             } catch (e: kotlinx.coroutines.CancellationException) {
-                releaseWindow()
+                if (!enqueued) stagedFileRef?.let { CacheFiles.deleteStagedUploadCopy(context, it) }
+                if (isCancelledHere()) {
+                    homeIncomingUploadStore.markCancelled(placeholder.id)
+                    if (!enqueued) recordPreEnqueueCancel()
+                }
                 releasePersistedReadPermission(placeholder.id)
                 throw e
             } catch (e: SecurityException) {
                 Log.w("DriveRepo", "Read permission lost while staging ${placeholder.fileName}: ${e.message}")
-                homeIncomingUploadStore.markFailed(placeholder.id, context.getString(R.string.upload_permission_lost))
-                releaseWindow()
+                val msg = context.getString(R.string.upload_permission_lost)
+                homeIncomingUploadStore.markFailed(placeholder.id, msg)
+                transferRepository.recordUploadOperationDiag(
+                    diagKey = "staging_${placeholder.id}",
+                    status = TransferRepository.Status.FAILED + ": " + msg,
+                    startWallMs = submittedAtMs,
+                    bytesDone = 0L,
+                    totalBytes = placeholder.totalSize,
+                    errorReason = msg
+                )
                 releasePersistedReadPermission(placeholder.id)
             } catch (e: FileUtils.NotEnoughSpaceException) {
                 val msg = context.getString(
@@ -5072,100 +5116,260 @@ class DriveRepository @Inject constructor(
                     android.text.format.Formatter.formatShortFileSize(context, e.free)
                 )
                 homeIncomingUploadStore.markFailed(placeholder.id, msg)
-                releaseWindow()
+                transferRepository.recordUploadOperationDiag(
+                    diagKey = "staging_${placeholder.id}",
+                    status = TransferRepository.Status.FAILED + ": " + msg,
+                    startWallMs = submittedAtMs,
+                    bytesDone = 0L,
+                    totalBytes = placeholder.totalSize,
+                    errorReason = msg
+                )
                 releasePersistedReadPermission(placeholder.id)
             } catch (e: Exception) {
                 Log.e("DriveRepo", "Staging upload ${placeholder.fileName} failed", e)
-                homeIncomingUploadStore.markFailed(placeholder.id, e.message ?: context.getString(R.string.incoming_phase_failed))
-                releaseWindow()
+                val msg = e.message ?: context.getString(R.string.incoming_phase_failed)
+                homeIncomingUploadStore.markFailed(placeholder.id, msg)
+                transferRepository.recordUploadOperationDiag(
+                    diagKey = "staging_${placeholder.id}",
+                    status = TransferRepository.Status.FAILED + ": " + msg,
+                    startWallMs = submittedAtMs,
+                    bytesDone = 0L,
+                    totalBytes = placeholder.totalSize,
+                    errorReason = msg
+                )
                 releasePersistedReadPermission(placeholder.id)
             } finally {
+                myGate?.complete(Unit)
                 activeStagingCancels.remove(placeholder.id, cancelSignal)
+                activeStagingJobs.remove(placeholder.id)
+                syncHomeUploadServiceHold()
             }
+        }
+        activeStagingJobs[placeholder.id] = stagingJob
+        syncHomeUploadServiceHold()
+        if (placeholder.id in cancelledIncomingIds || transferRepository.cancelAllPressedSince(submittedAtMs)) {
+            cancelSignal.complete(Unit)
+            stagingJob.cancel()
         }
     }
 
-    private fun stageUriForIncomingUpload(
+    private suspend fun stageUriForIncomingUpload(
         incomingId: String,
         uri: android.net.Uri,
         displayName: String,
         expectedSize: Long,
         originalTimestampMillis: Long,
-        cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>
+        cancelSignal: kotlinx.coroutines.CompletableDeferred<Unit>,
+        submittedAtMs: Long = 0L
     ): File {
-        if (cancelSignal.isCompleted || incomingId in cancelledIncomingIds) throw UploadCancelled()
-        val knownSize = if (expectedSize > 0L) expectedSize else {
-            runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: -1L
+        fun checkCancelled() {
+            if (cancelSignal.isCompleted ||
+                incomingId in cancelledIncomingIds ||
+                (submittedAtMs > 0L && transferRepository.cancelAllPressedSince(submittedAtMs))
+            ) {
+                throw UploadCancelled()
+            }
         }
+        checkCancelled()
+        // Transition to PREPARING *before* any ContentResolver IPC so UI immediately shows progress
+        // instead of stalling at "Waiting" if a document provider is slow (T-UPLOAD-01 Fault 3 fix).
+        homeIncomingUploadStore.updateProgress(incomingId, HomeIncomingPhase.PREPARING, 0f)
+
+        val knownSize = if (expectedSize > 0L) expectedSize else {
+            withTimeoutOrNull(10_000L) {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull()
+                }
+            } ?: -1L
+        }
+        checkCancelled()
         if (knownSize > 0L) {
             FileUtils.requireSpace(knownSize, context.cacheDir)
         }
         val stageDir = File.createTempFile("stage_", ".tmp", context.cacheDir)
+        val activeStream = java.util.concurrent.atomic.AtomicReference<java.io.InputStream?>(null)
+        val cancelHook = scope.launch {
+            runCatching { cancelSignal.await() }
+            runCatching { activeStream.getAndSet(null)?.close() }
+        }
         try {
             val safeName = SafeFileName.of(displayName)
             check(stageDir.delete() && stageDir.mkdir())
             val outFile = File(stageDir, safeName)
-            val input = context.contentResolver.openInputStream(uri)
-                ?: throw java.io.IOException(context.getString(R.string.upload_source_gone))
-            homeIncomingUploadStore.updateProgress(incomingId, HomeIncomingPhase.PREPARING, 0f)
+
+            val openedStream = kotlinx.coroutines.withTimeoutOrNull(STAGING_OPEN_TIMEOUT_MS) {
+                val openDeferred = kotlinx.coroutines.CompletableDeferred<java.io.InputStream?>()
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val s = context.contentResolver.openInputStream(uri)
+                        if (!openDeferred.complete(s)) {
+                            runCatching { s?.close() }
+                        }
+                    } catch (t: Throwable) {
+                        if (!openDeferred.completeExceptionally(t)) {
+                            // Timed out or cancelled before provider answered.
+                        }
+                    }
+                }
+                @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                kotlinx.coroutines.selects.select<java.io.InputStream?> {
+                    openDeferred.onAwait { it }
+                    cancelSignal.onAwait { throw UploadCancelled() }
+                }
+            }
+            checkCancelled()
+            val input = openedStream
+                ?: throw java.io.IOException("Source file did not respond in time")
+            activeStream.set(input)
+
             val buffer = ByteArray(64 * 1024)
             input.use { ins ->
                 outFile.outputStream().use { outs ->
                     while (true) {
-                        if (cancelSignal.isCompleted || incomingId in cancelledIncomingIds) throw UploadCancelled()
-                        val n = ins.read(buffer)
+                        checkCancelled()
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val n = kotlinx.coroutines.withTimeoutOrNull(STAGING_READ_TIMEOUT_MS) {
+                            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                ins.read(buffer)
+                            }
+                        } ?: throw java.io.IOException("Timed out reading source file")
                         if (n < 0) break
                         outs.write(buffer, 0, n)
                     }
                 }
             }
-            if (cancelSignal.isCompleted || incomingId in cancelledIncomingIds) throw UploadCancelled()
+            checkCancelled()
             if (com.awd.teledrive.core.utils.FileTimestampResolver.isPlausible(originalTimestampMillis)) {
                 runCatching { outFile.setLastModified(originalTimestampMillis) }
             }
             return outFile
         } catch (e: Exception) {
+            runCatching { activeStream.getAndSet(null)?.close() }
             runCatching { stageDir.deleteRecursively() }
-            if (e is UploadCancelled || e is FileUtils.NotEnoughSpaceException || e is SecurityException) throw e
+            if (e is UploadCancelled || e is kotlinx.coroutines.CancellationException ||
+                e is FileUtils.NotEnoughSpaceException || e is SecurityException
+            ) {
+                throw e
+            }
             val msg = e.message.orEmpty()
             if (msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true)) {
                 throw FileUtils.NotEnoughSpaceException(knownSize.coerceAtLeast(0L), FileUtils.freeBytes(context.cacheDir))
             }
             throw e
+        } finally {
+            cancelHook.cancel()
+            activeStream.set(null)
         }
     }
 
-    fun cancelHomeIncomingUpload(incomingId: String) {
-        cancelledIncomingIds.add(incomingId)
-        activeStagingCancels[incomingId]?.complete(Unit)
-        releasePersistedReadPermission(incomingId)
-        val item = homeIncomingUploadStore.get(incomingId) ?: return
-        homeIncomingUploadStore.remove(incomingId)
-        item.transferKey?.let { transferRepository.cancelTransfer(it) }
-        item.splitGroupId?.let { groupId ->
-            transferRepository.cancelTransfer("split_lane_$groupId")
-            // If the split job was seeded/paused and not currently running, clean up any already-sent Telegram parts + journal.
-            if (groupId !in activeSplitGroups) {
-                cleanupStoppedSplitJob(groupId)
+    /**
+     * Immediately and permanently cancels every active/queued/staging Home upload for the active
+     * slot, deletes all upload journals so nothing resumes on reconnect/relaunch, and releases
+     * the staging foreground service hold.
+     */
+    fun cancelAllHomeUploads(stage: String = "cancel_all_uploads") {
+        val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
+        val activeItems = homeIncomingUploadStore.uploads.value.filter { it.isActive }
+        val stagingIds = LinkedHashSet<String>().apply {
+            addAll(activeItems.map { it.id })
+            addAll(activeStagingCancels.keys)
+            addAll(activeStagingJobs.keys)
+        }
+        stagingIds.forEach { id ->
+            cancelledIncomingIds.add(id)
+            activeStagingCancels.remove(id)?.complete(Unit)
+            activeStagingJobs.remove(id)?.cancel()
+            releasePersistedReadPermission(id)
+        }
+        activeItems.forEach { item ->
+            item.jobKey?.let { key ->
+                permanentlyCancelledJobKeys.add(key)
+                runCatching { uploadJobStore.delete(key) }
+            }
+            if (item.transferKey == null) {
+                transferRepository.recordUploadOperationDiag(
+                    diagKey = "staging_${item.id}",
+                    status = TransferRepository.Status.CANCELLED,
+                    startWallMs = item.createdAt,
+                    bytesDone = 0L,
+                    totalBytes = item.totalSize,
+                    cancelStage = stage
+                )
+            }
+            item.retryFilePath?.let { path ->
+                runCatching { CacheFiles.deleteStagedUploadCopy(context, File(path)) }
+            }
+            item.splitGroupId?.let { groupId ->
+                if (groupId !in activeSplitGroups) {
+                    cleanupStoppedSplitJob(groupId)
+                }
             }
         }
+        homeIncomingUploadStore.markAllActiveCancelled()
+        // Delete all persisted upload journals for this slot so cancelled batches NEVER resume on relaunch/reconnect.
+        runCatching { uploadJobStore.loadAll() }.getOrDefault(emptyList())
+            .filter { it.slot.ifBlank { "default" } == activeSlot }
+            .forEach { job ->
+                permanentlyCancelledJobKeys.add(job.key)
+                runCatching { uploadJobStore.delete(job.key) }
+            }
+        runCatching { splitJobStore.loadAll() }.getOrDefault(emptyList())
+            .filter { it.slot.ifBlank { "default" } == activeSlot && it.groupId !in activeSplitGroups }
+            .forEach { job -> cleanupStoppedSplitJob(job.groupId) }
+        syncHomeUploadServiceHold()
+    }
+
+    fun cancelHomeIncomingUpload(incomingId: String, triggerTransferCancel: Boolean = true) {
+        cancelledIncomingIds.add(incomingId)
+        activeStagingCancels.remove(incomingId)?.complete(Unit)
+        activeStagingJobs.remove(incomingId)?.cancel()
+        releasePersistedReadPermission(incomingId)
+        val item = homeIncomingUploadStore.get(incomingId)
+        homeIncomingUploadStore.remove(incomingId)
+        syncHomeUploadServiceHold()
+        if (item == null) return
+
         item.jobKey?.let { key ->
-            if (key !in runningUploadJobs) {
-                // B19: Cancelling a seeded job_ card before resume must also stop/delete any in-flight TDLib send.
-                val savedJob = runCatching { uploadJobStore.load(key) }.getOrNull()
-                runCatching { uploadJobStore.delete(key) }
-                if (savedJob != null && savedJob.sentCaption != null) {
-                    scope.launch {
-                        val copies = runCatching { findUploadCopies(savedJob) }.getOrNull().orEmpty()
-                        val toDelete = copies.filter { it !is SentCopy.Sent }.map { it.messageId }
-                        if (toDelete.isNotEmpty()) {
-                            val gone = deleteMessagesConfirmed(savedJob.slot, savedJob.chatId, toDelete)
-                            if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == savedJob.slot) {
-                                gone.forEach { driveDao.deleteItemCompletely(it, savedJob.chatId) }
-                            }
+            permanentlyCancelledJobKeys.add(key)
+            val savedJob = runCatching { uploadJobStore.load(key) }.getOrNull()
+            // Always delete journal immediately so a cancelled file can NEVER resume on reconnect/relaunch.
+            runCatching { uploadJobStore.delete(key) }
+            if (key !in runningUploadJobs && savedJob != null && savedJob.sentCaption != null) {
+                scope.launch {
+                    val copies = runCatching { findUploadCopies(savedJob) }.getOrNull().orEmpty()
+                    val toDelete = copies.filter { it !is SentCopy.Sent }.map { it.messageId }
+                    if (toDelete.isNotEmpty()) {
+                        val gone = deleteMessagesConfirmed(savedJob.slot, savedJob.chatId, toDelete)
+                        if (accountDatabaseManager.activeSlotId.value.ifBlank { "default" } == savedJob.slot) {
+                            gone.forEach { driveDao.deleteItemCompletely(it, savedJob.chatId) }
                         }
                     }
                 }
+            }
+        }
+        if (triggerTransferCancel) {
+            item.transferKey?.let { transferRepository.cancelTransfer(it) }
+        }
+        if (item.transferKey == null) {
+            transferRepository.recordUploadOperationDiag(
+                diagKey = "staging_${item.id}",
+                status = TransferRepository.Status.CANCELLED,
+                startWallMs = item.createdAt,
+                bytesDone = 0L,
+                totalBytes = item.totalSize,
+                cancelStage = "staging"
+            )
+            item.retryFilePath?.let { path ->
+                runCatching { CacheFiles.deleteStagedUploadCopy(context, File(path)) }
+            }
+        }
+        item.splitGroupId?.let { groupId ->
+            if (triggerTransferCancel) {
+                transferRepository.cancelTransfer("split_lane_$groupId")
+            }
+            // If the split job was seeded/paused and not currently running, clean up any already-sent Telegram parts + journal.
+            if (groupId !in activeSplitGroups) {
+                cleanupStoppedSplitJob(groupId)
             }
         }
     }
@@ -5275,7 +5479,7 @@ class DriveRepository @Inject constructor(
             }
             retryUri != null -> {
                 val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
-                val hasGrant = tryTakePersistableReadPermission(incomingId, retryUri)
+                tryTakePersistableReadPermission(incomingId, retryUri)
                 launchHomeIncomingUpload(
                     refreshed,
                     PendingUploadSource.FromUri(
@@ -5284,8 +5488,7 @@ class DriveRepository @Inject constructor(
                         sizeBytes = refreshed.totalSize,
                         mimeType = refreshed.mimeType,
                         originalTimestampMillis = refreshed.createdAt
-                    ),
-                    hasPersistableGrant = hasGrant
+                    )
                 )
             }
             else -> {
@@ -5345,15 +5548,34 @@ class DriveRepository @Inject constructor(
         incomingId: String? = null,
         stagedFromUri: Boolean = false,
         originalTimestampMillis: Long = 0L,
+        submittedAtMs: Long = 0L,
+        selectionOrder: Long = 0L,
         onFinished: (() -> Unit)? = null
     ) {
+        if ((incomingId != null && incomingId in cancelledIncomingIds) ||
+            (submittedAtMs > 0L && transferRepository.cancelAllPressedSince(submittedAtMs))
+        ) {
+            CacheFiles.deleteStagedUploadCopy(context, File(filePath))
+            incomingId?.let { homeIncomingUploadStore.markCancelled(it) }
+            runCatching { onFinished?.invoke() }
+            return
+        }
+        val effectiveOrder = if (selectionOrder > 0L) selectionOrder else uploadOrderSeq.incrementAndGet()
         val targetChatId = chatId ?: savedMessagesChatId
         if (targetChatId == 0L) {
             // Saved Messages is not known yet (right after the app started): wait for it instead of
-            // dropping the file without a word.
+            // dropping the file without a word, unless user cancelled in the meantime.
             scope.launch {
                 fetchFiles()
                 val id = kotlinx.coroutines.withTimeoutOrNull(30_000L) { _savedMessagesChatIdFlow.first { it != 0L } }
+                if ((incomingId != null && incomingId in cancelledIncomingIds) ||
+                    (submittedAtMs > 0L && transferRepository.cancelAllPressedSince(submittedAtMs))
+                ) {
+                    CacheFiles.deleteStagedUploadCopy(context, File(filePath))
+                    incomingId?.let { homeIncomingUploadStore.markCancelled(it) }
+                    runCatching { onFinished?.invoke() }
+                    return@launch
+                }
                 if (id != null) {
                     uploadFile(
                         filePath = filePath,
@@ -5365,6 +5587,8 @@ class DriveRepository @Inject constructor(
                         incomingId = incomingId,
                         stagedFromUri = stagedFromUri,
                         originalTimestampMillis = originalTimestampMillis,
+                        submittedAtMs = submittedAtMs,
+                        selectionOrder = effectiveOrder,
                         onFinished = onFinished
                     )
                 } else {
@@ -5489,7 +5713,8 @@ class DriveRepository @Inject constructor(
             val captionText = if (combinedTags.isNotEmpty()) "$originalFileName $combinedTags" else originalFileName
             val job = createUploadJob(
                 accountDatabaseManager.activeSlotId.value.ifBlank { "default" }, sourceFile, originalFileName,
-                targetChatId, virtualFolderId, shouldEncrypt, sendAsDirectMedia, resolvedOriginalTimestampMillis, captionText
+                targetChatId, virtualFolderId, shouldEncrypt, sendAsDirectMedia, resolvedOriginalTimestampMillis, captionText,
+                selectionOrder = effectiveOrder
             )
             val release: (Long?) -> Unit = {
                 inFlightUploads.remove(uploadSignature)
@@ -5498,7 +5723,13 @@ class DriveRepository @Inject constructor(
             if (job != null) {
                 incomingId?.let { homeIncomingUploadStore.bindJobKey(it, job.key) }
                 runningUploadJobs.add(job.key)
-                startJobUpload(job, release, incomingId = incomingId, stagedFromUri = stagedFromUri)
+                startJobUpload(
+                    job = job,
+                    onFinished = release,
+                    incomingId = incomingId,
+                    stagedFromUri = stagedFromUri,
+                    submittedAtMs = submittedAtMs
+                )
             } else {
                 uploadSinglePart(
                     filePath = filePath,
@@ -5511,7 +5742,9 @@ class DriveRepository @Inject constructor(
                     originalTimestampMillis = resolvedOriginalTimestampMillis,
                     onUploadFinished = release,
                     incomingId = incomingId,
-                    stagedFromUri = stagedFromUri
+                    stagedFromUri = stagedFromUri,
+                    submittedAtMs = submittedAtMs,
+                    selectionOrder = effectiveOrder
                 )
             }
         }
@@ -5561,7 +5794,11 @@ class DriveRepository @Inject constructor(
         /** True for parts sent inside [runSplitJob], which already holds the single big upload lane. */
         bypassUploadLane: Boolean = false,
         /** Optional callback for split-part upload progress (0..1). */
-        onPartProgress: ((Float) -> Unit)? = null
+        onPartProgress: ((Float) -> Unit)? = null,
+        /** Original batch submission timestamp so Cancel All during staging aborts handoff. */
+        submittedAtMs: Long = 0L,
+        /** User selection order preserved in Transfers and UploadJobStore. */
+        selectionOrder: Long = 0L
     ) {
         startTransferService()
         val isSecure = encryptFile || isChatSecure(targetChatId) || (virtualFolderId != null && isVirtualFolderSecure(virtualFolderId))
@@ -5580,22 +5817,32 @@ class DriveRepository @Inject constructor(
             if (finishReported.compareAndSet(false, true)) runCatching { onUploadFinished?.invoke(id) }
         }
         val uploadSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
-        val cancelSignal = transferRepository.cancelSignal(tempId)
+        val cancelSignal = transferRepository.freshCancelSignal(tempId)
         val baseDir = workDir ?: jobKey?.let { uploadJobStore.jobDir(it) } ?: context.cacheDir
         val totalFileSize = File(filePath).length()
 
         runCatching { onQueued?.invoke(tempId) }
         incomingId?.let { homeIncomingUploadStore.bindTransferKey(it, tempId) }
 
-        // Close cancel-before-bind race: if user already cancelled this incoming card while staging
-        // or before tempId was bound, abort cleanly without enqueueing or touching Telegram.
-        if (incomingId != null && incomingId in cancelledIncomingIds) {
-            jobKey?.let { uploadJobStore.delete(it); runningUploadJobs.remove(it) }
+        fun isCancelledNow(): Boolean =
+            cancelSignal.isCompleted ||
+                (incomingId != null && incomingId in cancelledIncomingIds) ||
+                (jobKey != null && jobKey in permanentlyCancelledJobKeys) ||
+                (submittedAtMs > 0L && transferRepository.cancelAllPressedSince(submittedAtMs))
+
+        // Close cancel-before-bind race: if user already cancelled this incoming card or tapped Cancel All
+        // while staging or before tempId was bound, abort cleanly without enqueueing or touching Telegram.
+        if (isCancelledNow()) {
+            jobKey?.let {
+                permanentlyCancelledJobKeys.add(it)
+                uploadJobStore.delete(it)
+                runningUploadJobs.remove(it)
+            }
             if (!deleteSourceAfter) {
                 runCatching { CacheFiles.deleteStagedUploadCopy(context, File(filePath)) }
             }
             transferRepository.releaseUpload(tempId)
-            if (onPartProgress == null) {
+            if (incomingId != null && onPartProgress == null) {
                 homeIncomingUploadStore.markCancelled(incomingId)
             }
             reportFinished(null)
@@ -5623,9 +5870,15 @@ class DriveRepository @Inject constructor(
             localPath = if (isSecure) null else filePath, // Track by path if not encrypting
             isBigUpload = UploadLaneScheduler.isBigFile(totalFileSize, isSplit = deleteSourceAfter),
             bypassUploadLane = bypassUploadLane,
+            submittedAtMs = submittedAtMs,
+            selectionOrder = selectionOrder,
             onDropped = {
-                // Taken out of the queue before it ran (cancel): remove placeholder & drop journal/temp copy immediately.
-                jobKey?.let { uploadJobStore.delete(it); runningUploadJobs.remove(it) }
+                // Taken out of the queue before it ran (cancel): permanently drop journal & temp copy immediately.
+                jobKey?.let {
+                    permanentlyCancelledJobKeys.add(it)
+                    uploadJobStore.delete(it)
+                    runningUploadJobs.remove(it)
+                }
                 if (!deleteSourceAfter) {
                     runCatching { CacheFiles.deleteStagedUploadCopy(context, File(filePath)) }
                 }
@@ -5646,7 +5899,7 @@ class DriveRepository @Inject constructor(
             var tempStageFile: java.io.File? = null
             var tempThumbFile: java.io.File? = null
             fun checkCancel() {
-                if (cancelSignal.isCompleted || (incomingId != null && incomingId in cancelledIncomingIds)) {
+                if (isCancelledNow()) {
                     throw UploadCancelled()
                 }
             }
@@ -5772,7 +6025,7 @@ class DriveRepository @Inject constructor(
             /** Sends the message once and waits for its end (sent, failed, stalled or cancelled). */
             suspend fun sendOnce(): Pair<String, SendOutcome> {
                 telegramSendGate.awaitGlobalFloodGateOnly(uploadSlot) {
-                    cancelSignal.isCompleted || activeSlot() != uploadSlot
+                    isCancelledNow() || activeSlot() != uploadSlot
                 }
                 checkCancel()
                 val sendAck = kotlinx.coroutines.CompletableDeferred<Pair<String, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>?>>()
@@ -5783,7 +6036,6 @@ class DriveRepository @Inject constructor(
                     if (sendAck.isCompleted) return@sendToSlot
                     if (result is TdApi.Message) {
                         temporaryMessageId = result.id
-                        onMessageSent(result.id)
                         val content = result.content
                         val file = when (content) {
                             is TdApi.MessageDocument -> content.document.document
@@ -5793,6 +6045,17 @@ class DriveRepository @Inject constructor(
                             else -> null
                         }
                         sentFileId = file?.id ?: 0
+                        // Guard SendMessage callback against cancel race: if cancelled while TDLib was
+                        // preparing the message, delete & abort immediately without touching manifest/DB.
+                        if (isCancelledNow()) {
+                            if (sentFileId != 0) {
+                                telegramClient.sendToSlot(uploadSlot, TdApi.CancelPreliminaryUploadFile(sentFileId))
+                            }
+                            telegramClient.sendToSlot(uploadSlot, TdApi.DeleteMessages(targetChatId, longArrayOf(result.id), true))
+                            sendAck.complete(Pair(tempId, null))
+                            return@sendToSlot
+                        }
+                        onMessageSent(result.id)
                         transferRepository.registerActiveSend(tempId, TransferRepository.ActiveSend(targetChatId, result.id, sentFileId, uploadSlot))
 
                         if (resolvedVfId != "0") {
@@ -5865,10 +6128,28 @@ class DriveRepository @Inject constructor(
                 }
 
                 // No answer at all (Telegram not running for this account): the file fails visibly
-                // instead of holding up every file queued after it.
-                val ack = kotlinx.coroutines.withTimeoutOrNull(SEND_ANSWER_TIMEOUT_MS) { sendAck.await() }
-                    ?: Pair(tempId, null).also { sendAck.complete(it) }
+                // instead of holding up every file queued after it; cancel wakes immediately.
+                @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                val ack = kotlinx.coroutines.withTimeoutOrNull(SEND_ANSWER_TIMEOUT_MS) {
+                    kotlinx.coroutines.selects.select<Pair<String, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>?>> {
+                        sendAck.onAwait { it }
+                        cancelSignal.onAwait { Pair(tempId, null) }
+                    }
+                } ?: Pair(tempId, null).also { sendAck.complete(it) }
                 val (activeUniqueId, messageSendDeferred) = ack
+                if (isCancelledNow()) {
+                    if (sentFileId != 0) {
+                        telegramClient.sendToSlot(uploadSlot, TdApi.CancelPreliminaryUploadFile(sentFileId))
+                    }
+                    if (temporaryMessageId != 0L) {
+                        runCatching { sendTdSuspend(TdApi.DeleteMessages(targetChatId, longArrayOf(temporaryMessageId), true)) }
+                        pendingMessageSends.remove(SendKey(uploadSlot, targetChatId, temporaryMessageId))
+                        pendingSendMetaMap.remove(SendKey(uploadSlot, targetChatId, temporaryMessageId))
+                        runCatching { driveDao.deleteItemCompletely(temporaryMessageId, targetChatId) }
+                    }
+                    transferRepository.clearActiveSend(tempId)
+                    return activeUniqueId to SendOutcome.Cancelled
+                }
                 if (messageSendDeferred == null) {
                     sendError?.let { err ->
                         com.awd.teledrive.core.TdErrors.retryAfterSec(err.code, err.message)?.let { retrySec ->
@@ -6007,6 +6288,10 @@ class DriveRepository @Inject constructor(
                 failReason = e.message?.takeIf { it.isNotBlank() } ?: "Upload failed"
             } finally {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    if (isCancelledNow()) {
+                        cancelled = true
+                        jobKey?.let { permanentlyCancelledJobKeys.add(it) }
+                    }
                     if (cancelled) {
                         transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.CANCELLED)
                     } else if (finishedMessageId == null) {
@@ -6089,7 +6374,7 @@ class DriveRepository @Inject constructor(
             }
         }
         // Secondary guard if user cancelled while enqueueTransfer was executing.
-        if (incomingId != null && incomingId in cancelledIncomingIds) {
+        if (isCancelledNow()) {
             transferRepository.cancelTransfer(tempId)
         }
     }
@@ -6141,7 +6426,16 @@ class DriveRepository @Inject constructor(
         var slowNotified = false
         try {
             while (true) {
-                kotlinx.coroutines.withTimeoutOrNull(2_000L) { deferred.await() }
+                if (cancel?.isCompleted == true) return SendOutcome.Cancelled
+                @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                kotlinx.coroutines.selects.select<Unit> {
+                    deferred.onAwait { }
+                    if (cancel != null) {
+                        cancel.onAwait { }
+                    }
+                    onTimeout(2_000L) { }
+                }
+                if (cancel?.isCompleted == true) return SendOutcome.Cancelled
                 if (deferred.isCompleted) return ended(deferred.await())
                 if (temporaryId != 0L) {
                     completedMessageSends.remove(SendKey(slot, chatId, temporaryId))?.let {
@@ -6230,10 +6524,18 @@ class DriveRepository @Inject constructor(
                             check.message.orEmpty().contains("MESSAGE_ID_INVALID", ignoreCase = true)
                         if (!isNotFound) continue
                         // D-02: A 404 on a temporary message ID frequently means TDLib just replaced
-                        // it with the final server ID and UpdateMessageSendSucceeded is in-flight.
-                        // Wait a bounded grace window (12s) and check completed sends before declaring failure
-                        // so we never trigger duplicate upload/retry storms on already-committed messages.
-                        kotlinx.coroutines.withTimeoutOrNull(12_000L) { deferred.await() }
+                        // it with the final server ID (or the user cancelled & deleted the temp message).
+                        // Wake immediately on cancel so cancel never waits 12s or emits a spurious 404 Failed row.
+                        if (cancel?.isCompleted == true) return SendOutcome.Cancelled
+                        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                        kotlinx.coroutines.selects.select<Unit> {
+                            deferred.onAwait { }
+                            if (cancel != null) {
+                                cancel.onAwait { }
+                            }
+                            onTimeout(12_000L) { }
+                        }
+                        if (cancel?.isCompleted == true) return SendOutcome.Cancelled
                         if (deferred.isCompleted) return ended(deferred.await())
                         val sendKey = SendKey(slot, chatId, temporaryId)
                         completedMessageSends.remove(sendKey)?.let {
@@ -6648,7 +6950,7 @@ class DriveRepository @Inject constructor(
         val headFile = tdFileOf(head)
         val roughTotal = (split?.let { currentManifest.splitFileMasters[it.groupId]?.totalSize?.takeIf { s -> s > 0L } })
             ?: ((headFile?.let { if (it.expectedSize > 0L) it.expectedSize else it.size } ?: 0L) * (split?.totalParts ?: 1))
-        val cancelSignal = transferRepository.cancelSignal(key)
+        val cancelSignal = transferRepository.freshCancelSignal(key)
         transferRepository.enqueueTransfer(
             fileId = 0,
             remoteUniqueId = key,
@@ -7429,7 +7731,8 @@ class DriveRepository @Inject constructor(
         encrypt: Boolean,
         sendAsDirectMedia: Boolean,
         originalTimestampMillis: Long,
-        caption: String
+        caption: String,
+        selectionOrder: Long = 0L
     ): UploadJob? = try {
         val key = "j" + System.nanoTime()
         val dir = uploadJobStore.jobDir(key)
@@ -7458,7 +7761,8 @@ class DriveRepository @Inject constructor(
                 size = it.length(),
                 sourcePath = it.absolutePath,
                 caption = caption,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                selectionOrder = selectionOrder
             ).also { job -> uploadJobStore.save(job) }
         }
     } catch (e: Exception) {
@@ -7470,8 +7774,16 @@ class DriveRepository @Inject constructor(
         job: UploadJob,
         onFinished: ((Long?) -> Unit)? = null,
         incomingId: String? = null,
-        stagedFromUri: Boolean = false
+        stagedFromUri: Boolean = false,
+        submittedAtMs: Long = 0L
     ) {
+        if (job.key in permanentlyCancelledJobKeys) {
+            runCatching { uploadJobStore.delete(job.key) }
+            runningUploadJobs.remove(job.key)
+            incomingId?.let { homeIncomingUploadStore.markCancelled(it) }
+            runCatching { onFinished?.invoke(null) }
+            return
+        }
         runningUploadJobs.add(job.key)
         if (!File(job.sourcePath).isFile) {
             uploadJobStore.delete(job.key)
@@ -7497,7 +7809,9 @@ class DriveRepository @Inject constructor(
             onUploadFinished = onFinished,
             jobKey = job.key,
             incomingId = incomingId,
-            stagedFromUri = stagedFromUri
+            stagedFromUri = stagedFromUri,
+            submittedAtMs = submittedAtMs,
+            selectionOrder = job.selectionOrder
         )
     }
 
@@ -7533,6 +7847,10 @@ class DriveRepository @Inject constructor(
                 val jobs = runCatching { uploadJobStore.loadAll() }.getOrDefault(emptyList())
                     .filter { it.slot == slot && it.key !in runningUploadJobs }
                 for (job in jobs) {
+                    if (job.key in permanentlyCancelledJobKeys) {
+                        runCatching { uploadJobStore.delete(job.key) }
+                        continue
+                    }
                     try {
                         resumeUploadJob(job)
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -7547,9 +7865,19 @@ class DriveRepository @Inject constructor(
     }
 
     private suspend fun resumeUploadJob(job: UploadJob) {
+        if (job.key in permanentlyCancelledJobKeys) {
+            runCatching { uploadJobStore.delete(job.key) }
+            return
+        }
         runningUploadJobs.add(job.key)
         val incomingId = seedIncomingPlaceholderForUploadJob(job)
         val copies = findUploadCopies(job)
+        if (job.key in permanentlyCancelledJobKeys || incomingId in cancelledIncomingIds) {
+            runCatching { uploadJobStore.delete(job.key) }
+            runningUploadJobs.remove(job.key)
+            homeIncomingUploadStore.remove(incomingId)
+            return
+        }
         if (copies == null) {
             runningUploadJobs.remove(job.key) // Telegram did not answer: try again on the next trigger
             return
@@ -7587,7 +7915,10 @@ class DriveRepository @Inject constructor(
                     val fileId = (withTimeoutOrNull(20_000L) { sendForAccount(job.slot, TdApi.GetMessage(job.chatId, action.messageId)) } as? TdApi.Message)
                         ?.let { m -> (m.content as? TdApi.MessageDocument)?.document?.document?.id ?: (m.content as? TdApi.MessageVideo)?.video?.video?.id } ?: 0
                     transferRepository.registerActiveSend(rowKey, TransferRepository.ActiveSend(job.chatId, action.messageId, fileId, job.slot))
-                    val signal = transferRepository.cancelSignal(rowKey)
+                    val signal = transferRepository.freshCancelSignal(rowKey)
+                    if (job.key in permanentlyCancelledJobKeys || incomingId in cancelledIncomingIds) {
+                        signal.complete(Unit)
+                    }
                     when (val outcome = awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal, slot = job.slot)) {
                         is SendOutcome.Sent -> {
                             transferRepository.updateTransferManual(rowKey, 1f, TransferRepository.Status.COMPLETED)
@@ -7596,16 +7927,23 @@ class DriveRepository @Inject constructor(
                             runningUploadJobs.remove(job.key)
                         }
                         is SendOutcome.Cancelled -> {
+                            permanentlyCancelledJobKeys.add(job.key)
                             deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
+                            transferRepository.updateTransferManual(rowKey, 0f, TransferRepository.Status.CANCELLED)
                             homeIncomingUploadStore.markCancelled(incomingId)
                             uploadJobStore.delete(job.key)
                             runningUploadJobs.remove(job.key)
                         }
                         else -> {
-                            // Failed or stuck: remove that copy and send the file again.
+                            // Failed or stuck: remove that copy and send the file again (unless cancelled).
                             deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
                             transferRepository.removeTransfer(rowKey)
-                            startJobUpload(job, incomingId = incomingId)
+                            if (job.key !in permanentlyCancelledJobKeys && incomingId !in cancelledIncomingIds) {
+                                startJobUpload(job, incomingId = incomingId)
+                            } else {
+                                uploadJobStore.delete(job.key)
+                                runningUploadJobs.remove(job.key)
+                            }
                         }
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {

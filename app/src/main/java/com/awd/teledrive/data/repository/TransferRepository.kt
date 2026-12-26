@@ -85,7 +85,19 @@ class TransferRepository @Inject constructor(
     /** Owning account slot per preview key and transfer key so per-DB fileIds never mix across accounts (A1). */
     private val previewSlots = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val transferSlots = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val transferStartTimes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val transferSelectionOrders = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val recordedUploadDiagKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val dbMutex = Mutex()
+
+    fun selectionOrderFor(key: String): Long {
+        transferSelectionOrders[key]?.let { return it }
+        val chain = synchronized(queueLock) { idChainLocked(key) }
+        for (k in chain) {
+            transferSelectionOrders[k]?.let { return it }
+        }
+        return Long.MAX_VALUE
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -799,6 +811,8 @@ class TransferRepository @Inject constructor(
                 idMigrationMap[oldId] = newUniqueId
                 sessionMigrationAliases[oldId] = newUniqueId
                 transferSlots[oldId]?.let { transferSlots[newUniqueId] = it }
+                transferStartTimes[oldId]?.let { transferStartTimes[newUniqueId] = it }
+                transferSelectionOrders[oldId]?.let { transferSelectionOrders[newUniqueId] = it }
                 uploadProgressListeners[oldId]?.let { uploadProgressListeners[newUniqueId] = it }
                 uploadScheduler.rename(oldId, newUniqueId)
                 pendingUploads.remove(oldId)?.let { pendingUploads[newUniqueId] = it.copy(remoteUniqueId = newUniqueId) }
@@ -1187,9 +1201,12 @@ class TransferRepository @Inject constructor(
         isBigUpload: Boolean = UploadLaneScheduler.isBigFile(totalSize),
         bypassUploadLane: Boolean = false,
         slot: String? = null,
+        submittedAtMs: Long = 0L,
+        selectionOrder: Long = 0L,
         block: suspend () -> Unit
     ) {
         val enqueuedAt = System.currentTimeMillis()
+        val effectiveSubmittedAt = if (submittedAtMs > 0L) minOf(submittedAtMs, enqueuedAt) else enqueuedAt
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val key = if (remoteUniqueId.isNotEmpty()) remoteUniqueId else "temp_${System.currentTimeMillis()}_$fileId"
             val ownerSlot = slot?.takeIf { it.isNotBlank() }
@@ -1198,7 +1215,10 @@ class TransferRepository @Inject constructor(
             if (!isDownload && bypassUploadLane) {
                 dbMutex.withLock {
                     val alreadyCancelled = synchronized(queueLock) {
-                        cancelAllAt >= enqueuedAt || key in cancelledKeys
+                        cancelAllAt >= effectiveSubmittedAt ||
+                            cancelAllUploadsAt >= effectiveSubmittedAt ||
+                            key in cancelledKeys ||
+                            cancelSignals[key]?.isCompleted == true
                     }
                     if (alreadyCancelled) {
                         runCatching { onDropped?.invoke() }
@@ -1206,8 +1226,13 @@ class TransferRepository @Inject constructor(
                     }
                     synchronized(queueLock) {
                         cancelledKeys.remove(key)
-                        cancelSignals.remove(key)
+                        // Preserve any live uncompleted cancelSignal already acquired by the caller.
+                        if (cancelSignals[key]?.isCompleted == true) {
+                            cancelSignals.remove(key)
+                        }
                         transferSlots[key] = ownerSlot
+                        transferStartTimes[key] = enqueuedAt
+                        if (selectionOrder > 0L) transferSelectionOrders[key] = selectionOrder
                     }
                     val entity = TransferEntity(
                         remoteUniqueId = key,
@@ -1229,10 +1254,11 @@ class TransferRepository @Inject constructor(
 
             dbMutex.withLock {
                 val isStartingNewBatch = synchronized(queueLock) {
-                    if (cancelAllAt >= enqueuedAt ||
-                        (isDownload && cancelAllDownloadsAt >= enqueuedAt) ||
-                        (!isDownload && cancelAllUploadsAt >= enqueuedAt) ||
-                        key in cancelledKeys
+                    if (cancelAllAt >= effectiveSubmittedAt ||
+                        (isDownload && cancelAllDownloadsAt >= effectiveSubmittedAt) ||
+                        (!isDownload && cancelAllUploadsAt >= effectiveSubmittedAt) ||
+                        key in cancelledKeys ||
+                        cancelSignals[key]?.isCompleted == true
                     ) {
                         runCatching { onDropped?.invoke() }
                         return@launch
@@ -1246,10 +1272,16 @@ class TransferRepository @Inject constructor(
                         runCatching { onDropped?.invoke() }
                         return@launch
                     }
-                    // Clear previous cancel poison only after confirming this is a new transfer, not a duplicate enqueue (A6.1).
+                    // Preserve any live uncompleted cancelSignal already acquired by the caller
+                    // (e.g. uploadSinglePart / enqueueSpecialDownload) so cancelTransfer/cancelAllUploads
+                    // completes the exact Deferred being awaited (T-UPLOAD-01 Fault 1 fix).
                     cancelledKeys.remove(key)
-                    cancelSignals.remove(key)
+                    if (cancelSignals[key]?.isCompleted == true) {
+                        cancelSignals.remove(key)
+                    }
                     transferSlots[key] = ownerSlot
+                    transferStartTimes[key] = enqueuedAt
+                    if (selectionOrder > 0L) transferSelectionOrders[key] = selectionOrder
                     uploadScheduler.isIdle() && activeDownloadId == null && downloadQueue.isEmpty()
                 }
                 if (isStartingNewBatch) {
@@ -1472,7 +1504,12 @@ class TransferRepository @Inject constructor(
                         ?: inMemoryTransfers[remoteUniqueId]
                         ?: transferDao.getTransferByUniqueId(resolvedId)
                         ?: transferDao.getTransferByUniqueId(remoteUniqueId)
+                    // Never overwrite a permanent user CANCELLED transfer with a late FAILED / progress update.
+                    if (entity != null && entity.status == Status.CANCELLED && status != Status.CANCELLED) {
+                        return@withLock
+                    }
                     val actualId = entity?.remoteUniqueId ?: resolvedId
+                    val wasAlreadyTerminal = entity != null && isTerminalStatus(entity.status)
                     val totalSize = entity?.totalSize ?: 0L
                     val clampedProgress = when {
                         status == Status.COMPLETED -> 1.0f
@@ -1503,6 +1540,7 @@ class TransferRepository @Inject constructor(
                     }
 
                     if (isTerminal) {
+                        val shouldRecordUploadDiag = entity != null && !entity.isDownload && !wasAlreadyTerminal
                         synchronized(queueLock) {
                             completionDeferreds[actualId]?.complete(Unit)
                             completionDeferreds[resolvedId]?.complete(Unit)
@@ -1516,6 +1554,20 @@ class TransferRepository @Inject constructor(
                                 processUploadQueueLocked()
                             }
                             ended.forEach { uploadProgressListeners.remove(it) }
+                        }
+                        if (shouldRecordUploadDiag) {
+                            val startMs = transferStartTimes.remove(actualId)
+                                ?: transferStartTimes.remove(resolvedId)
+                                ?: transferStartTimes.remove(remoteUniqueId)
+                                ?: System.currentTimeMillis()
+                            recordUploadOperationDiag(
+                                diagKey = actualId,
+                                status = status,
+                                startWallMs = startMs,
+                                bytesDone = if (status == Status.COMPLETED) totalSize else calculatedSize,
+                                totalBytes = totalSize,
+                                cancelStage = if (status == Status.CANCELLED) "transfer_active" else null
+                            )
                         }
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1549,10 +1601,78 @@ class TransferRepository @Inject constructor(
     fun cancelSignal(key: String): CompletableDeferred<Unit> =
         cancelSignals.getOrPut(key) { CompletableDeferred() }.also { if (key in cancelledKeys) it.complete(Unit) }
 
+    /** Creates a brand-new uncompleted cancel signal for a fresh user-initiated transfer attempt. */
+    fun freshCancelSignal(key: String): CompletableDeferred<Unit> {
+        cancelledKeys.remove(key)
+        val fresh = CompletableDeferred<Unit>()
+        cancelSignals[key] = fresh
+        return fresh
+    }
+
+    /** Records a Home upload outcome (`type=upload`) into Diagnostics Black Box once per unique key. */
+    fun recordUploadOperationDiag(
+        diagKey: String,
+        status: String,
+        startWallMs: Long = System.currentTimeMillis(),
+        itemCount: Int = 1,
+        bytesDone: Long = 0L,
+        totalBytes: Long = 0L,
+        cancelStage: String? = null,
+        errorReason: String? = null
+    ) {
+        if (!recordedUploadDiagKeys.add(diagKey)) return
+        if (recordedUploadDiagKeys.size > 4096) {
+            recordedUploadDiagKeys.clear()
+            recordedUploadDiagKeys.add(diagKey)
+        }
+        runCatching {
+            val outcome = when {
+                status == Status.COMPLETED -> com.awd.teledrive.core.diagnostics.OpOutcome.OK
+                status == Status.CANCELLED -> com.awd.teledrive.core.diagnostics.OpOutcome.CANCEL
+                else -> com.awd.teledrive.core.diagnostics.OpOutcome.FAIL
+            }
+            val nowMs = System.currentTimeMillis()
+            val durMs = (nowMs - startWallMs).coerceAtLeast(0L)
+            val (heapUsed, heapMax) = com.awd.teledrive.core.diagnostics.OperationTracker.heapMbPair()
+            val waitingCount = synchronized(queueLock) { uploadScheduler.queuedCount() }
+            val safeFailStage = if (outcome == com.awd.teledrive.core.diagnostics.OpOutcome.FAIL) {
+                errorReason?.take(48).orEmpty()
+            } else ""
+            com.awd.teledrive.core.CrashLog.recordOperation(
+                com.awd.teledrive.core.diagnostics.OperationSummary(
+                    opId = com.awd.teledrive.core.diagnostics.OperationTracker.nextOpId(com.awd.teledrive.core.diagnostics.OpType.UPLOAD),
+                    type = com.awd.teledrive.core.diagnostics.OpType.UPLOAD,
+                    slotLabel = com.awd.teledrive.core.CrashLog.anonymizeSlot(accountDatabaseManager.activeSlotId.value),
+                    startWallMs = startWallMs,
+                    endWallMs = nowMs,
+                    durationMs = durMs,
+                    outcome = outcome,
+                    sourceKind = com.awd.teledrive.core.diagnostics.LocationKind.PHONE,
+                    destKind = com.awd.teledrive.core.diagnostics.LocationKind.FOLDER,
+                    itemCount = itemCount.coerceAtLeast(1),
+                    successCount = if (outcome == com.awd.teledrive.core.diagnostics.OpOutcome.OK) itemCount.coerceAtLeast(1) else 0,
+                    failCount = if (outcome == com.awd.teledrive.core.diagnostics.OpOutcome.FAIL) itemCount.coerceAtLeast(1) else 0,
+                    totalBytes = totalBytes.coerceAtLeast(0L),
+                    confirmedBytes = if (outcome == com.awd.teledrive.core.diagnostics.OpOutcome.OK) maxOf(bytesDone, totalBytes) else bytesDone.coerceAtLeast(0L),
+                    queueWaitingAtStart = waitingCount,
+                    failStage = safeFailStage,
+                    cancelStage = cancelStage.orEmpty(),
+                    netAtStart = com.awd.teledrive.core.CrashLog.currentNetTransport(),
+                    meteredAtStart = com.awd.teledrive.core.CrashLog.currentNetMetered(),
+                    tdConnAtStart = com.awd.teledrive.core.CrashLog.currentTdConnection(),
+                    tdAuthAtStart = com.awd.teledrive.core.CrashLog.currentTdAuth(),
+                    heapUsedMb = heapUsed,
+                    heapMaxMb = heapMax
+                )
+            )
+        }
+    }
+
     fun releaseUpload(key: String) {
         cancelSignals.remove(key)
         activeSends.remove(key)
         activeDownloads.remove(key)
+        transferStartTimes.remove(key)
     }
 
     fun registerActiveSend(key: String, send: ActiveSend) {
@@ -1662,16 +1782,15 @@ class TransferRepository @Inject constructor(
                         completionDeferreds[k]?.complete(Unit)
                         if (removedPending == null) removedPending = downloadQueue.remove(k)
                         if (removedPending == null) {
-                            if (k in activeLaneHolders) {
-                                // A3: Active withUploadLane holder (e.g. split_lane_<group>) must keep its
-                                // scheduler slot until withUploadLane's NonCancellable finally releases it once.
+                            if (k in activeLaneHolders || uploadScheduler.isActive(k)) {
+                                // T-UPLOAD-01 Fault 5: Keep active scheduler lane held until launchTransferTask
+                                // or withUploadLane's NonCancellable finally releases it after TDLib stops,
+                                // preventing >3 concurrent sends while the cancelled upload unwinds.
                             } else {
                                 val cancelResult = uploadScheduler.cancel(k)
                                 if (cancelResult == UploadLaneScheduler.CancelResult.REMOVED_FROM_QUEUE) {
                                     removedPending = pendingUploads.remove(k)
                                     removedWaiter = laneWaiters.remove(k)
-                                } else if (cancelResult == UploadLaneScheduler.CancelResult.WAS_ACTIVE) {
-                                    processUploadQueueLocked()
                                 }
                             }
                         }
@@ -1685,6 +1804,14 @@ class TransferRepository @Inject constructor(
                     targetIds.forEach { k ->
                         transferDao.updateProgress(k, 0f, Status.CANCELLED, 0L)
                         removeTransferFromMemory(k)
+                    }
+                    if (removedPending?.isDownload == false) {
+                        recordUploadOperationDiag(
+                            diagKey = uniqueId,
+                            status = Status.CANCELLED,
+                            startWallMs = transferStartTimes.remove(uniqueId) ?: System.currentTimeMillis(),
+                            cancelStage = "queued"
+                        )
                     }
                     return@withLock
                 }
@@ -1700,6 +1827,16 @@ class TransferRepository @Inject constructor(
                     }
                 }
                 transferDao.updateProgress(entity.remoteUniqueId, entity.progress, Status.CANCELLED, entity.downloadedSize)
+                if (!entity.isDownload) {
+                    recordUploadOperationDiag(
+                        diagKey = entity.remoteUniqueId,
+                        status = Status.CANCELLED,
+                        startWallMs = transferStartTimes.remove(entity.remoteUniqueId) ?: System.currentTimeMillis(),
+                        bytesDone = entity.downloadedSize,
+                        totalBytes = entity.totalSize,
+                        cancelStage = "uploading"
+                    )
+                }
                 removeTransferFromMemory(entity.remoteUniqueId)
                 targetIds.forEach {
                     transferSlots.remove(it)
@@ -1712,9 +1849,6 @@ class TransferRepository @Inject constructor(
                 if (activeDownloadId in chain) {
                     activeDownloadId = null
                     processDownloadQueueLocked()
-                }
-                if (chain.any { it !in activeLaneHolders && uploadScheduler.markFinished(it) }) {
-                    processUploadQueueLocked()
                 }
             }
         }
@@ -1749,11 +1883,7 @@ class TransferRepository @Inject constructor(
             dbMutex.withLock {
                 try {
                     val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
-                    val activeItems = transfers.value.values.filter {
-                        it.status == Status.DOWNLOADING ||
-                            it.status == Status.UPLOADING ||
-                            it.status == Status.QUEUED
-                    }
+                    val activeItems = transfers.value.values.filter { !isTerminalStatus(it.status) }
                     activeItems.forEach { item ->
                         if (item.fileId != 0) {
                             val targetSlot = transferSlots[item.remoteUniqueId] ?: activeSlot
@@ -1775,20 +1905,16 @@ class TransferRepository @Inject constructor(
     }
 
     /**
-     * Cancels all active, queued, preparing, and split uploads without touching any running downloads
-     * or background Move/Copy jobs.
+     * Cancels all active, queued, preparing, waiting, encrypting, flood-wait, and split uploads
+     * without touching any running downloads or background Move/Copy jobs.
      */
     fun cancelAllUploads() {
         cancelAllUploadsAt = System.currentTimeMillis()
         _cancelAllUploadsEvents.tryEmit(Unit)
 
+        // T-UPLOAD-01 Fault 4 fix: include ALL non-terminal upload statuses (Waiting, Encrypting, Flood wait, Resuming, Splitting, Queued, Uploading).
         val activeUploadKeysSnapshot = transfers.value.values
-            .filter {
-                !it.isDownload && (
-                    it.status == Status.UPLOADING ||
-                        it.status == Status.QUEUED
-                    )
-            }
+            .filter { !it.isDownload && !isTerminalStatus(it.status) }
             .map { it.remoteUniqueId }
 
         val (dropped, waiters, sendsToStop) = synchronized(queueLock) {
@@ -1800,6 +1926,7 @@ class TransferRepository @Inject constructor(
                 addAll(laneWaiters.keys)
                 addAll(activeLaneHolders)
                 addAll(activeSends.keys)
+                addAll(uploadScheduler.activeKeys())
                 addAll(uploadScheduler.clear())
             }
             // Include any migrated aliases pointing to these upload keys
@@ -1832,12 +1959,7 @@ class TransferRepository @Inject constructor(
             dbMutex.withLock {
                 try {
                     val activeSlot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
-                    val activeUploads = transfers.value.values.filter {
-                        !it.isDownload && (
-                            it.status == Status.UPLOADING ||
-                                it.status == Status.QUEUED
-                            )
-                    }
+                    val activeUploads = transfers.value.values.filter { !it.isDownload && !isTerminalStatus(it.status) }
                     activeUploads.forEach { item ->
                         if (item.fileId != 0) {
                             val targetSlot = transferSlots[item.remoteUniqueId] ?: activeSlot
@@ -1847,6 +1969,14 @@ class TransferRepository @Inject constructor(
                             )
                         }
                         transferDao.updateProgress(item.remoteUniqueId, item.progress, Status.CANCELLED, item.downloadedSize)
+                        recordUploadOperationDiag(
+                            diagKey = item.remoteUniqueId,
+                            status = Status.CANCELLED,
+                            startWallMs = transferStartTimes.remove(item.remoteUniqueId) ?: System.currentTimeMillis(),
+                            bytesDone = item.downloadedSize,
+                            totalBytes = item.totalSize,
+                            cancelStage = "cancel_all"
+                        )
                         transferSlots.remove(item.remoteUniqueId)
                         removeTransferFromMemory(item.remoteUniqueId)
                     }

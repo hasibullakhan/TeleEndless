@@ -624,6 +624,7 @@ class HomeViewModel @Inject constructor(
 
     fun cancelAllUploads() {
         transferRepository.cancelAllUploads()
+        driveRepository.cancelAllHomeUploads()
     }
 
     fun cancelAllDownloads() {

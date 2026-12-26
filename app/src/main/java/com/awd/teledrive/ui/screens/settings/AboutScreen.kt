@@ -64,16 +64,20 @@ fun AboutScreen(
         val currentVersionChangelog = remember(viewModel.versionName, viewModel.versionCode) {
             buildString {
                 append("Version ${viewModel.versionName} (Build ${viewModel.versionCode}) — Latest Release\n")
-                append("• Instant First-Frame Folder Counts & Sizes: Persistent per-slot folder stats cache + live nested folder reconciliation eliminates the 0 files / 0 B flash on app open\n")
-                append("• Account-Safe Flood Pacing for Copy, Move & Uploads: Shared persistent Telegram send gate with dual token buckets, latency brake, automatic cool-downs, and full flood-wait persistence across restarts\n")
-                append("• Accurate Progress Truth & Smooth Sequential Counts: Copy/Move percentage by file count, Upload/Download percentage by size (MB/GB), and smooth 1-2-3 live item counts\n")
-                append("• Stable-Only In-App Updates: Automatic startup checks and Settings update checks strictly offer verified stable releases only (betas stay GitHub-only)\n")
-                append("• Crash-Proof Delete Engine & Diagnostics Black Box: Faster, safer Trash/Delete/Restore with privacy-first diagnostics exports\n")
-                append("• Instant Saved↔Saved Local Move, 30-Day Recycle Bin, Offline Vault & Lossless Split Uploads")
+                append("• Instant Home Uploads (Zero Waiting Stall): Flat staging with provider timeouts starts 1 or 21+ files immediately without wedging at Waiting 0/N, while preserving exact selection order and file metadata\n")
+                append("• Immediate & Permanent Cancel: Individual Cancel and Cancel All now stop Waiting, Preparing, Encrypting, Flood-Wait, and active uploads instantly and permanently—cancelled files never auto-resume on reconnect or relaunch\n")
+                append("• Background Continuity & Safe Auto-Resume: Uncancelled uploads continue smoothly in the background and resume remaining files after network loss or app restart without duplicating finished files\n")
+                append("• Transfers Shows Waiting Uploads + Upload Diagnostics: Pre-enqueue Waiting/Preparing uploads now appear in Transfers (individually cancellable + Cancel All) and record full upload telemetry in exported diagnostics\n")
+                append("• Built on 3.18.0: Instant First-Frame Folder Counts & Sizes, Account-Safe Flood Pacing, Progress Truth, and Stable-Only In-App Updates")
             }
         }
         val historicalChangelogs = remember {
             listOf(
+                "Version 3.18.0\n" +
+                    "• Instant First-Frame Folder Counts & Sizes: Persistent per-slot folder stats cache + live nested folder reconciliation eliminates the 0 files / 0 B flash on app open\n" +
+                    "• Account-Safe Flood Pacing for Copy, Move & Uploads: Shared persistent Telegram send gate with dual token buckets, latency brake, automatic cool-downs, and full flood-wait persistence across restarts\n" +
+                    "• Accurate Progress Truth & Smooth Sequential Counts: Copy/Move percentage by file count, Upload/Download percentage by size (MB/GB), and smooth 1-2-3 live item counts\n" +
+                    "• Stable-Only In-App Updates: Automatic startup checks and Settings update checks strictly offer verified stable releases only (betas stay GitHub-only)",
                 "Version 3.17.10\n" +
                     "• 30-Day Recycle Bin (Trash): Soft-delete files & folders with instant 1-tap Restore to original folder or Delete Forever\n" +
                     "• Available Offline Vault: Save single or batch files for permanent offline viewing without internet (protected from cache clearing)\n" +

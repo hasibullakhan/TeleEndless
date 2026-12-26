@@ -93,7 +93,9 @@ data class HomeIncomingUpload(
     val retryUri: String? = null,
     val retryFilePath: String? = null,
     val stagedFromUri: Boolean = false,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /** Monotonic user selection sequence preserving exact picker selection order across staging, queue, and Transfers. */
+    val selectionOrder: Long = 0L
 ) {
     val isActive: Boolean
         get() = phase == HomeIncomingPhase.WAITING ||
@@ -236,6 +238,62 @@ object IncomingUploadMatcher {
         val total = totalParts.coerceAtLeast(1)
         val combined = (doneParts.coerceAtLeast(0).toFloat() + currentPartProgress.coerceIn(0f, 1f)) / total.toFloat()
         return (combined * 0.99f).coerceIn(0f, 0.99f)
+    }
+
+    /** Prefix for pre-enqueue Home incoming upload entries projected into TransfersScreen. */
+    const val INCOMING_TRANSFER_KEY_PREFIX = "incoming:"
+
+    fun incomingTransferKey(incomingId: String): String = "$INCOMING_TRANSFER_KEY_PREFIX$incomingId"
+
+    fun parseIncomingTransferKey(key: String): String? =
+        if (key.startsWith(INCOMING_TRANSFER_KEY_PREFIX)) key.removePrefix(INCOMING_TRANSFER_KEY_PREFIX) else null
+
+    /**
+     * Resolves [key] across TDLib remoteUniqueId migration aliases (cycle-safe, max 16 hops).
+     */
+    fun resolveAlias(key: String, aliases: Map<String, String>): String {
+        var cur = key
+        var hops = 0
+        while (hops < 16) {
+            val next = aliases[cur] ?: break
+            if (next == cur) break
+            cur = next
+            hops++
+        }
+        return cur
+    }
+
+    /**
+     * Returns active pre-enqueue Home uploads for [activeSlot] that do NOT yet have a backing
+     * [com.awd.teledrive.data.model.TransferInfo] row (deduplicated through [aliases]), ordered
+     * strictly by user selection order.
+     */
+    fun unboundActiveForTransfers(
+        incoming: List<HomeIncomingUpload>,
+        activeSlot: String,
+        existingTransferKeys: Set<String>,
+        aliases: Map<String, String>
+    ): List<HomeIncomingUpload> {
+        val normSlot = normalizeSlot(activeSlot)
+        val resolvedExisting = HashSet<String>(existingTransferKeys.size)
+        for (k in existingTransferKeys) {
+            resolvedExisting.add(k)
+            resolvedExisting.add(resolveAlias(k, aliases))
+        }
+        return incoming
+            .filter { inc ->
+                normalizeSlot(inc.slot) == normSlot &&
+                    inc.isActive &&
+                    run {
+                        val tk = inc.transferKey
+                        if (tk.isNullOrBlank()) true
+                        else tk !in resolvedExisting && resolveAlias(tk, aliases) !in resolvedExisting
+                    }
+            }
+            .sortedWith(
+                compareBy<HomeIncomingUpload> { if (it.selectionOrder > 0L) it.selectionOrder else Long.MAX_VALUE }
+                    .thenBy { it.createdAt }
+            )
     }
 }
 

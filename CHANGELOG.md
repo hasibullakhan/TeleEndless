@@ -3,6 +3,26 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.1 (2026-12-26)
+
+**STABLE RELEASE (`versionCode = 105`) — Instant Home Uploads, Immediate & Permanent Cancel, Exact Selection Order, and Waiting Visibility in Transfers**
+
+- **Instant Home Upload Start (Zero "Waiting 0/N" Stall):**
+  - Replaced the nested `smallStagingSemaphore` → `smallStagingWindow` staging pipeline (which held staging permits across network uploads and could wedge batches at `Waiting 0/N`) with flat, staging-only bounded semaphores (`uriStagingSemaphore(3)` / `bigStagingSemaphore(1)`) released immediately after local copy completes.
+  - Eliminated unbounded blocking `ContentResolver` IPC before `PREPARING` and stopped URI thumbnail decoders from contending with `ContentResolver` during batch staging (thumbnails now decode from the staged local disk copy). Added explicit provider open/read timeouts (`20s`/`25s`) with cancellable stream teardown so a hung document provider never wedges the queue.
+  - Preserved exact user selection order (`selectionOrder`) end-to-end across staging, upload queue, `Transfers`, and `UploadJobStore` persistence — even when 1 or 21+ files stage in parallel — while preserving every file's exact filename, size, MIME, timestamps, target folder, and encryption/direct-media metadata.
+- **Immediate & Permanent Cancel at Every Phase:**
+  - Fixed the `TransferRepository.enqueueTransfer()` cancel-signal race where `cancelSignals.remove(key)` orphaned the live `CompletableDeferred` awaited by active uploads, causing cancel to stall and emit spurious `404 Message send state uncertain` failures.
+  - Made individual Cancel and Cancel All take effect immediately and permanently across every phase (`Waiting`, `Preparing`, `Encrypting`, `Flood wait`, `Resuming`, `Splitting`, `Queued`, `Uploading`, and staging→enqueue handoff): real coroutine jobs are cancelled, `awaitSendOutcome` wakes instantly via `select`, `SendMessage` callbacks abort before touching manifest/DB, TDLib uploads/temp messages are stopped and deleted, and `UploadJobStore`/`SplitUploadStore` journals + staged cache files are deleted and marked permanently cancelled so cancelled files never resume on reconnect or relaunch. Only reselecting the files uploads them again.
+  - Fixed premature `uploadScheduler` ejection during active cancel so lane release remains race-free and a new batch started immediately after Cancel All begins cleanly with zero wedged permits.
+- **Reliable Auto-Resume & Background Continuation:**
+  - Uncancelled uploads interrupted by network drop or app kill continue automatically on reconnect/relaunch in selection order without duplicating already-sent files.
+  - Kept `TransferService` foreground service held during Home upload staging so backgrounding right after tapping **Upload Now** never kills staging; Copy, Move, and `TelegramSendGate` remain fully intact.
+- **Transfers Visibility & Upload Diagnostics:**
+  - `Transfers` now surfaces pre-enqueue Home uploads (`Waiting`, `Preparing`, `Encrypting`) deduplicated seamlessly once bound to their transfer key (including alias migration), individually cancellable, plus a one-tap **Cancel All** action in the top bar.
+  - Recorded Home upload outcomes and cancels (both queued/active and pre-enqueue staging) into Diagnostics (`OpType.UPLOAD`) so exported diagnostics always capture upload behavior.
+- **Strict Scope Lock:** Preserves the delete engine, Room database schema (`version = 8`), cloud manifest format & markers (`[ENC]`, `[VF:]`, `[OTIME:]`, `[TD_SPLIT|...]`), package name (`com.awd.teledrive`), `[ENC]` hard stop, Vault upload engine, and stable-only update channel untouched.
+
 ## 3.18.0 (2026-12-26)
 
 **STABLE RELEASE (`versionCode = 104`) — Instant First-Frame Folder Counts & Sizes, Stable-Only Updates, Account-Safe Flood Pacing, and Progress Truth**

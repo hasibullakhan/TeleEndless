@@ -30,7 +30,9 @@ data class UploadJob(
     val sentCaption: String? = null,
     /** When the last send started (messages older than this minute are not this job's). */
     val sentAt: Long = 0L,
-    val attempts: Int = 0
+    val attempts: Int = 0,
+    /** Monotonic user selection sequence so resumed batches preserve exact selection order (T-UPLOAD-01). */
+    val selectionOrder: Long = 0L
 )
 
 class UploadJobStore(private val dir: File) {
@@ -70,7 +72,11 @@ class UploadJobStore(private val dir: File) {
 
     fun loadAll(): List<UploadJob> {
         val folders = dir.listFiles { f -> f.isDirectory } ?: return emptyList()
-        return folders.mapNotNull { f -> load(f.name) }.sortedBy { it.createdAt }
+        return folders.mapNotNull { f -> load(f.name) }
+            .sortedWith(
+                compareBy<UploadJob> { if (it.selectionOrder > 0L) it.selectionOrder else Long.MAX_VALUE }
+                    .thenBy { it.createdAt }
+            )
     }
 
     @Synchronized
