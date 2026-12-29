@@ -47,6 +47,7 @@ class TransfersViewModel @Inject constructor(
             val projectedStatus = when (item.phase) {
                 HomeIncomingPhase.PREPARING -> STATUS_PREPARING
                 HomeIncomingPhase.LOCKING -> STATUS_ENCRYPTING
+                HomeIncomingPhase.CONFIRMING -> STATUS_CONFIRMING
                 HomeIncomingPhase.UPLOADING -> TransferRepository.Status.UPLOADING
                 else -> item.statusDetail?.takeIf { it.isNotBlank() } ?: TransferRepository.Status.QUEUED
             }
@@ -161,5 +162,6 @@ class TransfersViewModel @Inject constructor(
     companion object {
         const val STATUS_PREPARING = "Preparing"
         const val STATUS_ENCRYPTING = "Encrypting"
+        const val STATUS_CONFIRMING = "Confirming"
     }
 }

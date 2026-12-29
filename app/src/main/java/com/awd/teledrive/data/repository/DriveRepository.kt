@@ -328,6 +328,12 @@ class DriveRepository @Inject constructor(
     @Volatile
     private var virtualFolderSyncJob: kotlinx.coroutines.Job? = null
     private val liveFileUploadBytes = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, Pair<Long, Long>>() // (slot, fileId) -> (uploaded, total)
+    /** Remote uniqueId (e.g. AgAD...) observed on UpdateFile for active uploads, used to reconcile 404 confirmations (T-UPLOAD-03). */
+    private val liveFileUploadUniqueIds = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, String>()
+    /** Highest confirmed server messageId seen per (slot, chatId), used as monotonic floor during reconcile (T-UPLOAD-03). */
+    private val maxConfirmedMsgIdByChat = java.util.concurrent.ConcurrentHashMap<Pair<String, Long>, Long>()
+    /** Queue timestamp + whether pendingMessageSends had an active waiter for lag diagnostics (T-UPLOAD-03). */
+    private val sendResultQueuedMeta = java.util.concurrent.ConcurrentHashMap<SendKey, Pair<Long, Boolean>>()
     private val liveFileDownloadBytes = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, Pair<Long, Long>>() // (slot, fileId) -> (downloaded, total)
     private val activeSyncUploads = java.util.concurrent.ConcurrentHashMap<String, Pair<SendKey, Int>>()
     private val activeSyncDownloadFileIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
@@ -515,6 +521,12 @@ class DriveRepository @Inject constructor(
                         liveFileUploadBytes.keys.take(liveFileUploadBytes.size - 500).forEach { liveFileUploadBytes.remove(it) }
                     }
                     liveFileUploadBytes[slot to file.id] = file.remote.uploadedSize to totalExpected
+                    if (uniqueId.isNotEmpty()) {
+                        if (liveFileUploadUniqueIds.size > 1000) {
+                            liveFileUploadUniqueIds.keys.take(liveFileUploadUniqueIds.size - 500).forEach { liveFileUploadUniqueIds.remove(it) }
+                        }
+                        liveFileUploadUniqueIds[slot to file.id] = uniqueId
+                    }
                 }
                 if (file.local.isDownloadingActive || file.local.isDownloadingCompleted || file.local.downloadedSize > 0L) {
                     if (liveFileDownloadBytes.size > 1000) {
@@ -545,7 +557,20 @@ class DriveRepository @Inject constructor(
                 if (event.slotId != activeSlot() && update !is TdApi.UpdateMessageSendSucceeded &&
                     update !is TdApi.UpdateMessageSendFailed) return@collect
                 when (update) {
-                    is TdApi.UpdateMessageSendSucceeded,
+                    is TdApi.UpdateMessageSendSucceeded -> {
+                        // T-UPLOAD-03: Unblock awaiting upload/move/copy callers immediately (lock-free, <0.1ms)
+                        // BEFORE Room/manifest/metadata persistence runs sequentially in sendResults.
+                        val msg = update.message
+                        val key = SendKey(event.slotId, msg.chatId, update.oldMessageId)
+                        completedMessageSends[key] = msg
+                        val hadWaiter = pendingMessageSends.remove(key)?.also { it.complete(msg) } != null
+                        if (sendResultQueuedMeta.size > 1000) {
+                            sendResultQueuedMeta.keys.take(sendResultQueuedMeta.size - 500).forEach { sendResultQueuedMeta.remove(it) }
+                        }
+                        sendResultQueuedMeta[key] = System.currentTimeMillis() to hadWaiter
+                        recordConfirmedMessageId(event.slotId, msg.chatId, msg.id)
+                        sendResults.trySend(event)
+                    }
                     is TdApi.UpdateMessageSendFailed,
                     is TdApi.UpdateAuthorizationState -> sendResults.trySend(event)
                     is TdApi.UpdateConnectionState -> {
@@ -610,6 +635,7 @@ class DriveRepository @Inject constructor(
                         }
 
                         val mappedEntity = mapMessageToEntity(msg.chatId, msg)
+                        var persistedEntity: DriveItemEntity? = null
                         if (mappedEntity != null) {
                             val resolvedVfId = sendMeta?.virtualFolderId
                                 ?: previousPendingEntity?.virtualParentId
@@ -633,6 +659,7 @@ class DriveRepository @Inject constructor(
                                 thumbnailPath = mappedEntity.thumbnailPath ?: sendMeta?.thumbnailPath ?: previousPendingEntity?.thumbnailPath,
                                 localPath = mappedEntity.localPath ?: sendMeta?.localPath ?: previousPendingEntity?.localPath
                             )
+                            persistedEntity = finalEntity
                             driveDao.insertItemsPreservingStarred(listOf(finalEntity))
                             recentlyCreatedMessageIds[msg.chatId to msg.id] = System.currentTimeMillis()
                             if (msg.chatId == savedMessagesChatId && savedMessagesChatId != 0L && finalEntity.splitGroupId == null && !finalEntity.isFolder) {
@@ -653,6 +680,42 @@ class DriveRepository @Inject constructor(
 
                         completedMessageSends[key] = msg
                         pendingMessageSends.remove(key)?.complete(msg)
+                        val queuedMeta = sendResultQueuedMeta.remove(key)
+                        val lagMs = queuedMeta?.first?.let { System.currentTimeMillis() - it } ?: 0L
+                        val wasLate = queuedMeta?.second == false
+                        if (lagMs >= 500L || wasLate) {
+                            UploadLifecycleLogger.sendResultLag("msg_${msg.id}", lagMs, late = wasLate)
+                        }
+                        if (persistedEntity != null) {
+                            val tdFile = tdFileOf(msg)
+                            val candidate = HomeUploadReconcile.Candidate(
+                                messageId = msg.id,
+                                chatId = msg.chatId,
+                                isConfirmed = true,
+                                dateSec = msg.date.toLong(),
+                                caption = messageCaptionText(msg),
+                                fileName = persistedEntity.name,
+                                virtualFolderId = persistedEntity.virtualParentId,
+                                byteSize = tdFile?.let { HomeUploadReconcile.effectiveTelegramFileSize(it.size, it.expectedSize) }
+                                    ?.takeIf { it > 0L } ?: persistedEntity.size,
+                                remoteUniqueId = tdFile?.remote?.uniqueId?.takeIf { it.isNotBlank() }
+                                    ?: persistedEntity.remoteUniqueId?.takeIf { it.isNotBlank() },
+                                isEncrypted = persistedEntity.isEncrypted
+                            )
+                            homeIncomingUploadStore.resolveLateConfirmation(eventSlot, candidate, savedMessagesChatId)?.let { resolved ->
+                                resolved.jobKey?.let { jk ->
+                                    runCatching { uploadJobStore.delete(jk) }
+                                    runningUploadJobs.remove(jk)
+                                }
+                                UploadLifecycleLogger.reconcileHit(
+                                    key = resolved.id,
+                                    source = "late_update",
+                                    matchKind = "late_confirm",
+                                    pages = 0,
+                                    elapsedMs = lagMs
+                                )
+                            }
+                        }
                     }
                     is TdApi.UpdateMessageSendFailed -> {
                         val key = SendKey(eventSlot, update.message?.chatId ?: continue, update.oldMessageId)
@@ -5125,7 +5188,9 @@ class DriveRepository @Inject constructor(
                 placeholder.id !in cancelledIncomingIds &&
                 !transferRepository.cancelAllPressedSince(submittedAtMs)
             ) {
-                runCatching { uploadJobStore.save(initialJob) }
+                // T-UPLOAD-03: saveIfAbsent prevents an async initial write from overwriting
+                // sourcePath/sentCaption/remoteUniqueId already written by the upload worker.
+                runCatching { uploadJobStore.saveIfAbsent(initialJob) }
                 if (jobKey in permanentlyCancelledJobKeys ||
                     placeholder.id in cancelledIncomingIds ||
                     transferRepository.cancelAllPressedSince(submittedAtMs)
@@ -5431,9 +5496,84 @@ class DriveRepository @Inject constructor(
         }
     }
 
-    fun retryHomeIncomingUpload(incomingId: String) {
+    /**
+     * Explicit reconcile action for an `UNCONFIRMED` Home upload (T-UPLOAD-03):
+     * checks Room + Telegram chat history first. Marks `COMPLETED` if already on Telegram;
+     * only unlocks explicit "Upload again" (`verifiedAbsent = true`) if Telegram answered cleanly
+     * and proved the file is truly absent.
+     */
+    fun checkHomeIncomingUpload(incomingId: String) {
         val item = homeIncomingUploadStore.get(incomingId) ?: return
-        if (!item.canRetry) {
+        if (item.phase == HomeIncomingPhase.COMPLETED || item.phase == HomeIncomingPhase.CANCELLED) return
+        if (item.phase == HomeIncomingPhase.CONFIRMING) return
+        homeIncomingUploadStore.markConfirming(
+            incomingId,
+            statusDetail = context.getString(R.string.incoming_phase_checking)
+        )
+        scope.launch(Dispatchers.IO) {
+            val startedMs = System.currentTimeMillis()
+            val savedJob = item.jobKey?.let { runCatching { uploadJobStore.load(it) }.getOrNull() }
+            val target = buildReconcileTargetFromIncoming(item, savedJob)
+            UploadLifecycleLogger.reconcileAttempt(incomingId, attempt = 1, connected = tdConnectionReady)
+            when (val probe = reconcileUploadMessage(target)) {
+                is ReconcileProbeResult.Found -> {
+                    UploadLifecycleLogger.reconcileHit(
+                        key = incomingId,
+                        source = probe.source,
+                        matchKind = probe.confidence.name.lowercase(),
+                        pages = probe.pagesScanned,
+                        elapsedMs = System.currentTimeMillis() - startedMs
+                    )
+                    persistReconciledUpload(item, savedJob, probe.message)
+                    homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = probe.message.id)
+                    item.jobKey?.let { jk ->
+                        runCatching { uploadJobStore.delete(jk) }
+                        runningUploadJobs.remove(jk)
+                    }
+                    item.transferKey?.let { transferRepository.removeTransfer(it) }
+                }
+                is ReconcileProbeResult.Unreachable -> {
+                    UploadLifecycleLogger.reconcileMiss(
+                        key = incomingId,
+                        reason = "unreachable",
+                        attempts = 1,
+                        elapsedMs = System.currentTimeMillis() - startedMs
+                    )
+                    homeIncomingUploadStore.markUnconfirmed(
+                        id = incomingId,
+                        statusDetail = context.getString(R.string.incoming_phase_unconfirmed_unreachable),
+                        verifiedAbsent = false
+                    )
+                }
+                is ReconcileProbeResult.NotFound -> {
+                    UploadLifecycleLogger.reconcileMiss(
+                        key = incomingId,
+                        reason = "verified_absent",
+                        attempts = 1,
+                        elapsedMs = System.currentTimeMillis() - startedMs
+                    )
+                    homeIncomingUploadStore.markUnconfirmed(
+                        id = incomingId,
+                        statusDetail = context.getString(R.string.incoming_phase_unconfirmed_absent),
+                        verifiedAbsent = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryHomeIncomingUpload(incomingId: String, forceAfterVerifiedAbsent: Boolean = false) {
+        val item = homeIncomingUploadStore.get(incomingId) ?: return
+        // T-UPLOAD-03: Never allow retry while actively confirming with Telegram.
+        if (item.isConfirming) return
+        // T-UPLOAD-03: Unconfirmed rows must reconcile via "Check again" first; only allow re-upload
+        // after reconcile explicitly proved absence from Telegram (`verifiedAbsent == true`).
+        if (item.isUnconfirmed && !(forceAfterVerifiedAbsent && item.verifiedAbsent)) {
+            checkHomeIncomingUpload(incomingId)
+            return
+        }
+        val canProceed = if (item.isUnconfirmed) item.canUploadAgainAfterVerifiedAbsent else item.canRetry
+        if (!canProceed) {
             scope.launch(kotlinx.coroutines.Dispatchers.Main) {
                 Toast.makeText(context, R.string.incoming_retry_source_missing, Toast.LENGTH_SHORT).show()
             }
@@ -5441,11 +5581,11 @@ class DriveRepository @Inject constructor(
         }
         cancelledIncomingIds.remove(incomingId)
         item.transferKey?.let { transferRepository.removeTransfer(it) }
-        homeIncomingUploadStore.resetForRetry(incomingId)
 
         // B8: Split job retry checks whether the file is already complete before re-uploading.
         val splitGroup = item.splitGroupId
         if (!splitGroup.isNullOrBlank()) {
+            homeIncomingUploadStore.resetForRetry(incomingId)
             if (currentManifest.splitFileMasters.containsKey(splitGroup)) {
                 runCatching { splitJobStore.delete(splitGroup) }
                 splitRetryDelayMs.remove(splitGroup)
@@ -5470,16 +5610,60 @@ class DriveRepository @Inject constructor(
             }
         }
 
-        // A1 + B8: For journal-backed small uploads, reuse/replace the existing journal (never create a second journal).
-        val existingJobKey = item.jobKey
-        if (!existingJobKey.isNullOrBlank()) {
-            if (existingJobKey in runningUploadJobs) return
-            val savedJob = runCatching { uploadJobStore.load(existingJobKey) }.getOrNull()
-            if (savedJob != null && File(savedJob.sourcePath).isFile) {
-                val resetJob = uploadJobStore.update(existingJobKey) {
-                    it.copy(attempts = 0)
-                } ?: savedJob.copy(attempts = 0)
-                scope.launch {
+        // T-UPLOAD-03: Hard reconcile gate BEFORE ANY single-part retry (covers journal AND fallback URI/file paths!)
+        // so an already-landed file can NEVER be duplicated by tapping Retry / Upload again.
+        homeIncomingUploadStore.markConfirming(
+            incomingId,
+            statusDetail = context.getString(R.string.incoming_phase_checking)
+        )
+        scope.launch(Dispatchers.IO) {
+            val savedJob = item.jobKey?.let { runCatching { uploadJobStore.load(it) }.getOrNull() }
+            val hadSendAttempt = !item.expectedCaption.isNullOrBlank() ||
+                !savedJob?.sentCaption.isNullOrBlank() ||
+                item.attemptStartedAtMs > 0L ||
+                (savedJob?.sentAt ?: 0L) > 0L
+            if (hadSendAttempt) {
+                val target = buildReconcileTargetFromIncoming(item, savedJob)
+                when (val probe = reconcileUploadMessage(target)) {
+                    is ReconcileProbeResult.Found -> {
+                        UploadLifecycleLogger.retryBlockedDuplicate(incomingId, probe.source)
+                        persistReconciledUpload(item, savedJob, probe.message)
+                        homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = probe.message.id)
+                        item.jobKey?.let { jk ->
+                            runCatching { uploadJobStore.delete(jk) }
+                            runningUploadJobs.remove(jk)
+                        }
+                        return@launch
+                    }
+                    is ReconcileProbeResult.Unreachable -> {
+                        if (item.isUnconfirmed) {
+                            homeIncomingUploadStore.markUnconfirmed(
+                                id = incomingId,
+                                statusDetail = context.getString(R.string.incoming_phase_unconfirmed_unreachable),
+                                verifiedAbsent = false
+                            )
+                            return@launch
+                        }
+                    }
+                    is ReconcileProbeResult.NotFound -> Unit
+                }
+            }
+
+            if (incomingId in cancelledIncomingIds) {
+                homeIncomingUploadStore.markCancelled(incomingId)
+                return@launch
+            }
+            homeIncomingUploadStore.resetForRetry(incomingId)
+
+            // A1 + B8: For journal-backed small uploads, reuse/replace the existing journal (never create a second journal).
+            val existingJobKey = item.jobKey
+            if (!existingJobKey.isNullOrBlank()) {
+                if (existingJobKey in runningUploadJobs) return@launch
+                val currentSavedJob = savedJob ?: runCatching { uploadJobStore.load(existingJobKey) }.getOrNull()
+                if (currentSavedJob != null && currentSavedJob.sourcePath.isNotBlank() && File(currentSavedJob.sourcePath).isFile) {
+                    val resetJob = uploadJobStore.update(existingJobKey) {
+                        it.copy(attempts = 0)
+                    } ?: currentSavedJob.copy(attempts = 0)
                     try {
                         resumeUploadJob(resetJob)
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -5489,48 +5673,48 @@ class DriveRepository @Inject constructor(
                         runningUploadJobs.remove(resetJob.key)
                         homeIncomingUploadStore.markFailed(incomingId, e.message ?: context.getString(R.string.incoming_phase_failed))
                     }
+                    return@launch
+                } else {
+                    // Stale journal whose source is gone: drop it before creating a fresh upload from retryUri/retryFile.
+                    runCatching { uploadJobStore.delete(existingJobKey) }
                 }
-                return
-            } else {
-                // Stale journal whose source is gone: drop it before creating a fresh upload from retryUri/retryFile.
-                runCatching { uploadJobStore.delete(existingJobKey) }
             }
-        }
 
-        val retryFile = item.retryFilePath?.let { File(it) }?.takeIf { it.isFile }
-        val retryUri = item.retryUri?.takeIf { it.isNotBlank() }?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
-        when {
-            retryFile != null -> {
-                val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
-                launchHomeIncomingUpload(
-                    refreshed,
-                    PendingUploadSource.FromFile(
-                        file = retryFile,
-                        displayName = refreshed.fileName,
-                        sizeBytes = retryFile.length(),
-                        mimeType = refreshed.mimeType,
-                        originalTimestampMillis = refreshed.createdAt
+            val retryFile = item.retryFilePath?.let { File(it) }?.takeIf { it.isFile }
+            val retryUri = item.retryUri?.takeIf { it.isNotBlank() }?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
+            when {
+                retryFile != null -> {
+                    val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
+                    launchHomeIncomingUpload(
+                        refreshed,
+                        PendingUploadSource.FromFile(
+                            file = retryFile,
+                            displayName = refreshed.fileName,
+                            sizeBytes = retryFile.length(),
+                            mimeType = refreshed.mimeType,
+                            originalTimestampMillis = refreshed.createdAt
+                        )
                     )
-                )
-            }
-            retryUri != null -> {
-                val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
-                tryTakePersistableReadPermission(incomingId, retryUri)
-                launchHomeIncomingUpload(
-                    refreshed,
-                    PendingUploadSource.FromUri(
-                        uri = retryUri,
-                        displayName = refreshed.fileName,
-                        sizeBytes = refreshed.totalSize,
-                        mimeType = refreshed.mimeType,
-                        originalTimestampMillis = refreshed.createdAt
+                }
+                retryUri != null -> {
+                    val refreshed = homeIncomingUploadStore.get(incomingId) ?: item
+                    tryTakePersistableReadPermission(incomingId, retryUri)
+                    launchHomeIncomingUpload(
+                        refreshed,
+                        PendingUploadSource.FromUri(
+                            uri = retryUri,
+                            displayName = refreshed.fileName,
+                            sizeBytes = refreshed.totalSize,
+                            mimeType = refreshed.mimeType,
+                            originalTimestampMillis = refreshed.createdAt
+                        )
                     )
-                )
-            }
-            else -> {
-                homeIncomingUploadStore.markFailed(incomingId, context.getString(R.string.upload_source_gone))
-                scope.launch(kotlinx.coroutines.Dispatchers.Main) {
-                    Toast.makeText(context, R.string.incoming_retry_source_missing, Toast.LENGTH_SHORT).show()
+                }
+                else -> {
+                    homeIncomingUploadStore.markFailed(incomingId, context.getString(R.string.upload_source_gone))
+                    scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                        Toast.makeText(context, R.string.incoming_retry_source_missing, Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -5791,9 +5975,29 @@ class DriveRepository @Inject constructor(
         data class Sent(val message: TdApi.Message) : SendOutcome()
         /** Failed; [error] is Telegram's reason when known. */
         data class Failed(val error: TdApi.Error?) : SendOutcome()
+        /** Temporary message ID disappeared and confirmation could not be verified within the bounded window (T-UPLOAD-03). */
+        data class Uncertain(val temporaryId: Long) : SendOutcome()
         /** No byte moved for [UPLOAD_STALL_MS] while connected. */
         object Stalled : SendOutcome()
         object Cancelled : SendOutcome()
+    }
+
+    /** Opt-in Home upload reconciliation context passed ONLY by Home single-part / resumed upload callers (Move/Copy passes null). */
+    private data class HomeReconcileContext(
+        val diagKey: String,
+        val targetProvider: () -> HomeUploadReconcile.Target,
+        val onConfirming: () -> Unit
+    )
+
+    private sealed class ReconcileProbeResult {
+        data class Found(
+            val message: TdApi.Message,
+            val source: String,
+            val confidence: HomeUploadReconcile.MatchConfidence,
+            val pagesScanned: Int
+        ) : ReconcileProbeResult()
+        data class NotFound(val pagesScanned: Int) : ReconcileProbeResult()
+        object Unreachable : ReconcileProbeResult()
     }
 
     /** The user cancelled this upload while it was being prepared or sent. */
@@ -5933,6 +6137,7 @@ class DriveRepository @Inject constructor(
         ) {
             var finishedMessageId: Long? = null
             var cancelled = false
+            var unconfirmedOutcome = false
             var failReason: String? = null
             /** The failure will not go away by trying again (the journal is dropped). */
             var permanentFailure = false
@@ -6032,7 +6237,27 @@ class DriveRepository @Inject constructor(
                     }
                 }
                 if (jobKey != null && jobKey !in permanentlyCancelledJobKeys && !isCancelledNow()) {
-                    uploadJobStore.update(jobKey) { it.copy(sourcePath = workingFilePath, size = copiedBytes) }
+                    uploadJobStore.upsert(
+                        key = jobKey,
+                        fallback = {
+                            UploadJob(
+                                key = jobKey,
+                                slot = uploadSlot,
+                                fileName = originalFileName,
+                                chatId = targetChatId,
+                                virtualFolderId = virtualFolderId,
+                                encrypt = isSecure,
+                                sendAsDirectMedia = sendAsDirectMedia,
+                                originalTimestampMillis = originalTimestampMillis,
+                                size = copiedBytes,
+                                sourcePath = workingFilePath,
+                                caption = caption ?: originalFileName,
+                                createdAt = if (submittedAtMs > 0L) submittedAtMs else System.currentTimeMillis(),
+                                selectionOrder = selectionOrder,
+                                sourceUri = sourceUri.toString()
+                            )
+                        }
+                    ) { it.copy(sourcePath = workingFilePath, size = copiedBytes) }
                 }
                 // Edge case: picker did not report size and copied file exceeds single-message limit -> hand off to split.
                 if (copiedBytes > FileUtils.MAX_FILE_SIZE) {
@@ -6186,13 +6411,75 @@ class DriveRepository @Inject constructor(
             }
 
             val resolvedVfId = virtualFolderId?.takeIf { it.isNotEmpty() } ?: "0"
+            val sentPayloadBytes = java.io.File(sendPath).length().coerceAtLeast(0L)
+            var currentAttemptStartedAtMs = System.currentTimeMillis()
+            var currentPreSendMaxMsgId = 0L
+            var lastSentFileId = 0
 
-            /** Sends the message once and waits for its end (sent, failed, stalled or cancelled). */
+            fun buildReconcileTarget(): HomeUploadReconcile.Target {
+                val uid = if (lastSentFileId != 0) liveFileUploadUniqueIds[uploadSlot to lastSentFileId] else null
+                return HomeUploadReconcile.Target(
+                    chatId = targetChatId,
+                    slot = uploadSlot,
+                    virtualFolderId = resolvedVfId,
+                    fileName = originalFileName,
+                    expectedCaption = finalCaption,
+                    expectedByteSize = if (sentPayloadBytes > 0L) sentPayloadBytes else totalFileSize,
+                    isEncrypted = isSecure,
+                    remoteUniqueId = uid,
+                    attemptStartedAtMs = currentAttemptStartedAtMs,
+                    preSendMaxConfirmedMsgId = currentPreSendMaxMsgId
+                )
+            }
+
+            /** Sends the message once and waits for its end (sent, failed, uncertain, stalled or cancelled). */
             suspend fun sendOnce(): Pair<String, SendOutcome> {
                 telegramSendGate.awaitGlobalFloodGateOnly(uploadSlot) {
                     isCancelledNow() || activeSlot() != uploadSlot
                 }
                 checkCancel()
+                currentPreSendMaxMsgId = capturePreSendMaxConfirmedMsgId(uploadSlot, targetChatId)
+                currentAttemptStartedAtMs = System.currentTimeMillis()
+                if (incomingId != null && onPartProgress == null) {
+                    homeIncomingUploadStore.bindReconcileMetadata(
+                        id = incomingId,
+                        expectedCaption = finalCaption,
+                        sentByteSize = sentPayloadBytes,
+                        preSendMaxConfirmedMsgId = currentPreSendMaxMsgId,
+                        attemptStartedAtMs = currentAttemptStartedAtMs
+                    )
+                }
+                if (jobKey != null && jobKey !in permanentlyCancelledJobKeys && !isCancelledNow()) {
+                    uploadJobStore.upsert(
+                        key = jobKey,
+                        fallback = {
+                            UploadJob(
+                                key = jobKey,
+                                slot = uploadSlot,
+                                fileName = originalFileName,
+                                chatId = targetChatId,
+                                virtualFolderId = virtualFolderId,
+                                encrypt = isSecure,
+                                sendAsDirectMedia = sendAsDirectMedia,
+                                originalTimestampMillis = resolvedOrigTs,
+                                size = totalFileSize,
+                                sourcePath = workingFilePath,
+                                caption = caption ?: originalFileName,
+                                createdAt = if (submittedAtMs > 0L) submittedAtMs else currentAttemptStartedAtMs,
+                                selectionOrder = selectionOrder,
+                                sourceUri = sourceUri?.toString()
+                            )
+                        }
+                    ) {
+                        it.copy(
+                            sourcePath = if (workingFilePath.isNotBlank()) workingFilePath else it.sourcePath,
+                            sentCaption = finalCaption,
+                            sentAt = currentAttemptStartedAtMs,
+                            preSendMaxConfirmedMsgId = currentPreSendMaxMsgId,
+                            sentByteSize = sentPayloadBytes
+                        )
+                    }
+                }
                 UploadLifecycleLogger.sendStart(tempId, System.currentTimeMillis() - effectiveStartMs)
                 val sendAck = kotlinx.coroutines.CompletableDeferred<Pair<String, kotlinx.coroutines.CompletableDeferred<TdApi.Message?>?>>()
                 var temporaryMessageId = 0L
@@ -6211,6 +6498,7 @@ class DriveRepository @Inject constructor(
                             else -> null
                         }
                         sentFileId = file?.id ?: 0
+                        lastSentFileId = sentFileId
                         // Guard SendMessage callback against cancel race: if cancelled while TDLib was
                         // preparing the message, delete & abort immediately without touching manifest/DB.
                         if (isCancelledNow()) {
@@ -6331,6 +6619,30 @@ class DriveRepository @Inject constructor(
                     // Bind fileId synchronously in-memory before awaiting progress so early UpdateFile packets match immediately.
                     transferRepository.updateTransferBindingSync(tempId, activeUniqueId, sentFileId, finalPath)
                 }
+                // T-UPLOAD-03: Opt-in Home reconciliation context ONLY for Home single-part uploads
+                // (never alters Move/Copy or split-part sends).
+                val reconcileCtx = if (onPartProgress == null) {
+                    HomeReconcileContext(
+                        diagKey = incomingId ?: tempId,
+                        targetProvider = ::buildReconcileTarget,
+                        onConfirming = {
+                            val confirmingText = context.getString(R.string.incoming_phase_confirming)
+                            transferRepository.updateTransferManual(tempId, 0.99f, confirmingText)
+                            if (incomingId != null) {
+                                val uid = if (sentFileId != 0) liveFileUploadUniqueIds[uploadSlot to sentFileId] else null
+                                homeIncomingUploadStore.bindReconcileMetadata(
+                                    id = incomingId,
+                                    expectedCaption = finalCaption,
+                                    sentByteSize = sentPayloadBytes,
+                                    preSendMaxConfirmedMsgId = currentPreSendMaxMsgId,
+                                    attemptStartedAtMs = currentAttemptStartedAtMs,
+                                    remoteUniqueId = uid
+                                )
+                                homeIncomingUploadStore.markConfirming(incomingId, statusDetail = confirmingText)
+                            }
+                        }
+                    )
+                } else null
                 val outcome = awaitSendOutcome(
                     chatId = targetChatId,
                     temporaryId = temporaryMessageId,
@@ -6338,9 +6650,12 @@ class DriveRepository @Inject constructor(
                     fileId = sentFileId,
                     cancel = cancelSignal,
                     slot = uploadSlot,
-                    pollIntervalMs = 4_000L
+                    pollIntervalMs = 4_000L,
+                    reconcileContext = reconcileCtx
                 )
-                if (outcome !is SendOutcome.Sent && temporaryMessageId != 0L) {
+                // T-UPLOAD-03: On SendOutcome.Uncertain, NEVER delete temporaryMessageId and NEVER strip
+                // pendingSendMetaMap — a late server confirmation may still be committing.
+                if (outcome !is SendOutcome.Sent && outcome !is SendOutcome.Uncertain && temporaryMessageId != 0L) {
                     if (outcome is SendOutcome.Cancelled || isCancelledNow()) {
                         // Vault-parity instant cancel: fire-and-forget TDLib stop so the upload lane unwinds in milliseconds.
                         if (sentFileId != 0) {
@@ -6370,16 +6685,17 @@ class DriveRepository @Inject constructor(
                 return activeUniqueId to outcome
             }
 
+            var unconfirmedOutcome = false
             var floodWaits = 0
             var stallResends = 0
             while (true) {
                 checkCancel()
-                jobKey?.let { k -> uploadJobStore.update(k) { it.copy(sentCaption = finalCaption, sentAt = System.currentTimeMillis()) } }
                 val (activeUniqueId, outcome) = sendOnce()
                 when (outcome) {
                     is SendOutcome.Sent -> {
                         val sentMsg = outcome.message
                         finishedMessageId = sentMsg.id
+                        recordConfirmedMessageId(uploadSlot, sentMsg.chatId, sentMsg.id)
                         val exactOriginalSize = if (!isSecure && sourceDiskFile.exists()) {
                             sourceDiskFile.length()
                         } else null
@@ -6416,8 +6732,69 @@ class DriveRepository @Inject constructor(
                         }
                         break
                     }
+                    is SendOutcome.Uncertain -> {
+                        // T-UPLOAD-03: Never declare red "Upload failed" for an uncertain confirmation!
+                        unconfirmedOutcome = true
+                        val observedUid = if (lastSentFileId != 0) liveFileUploadUniqueIds[uploadSlot to lastSentFileId] else null
+                        if (incomingId != null && onPartProgress == null) {
+                            homeIncomingUploadStore.bindReconcileMetadata(
+                                id = incomingId,
+                                expectedCaption = finalCaption,
+                                sentByteSize = sentPayloadBytes,
+                                preSendMaxConfirmedMsgId = currentPreSendMaxMsgId,
+                                attemptStartedAtMs = currentAttemptStartedAtMs,
+                                remoteUniqueId = observedUid
+                            )
+                        }
+                        if (jobKey != null && observedUid != null) {
+                            uploadJobStore.update(jobKey) {
+                                it.copy(
+                                    remoteUniqueId = observedUid,
+                                    preSendMaxConfirmedMsgId = currentPreSendMaxMsgId,
+                                    sentByteSize = sentPayloadBytes
+                                )
+                            }
+                        }
+                        break
+                    }
                     is SendOutcome.Cancelled -> throw UploadCancelled()
                     is SendOutcome.Stalled -> {
+                        // T-UPLOAD-03: Reconcile before resending on stall so an already-landed message is never duplicated.
+                        if (onPartProgress == null) {
+                            val probe = reconcileUploadMessage(buildReconcileTarget())
+                            if (probe is ReconcileProbeResult.Found) {
+                                UploadLifecycleLogger.reconcileHit(
+                                    key = incomingId ?: tempId,
+                                    source = probe.source,
+                                    matchKind = probe.confidence.name.lowercase(),
+                                    pages = probe.pagesScanned,
+                                    elapsedMs = System.currentTimeMillis() - currentAttemptStartedAtMs
+                                )
+                                val sentMsg = probe.message
+                                finishedMessageId = sentMsg.id
+                                recordConfirmedMessageId(uploadSlot, sentMsg.chatId, sentMsg.id)
+                                persistConfirmedSinglePartEntity(
+                                    sentMsg = sentMsg,
+                                    originalFileName = originalFileName,
+                                    sourceDiskFile = sourceDiskFile,
+                                    workingFilePath = workingFilePath,
+                                    resolvedVfId = resolvedVfId,
+                                    resolvedOrigTs = resolvedOrigTs,
+                                    isSecure = isSecure,
+                                    deleteSourceAfter = deleteSourceAfter,
+                                    generatedThumbPath = generatedThumbInfo?.first,
+                                    workingCopy = tempEncFile != null || tempStageFile != null
+                                )
+                                if (incomingId != null) {
+                                    homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = sentMsg.id)
+                                }
+                                transferRepository.updateTransferManual(activeUniqueId, 1.0f, TransferRepository.Status.COMPLETED)
+                                if (activeUniqueId != tempId) {
+                                    transferRepository.updateTransferManual(tempId, 1.0f, TransferRepository.Status.COMPLETED)
+                                }
+                                break
+                            }
+                        }
                         if (stallResends < 1) {
                             stallResends++
                             Log.w("DriveRepo", "Upload of $originalFileName stalled; sending it again")
@@ -6493,6 +6870,9 @@ class DriveRepository @Inject constructor(
                     }
                     if (cancelled) {
                         transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.CANCELLED)
+                    } else if (unconfirmedOutcome) {
+                        // T-UPLOAD-03: Remove active transfer entry without recording a false FAILED status.
+                        transferRepository.removeTransfer(tempId)
                     } else if (finishedMessageId == null) {
                         transferRepository.updateTransferManual(tempId, 0f, TransferRepository.Status.FAILED + ": " + (failReason ?: "Upload failed"))
                     }
@@ -6502,10 +6882,14 @@ class DriveRepository @Inject constructor(
                     var preservedRetryPath: String? = null
                     val doneForJournal = finishedMessageId != null || cancelled || permanentFailure
                     val updatedJournalJob = if (jobKey != null && !doneForJournal) {
-                        uploadJobStore.update(jobKey) { it.copy(attempts = it.attempts + 1) }
+                        if (unconfirmedOutcome) {
+                            uploadJobStore.load(jobKey)
+                        } else {
+                            uploadJobStore.update(jobKey) { it.copy(attempts = it.attempts + 1) }
+                        }
                     } else null
                     val droppingJournal = jobKey != null &&
-                        (doneForJournal || updatedJournalJob == null || updatedJournalJob.attempts >= UPLOAD_JOB_MAX_ATTEMPTS)
+                        (doneForJournal || (!unconfirmedOutcome && (updatedJournalJob == null || updatedJournalJob.attempts >= UPLOAD_JOB_MAX_ATTEMPTS)))
 
                     if (!cancelled && incomingId != null && onPartProgress == null && finishedMessageId == null) {
                         val existingPlaceholder = homeIncomingUploadStore.get(incomingId)
@@ -6562,6 +6946,13 @@ class DriveRepository @Inject constructor(
                     if (incomingId != null && onPartProgress == null) {
                         if (cancelled) {
                             homeIncomingUploadStore.markCancelled(incomingId, preservedRetryPath)
+                        } else if (unconfirmedOutcome) {
+                            homeIncomingUploadStore.markUnconfirmed(
+                                id = incomingId,
+                                statusDetail = context.getString(R.string.incoming_phase_unconfirmed_hint),
+                                verifiedAbsent = false,
+                                retryFilePath = preservedRetryPath
+                            )
                         } else if (finishedMessageId == null) {
                             homeIncomingUploadStore.markFailed(incomingId, failReason ?: context.getString(R.string.incoming_phase_failed), preservedRetryPath)
                         }
@@ -6610,7 +7001,8 @@ class DriveRepository @Inject constructor(
         slot: String = accountDatabaseManager.activeSlotId.value.ifBlank { "default" },
         pollIntervalMs: Long = 30_000L,
         skipFolderRefreshOnMiss: Boolean = false,
-        onSlowWait: ((Boolean) -> Unit)? = null
+        onSlowWait: ((Boolean) -> Unit)? = null,
+        reconcileContext: HomeReconcileContext? = null
     ): SendOutcome {
         fun ended(message: TdApi.Message?): SendOutcome =
             if (message != null) SendOutcome.Sent(message) else SendOutcome.Failed(failedSendErrors.remove(SendKey(slot, chatId, temporaryId)))
@@ -6712,6 +7104,9 @@ class DriveRepository @Inject constructor(
                                     lastBytes = polledUp
                                     quietMs = 0L
                                 }
+                                if (!pendingFile.remote?.uniqueId.isNullOrEmpty()) {
+                                    liveFileUploadUniqueIds[normSlot to fileId] = pendingFile.remote.uniqueId
+                                }
                             }
                         }
                     }
@@ -6720,10 +7115,94 @@ class DriveRepository @Inject constructor(
                             check.message.orEmpty().contains("not found", ignoreCase = true) ||
                             check.message.orEmpty().contains("MESSAGE_ID_INVALID", ignoreCase = true)
                         if (!isNotFound) continue
+                        if (cancel?.isCompleted == true) return SendOutcome.Cancelled
+
+                        // T-UPLOAD-03: Opt-in Home upload reconciliation branch (Move/Copy passes reconcileContext == null
+                        // and remains 100% untouched below).
+                        if (reconcileContext != null) {
+                            val enterMs = System.currentTimeMillis()
+                            val sendKey = SendKey(slot, chatId, temporaryId)
+                            val hasUid = fileId != 0 && !liveFileUploadUniqueIds[normSlot to fileId].isNullOrBlank()
+                            UploadLifecycleLogger.send404Enter(
+                                key = reconcileContext.diagKey,
+                                sinceSendMs = enterMs - startedAt,
+                                allBytesSent = allSent,
+                                hasUniqueId = hasUid
+                            )
+                            reconcileContext.onConfirming()
+                            var attempts = 0
+                            for (stepDelayMs in HomeUploadReconcile.RECONCILE_DELAYS_MS) {
+                                // Wait stepDelayMs of connected time (pausing countdown while offline), waking immediately on deferred/cancel.
+                                var remainingMs = stepDelayMs
+                                while (remainingMs > 0L) {
+                                    val sliceMs = minOf(remainingMs, 1_000L)
+                                    val tickStart = System.currentTimeMillis()
+                                    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                                    kotlinx.coroutines.selects.select<Unit> {
+                                        deferred.onAwait { }
+                                        if (cancel != null) {
+                                            cancel.onAwait { }
+                                        }
+                                        onTimeout(sliceMs) { }
+                                    }
+                                    if (cancel?.isCompleted == true) return SendOutcome.Cancelled
+                                    if (deferred.isCompleted) return ended(deferred.await())
+                                    completedMessageSends.remove(sendKey)?.let {
+                                        pendingMessageSends.remove(sendKey)
+                                        UploadLifecycleLogger.reconcileHit(
+                                            key = reconcileContext.diagKey,
+                                            source = "deferred",
+                                            matchKind = "update_succeed",
+                                            pages = 0,
+                                            elapsedMs = System.currentTimeMillis() - enterMs
+                                        )
+                                        return SendOutcome.Sent(it)
+                                    }
+                                    if (failedMessageSends.remove(sendKey) == true) {
+                                        pendingMessageSends.remove(sendKey)
+                                        return SendOutcome.Failed(failedSendErrors.remove(sendKey))
+                                    }
+                                    if (tdConnectionReady) {
+                                        remainingMs -= (System.currentTimeMillis() - tickStart).coerceAtLeast(1L)
+                                    } else if (System.currentTimeMillis() - enterMs >= 5 * 60_000L) {
+                                        // Hard wall-clock cap (5 min) if device stays offline indefinitely.
+                                        remainingMs = 0L
+                                        break
+                                    }
+                                }
+                                attempts++
+                                UploadLifecycleLogger.reconcileAttempt(reconcileContext.diagKey, attempts, tdConnectionReady)
+                                when (val probe = reconcileUploadMessage(reconcileContext.targetProvider())) {
+                                    is ReconcileProbeResult.Found -> {
+                                        pendingMessageSends.remove(sendKey)
+                                        completedMessageSends.remove(sendKey)
+                                        UploadLifecycleLogger.reconcileHit(
+                                            key = reconcileContext.diagKey,
+                                            source = probe.source,
+                                            matchKind = probe.confidence.name.lowercase(),
+                                            pages = probe.pagesScanned,
+                                            elapsedMs = System.currentTimeMillis() - enterMs
+                                        )
+                                        return SendOutcome.Sent(probe.message)
+                                    }
+                                    is ReconcileProbeResult.NotFound,
+                                    is ReconcileProbeResult.Unreachable -> Unit
+                                }
+                            }
+                            pendingMessageSends.remove(sendKey)
+                            UploadLifecycleLogger.reconcileMiss(
+                                key = reconcileContext.diagKey,
+                                reason = if (tdConnectionReady) "timeout_unconfirmed" else "offline_unconfirmed",
+                                attempts = attempts,
+                                elapsedMs = System.currentTimeMillis() - enterMs
+                            )
+                            return SendOutcome.Uncertain(temporaryId)
+                        }
+
+                        // Frozen non-Home path (Move/Copy, split parts): unchanged D-02 behavior.
                         // D-02: A 404 on a temporary message ID frequently means TDLib just replaced
                         // it with the final server ID (or the user cancelled & deleted the temp message).
                         // Wake immediately on cancel so cancel never waits 12s or emits a spurious 404 Failed row.
-                        if (cancel?.isCompleted == true) return SendOutcome.Cancelled
                         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
                         kotlinx.coroutines.selects.select<Unit> {
                             deferred.onAwait { }
@@ -6764,6 +7243,229 @@ class DriveRepository @Inject constructor(
             if (slowNotified) {
                 onSlowWait?.invoke(false)
             }
+        }
+    }
+
+    private fun recordConfirmedMessageId(slot: String, chatId: Long, messageId: Long) {
+        if (chatId == 0L || messageId <= 0L) return
+        val key = slot.ifBlank { "default" } to chatId
+        maxConfirmedMsgIdByChat.merge(key, messageId) { old, incoming -> maxOf(old, incoming) }
+    }
+
+    private suspend fun capturePreSendMaxConfirmedMsgId(slot: String, chatId: Long): Long {
+        if (chatId == 0L) return 0L
+        val normSlot = slot.ifBlank { "default" }
+        val key = normSlot to chatId
+        val cached = maxConfirmedMsgIdByChat[key]
+        if (cached != null && cached > 0L) return cached
+        val fromDb = if (normSlot == activeSlot()) {
+            runCatching {
+                driveDao.getAllItemsSync()
+                    .asSequence()
+                    .filter { !it.isFolder && it.parentChatId == chatId && it.id > 0L }
+                    .maxOfOrNull { it.id } ?: 0L
+            }.getOrDefault(0L)
+        } else 0L
+        if (fromDb > 0L) {
+            recordConfirmedMessageId(normSlot, chatId, fromDb)
+        }
+        return maxConfirmedMsgIdByChat[key] ?: fromDb
+    }
+
+    private fun buildReconcileTargetFromIncoming(item: HomeIncomingUpload, savedJob: UploadJob?): HomeUploadReconcile.Target {
+        val normSlot = IncomingUploadMatcher.normalizeSlot(item.slot)
+        val resolvedChatId = if (item.targetChatId != 0L) item.targetChatId else (savedJob?.chatId ?: savedMessagesChatId)
+        val expectedCaption = item.expectedCaption?.takeIf { it.isNotBlank() }
+            ?: savedJob?.sentCaption?.takeIf { it.isNotBlank() }
+        val expectedBytes = when {
+            item.sentByteSize > 0L -> item.sentByteSize
+            (savedJob?.sentByteSize ?: 0L) > 0L -> savedJob!!.sentByteSize
+            item.totalSize > 0L -> item.totalSize
+            else -> savedJob?.size ?: 0L
+        }
+        val startedMs = when {
+            item.attemptStartedAtMs > 0L -> item.attemptStartedAtMs
+            (savedJob?.sentAt ?: 0L) > 0L -> savedJob!!.sentAt
+            else -> item.createdAt
+        }
+        return HomeUploadReconcile.Target(
+            chatId = resolvedChatId,
+            slot = normSlot,
+            virtualFolderId = IncomingUploadMatcher.normalizeVirtualFolder(item.targetVirtualFolderId),
+            fileName = item.fileName,
+            expectedCaption = expectedCaption,
+            expectedByteSize = expectedBytes,
+            isEncrypted = item.encrypted || (savedJob?.encrypt == true),
+            remoteUniqueId = item.remoteUniqueId?.takeIf { it.isNotBlank() } ?: savedJob?.remoteUniqueId,
+            attemptStartedAtMs = startedMs,
+            preSendMaxConfirmedMsgId = maxOf(item.preSendMaxConfirmedMsgId, savedJob?.preSendMaxConfirmedMsgId ?: 0L)
+        )
+    }
+
+    /**
+     * Checks Room (`driveDao`) and then Telegram chat history (`GetChatHistory` up to
+     * [HomeUploadReconcile.HISTORY_MAX_PAGES] sparse pages) to verify whether [target] already landed.
+     */
+    private suspend fun reconcileUploadMessage(target: HomeUploadReconcile.Target): ReconcileProbeResult {
+        if (target.chatId == 0L) return ReconcileProbeResult.Unreachable
+        val normSlot = target.slot.ifBlank { "default" }
+
+        // 1. Fast local Room check first (catches files synced by late UpdateMessageSendSucceeded or fetchFiles).
+        if (normSlot == activeSlot()) {
+            val roomCandidates = runCatching {
+                driveDao.getAllItemsSync()
+                    .asSequence()
+                    .filter { !it.isFolder && it.parentChatId == target.chatId && it.id > 0L }
+                    .map { e ->
+                        HomeUploadReconcile.Candidate(
+                            messageId = e.id,
+                            chatId = e.parentChatId,
+                            isConfirmed = true,
+                            dateSec = 0L, // Room entity stores original EXIF timestamp, not Telegram server send date.
+                            caption = null,
+                            fileName = e.name,
+                            virtualFolderId = e.virtualParentId,
+                            byteSize = e.size,
+                            remoteUniqueId = e.remoteUniqueId?.takeIf { it.isNotBlank() },
+                            isEncrypted = e.isEncrypted
+                        )
+                    }
+                    .toList()
+            }.getOrDefault(emptyList())
+            val roomMatch = HomeUploadReconcile.findBestMatch(target, roomCandidates)
+            if (roomMatch != null) {
+                val fetched = withTimeoutOrNull(15_000L) {
+                    sendForAccount(normSlot, TdApi.GetMessage(target.chatId, roomMatch.candidate.messageId))
+                } as? TdApi.Message
+                if (fetched != null && fetched.sendingState == null) {
+                    return ReconcileProbeResult.Found(fetched, "room", roomMatch.confidence, pagesScanned = 0)
+                }
+            }
+        }
+
+        // 2. Direct Telegram chat history scan (handles sparse TDLib pagination cleanly).
+        val cutoffSec = HomeUploadReconcile.cutoffDateSec(target)
+        val historyCandidates = ArrayList<HomeUploadReconcile.Candidate>()
+        val msgById = HashMap<Long, TdApi.Message>()
+        var fromId = 0L
+        var pagesScanned = 0
+        var totalScanned = 0
+        for (page in 0 until HomeUploadReconcile.HISTORY_MAX_PAGES) {
+            val res = withTimeoutOrNull(25_000L) {
+                sendForAccount(normSlot, TdApi.GetChatHistory(target.chatId, fromId, 0, 100, false))
+            } as? TdApi.Messages ?: return if (page == 0) ReconcileProbeResult.Unreachable else ReconcileProbeResult.NotFound(pagesScanned)
+            pagesScanned++
+            val msgs = res.messages.orEmpty().filterNotNull()
+            if (msgs.isEmpty()) break
+            for (m in msgs) {
+                totalScanned++
+                if (m.sendingState == null) {
+                    recordConfirmedMessageId(normSlot, m.chatId, m.id)
+                }
+                val tdFile = tdFileOf(m)
+                val byteSize = tdFile?.let { HomeUploadReconcile.effectiveTelegramFileSize(it.size, it.expectedSize) } ?: 0L
+                val docName = (m.content as? TdApi.MessageDocument)?.document?.fileName
+                    ?: (m.content as? TdApi.MessageVideo)?.video?.fileName
+                    ?: (m.content as? TdApi.MessageAudio)?.audio?.fileName
+                val caption = messageCaptionText(m)
+                val vfIdFromCaption = caption?.let { Regex("\\[VF:([^\\]]+)\\]").find(it)?.groupValues?.getOrNull(1) }
+                val encryptedFromCaption = caption?.contains("[ENC]") == true
+                msgById[m.id] = m
+                historyCandidates.add(
+                    HomeUploadReconcile.Candidate(
+                        messageId = m.id,
+                        chatId = m.chatId,
+                        isConfirmed = m.sendingState == null,
+                        isFailed = m.sendingState is TdApi.MessageSendingStateFailed,
+                        dateSec = m.date.toLong(),
+                        caption = caption,
+                        fileName = docName,
+                        virtualFolderId = vfIdFromCaption,
+                        byteSize = byteSize,
+                        remoteUniqueId = tdFile?.remote?.uniqueId?.takeIf { it.isNotBlank() },
+                        isEncrypted = encryptedFromCaption
+                    )
+                )
+            }
+            val earlyMatch = HomeUploadReconcile.findBestMatch(target, historyCandidates)
+            if (earlyMatch != null) {
+                val matchedMsg = msgById[earlyMatch.candidate.messageId]
+                if (matchedMsg != null) {
+                    return ReconcileProbeResult.Found(matchedMsg, "history", earlyMatch.confidence, pagesScanned)
+                }
+            }
+            val oldest = msgs.last()
+            if (target.preSendMaxConfirmedMsgId > 0L && oldest.id <= target.preSendMaxConfirmedMsgId) break
+            if (cutoffSec > 0L && oldest.date.toLong() < cutoffSec) break
+            if (totalScanned >= HomeUploadReconcile.HISTORY_TARGET_SCAN_COUNT && page >= 4) break
+            if (oldest.id == fromId) break
+            fromId = oldest.id
+        }
+        return ReconcileProbeResult.NotFound(pagesScanned)
+    }
+
+    private suspend fun persistConfirmedSinglePartEntity(
+        sentMsg: TdApi.Message,
+        originalFileName: String,
+        sourceDiskFile: java.io.File,
+        workingFilePath: String,
+        resolvedVfId: String,
+        resolvedOrigTs: Long,
+        isSecure: Boolean,
+        deleteSourceAfter: Boolean,
+        generatedThumbPath: String?,
+        workingCopy: Boolean
+    ) {
+        val exactOriginalSize = if (!isSecure && sourceDiskFile.exists()) sourceDiskFile.length() else null
+        val mapped = mapMessageToEntity(sentMsg.chatId, sentMsg) ?: return
+        if (sourceDiskFile.length() > 0L) {
+            makeUploadPreview(mapped.remoteUniqueId, originalFileName, java.io.File(workingFilePath), isSecure, deleteSourceAfter)
+        }
+        saveLocalFileMetadataBatch(sentMsg.id, sentMsg.chatId, originalFileName, resolvedVfId, resolvedOrigTs)
+        driveDao.insertItemsPreservingStarred(
+            listOf(
+                mapped.copy(
+                    name = originalFileName,
+                    size = exactOriginalSize ?: mapped.size,
+                    virtualParentId = resolvedVfId,
+                    isEncrypted = isSecure,
+                    createdAt = resolvedOrigTs,
+                    thumbnailPath = mapped.thumbnailPath ?: generatedThumbPath,
+                    localPath = if (workingCopy) null else mapped.localPath
+                )
+            )
+        )
+    }
+
+    private suspend fun persistReconciledUpload(item: HomeIncomingUpload, savedJob: UploadJob?, msg: TdApi.Message) {
+        recordConfirmedMessageId(item.slot, msg.chatId, msg.id)
+        val resolvedVfId = IncomingUploadMatcher.normalizeVirtualFolder(item.targetVirtualFolderId)
+        val resolvedOrigTs = (savedJob?.originalTimestampMillis?.takeIf { it > 0L }) ?: item.createdAt
+        val mapped = mapMessageToEntity(msg.chatId, msg) ?: return
+        saveLocalFileMetadataBatch(msg.id, msg.chatId, item.fileName, resolvedVfId, resolvedOrigTs)
+        driveDao.insertItemsPreservingStarred(
+            listOf(
+                mapped.copy(
+                    name = item.fileName,
+                    size = if (!item.encrypted && item.totalSize > 0L) item.totalSize else mapped.size,
+                    virtualParentId = resolvedVfId,
+                    isEncrypted = item.encrypted || mapped.isEncrypted,
+                    createdAt = resolvedOrigTs,
+                    thumbnailPath = mapped.thumbnailPath ?: item.localThumbPath
+                )
+            )
+        )
+        if (msg.chatId == savedMessagesChatId && savedMessagesChatId != 0L && mapped.splitGroupId == null && !mapped.isFolder) {
+            var mappingChanged = false
+            synchronized(manifestLock) {
+                if (currentManifest.fileMappings[msg.id.toString()] != resolvedVfId) {
+                    val updatedMappings = currentManifest.fileMappings.toMutableMap()
+                    updatedMappings[msg.id.toString()] = resolvedVfId
+                    currentManifest = currentManifest.copy(fileMappings = updatedMappings)
+                    mappingChanged = true
+                }
+            }
+            if (mappingChanged) scheduleSaveLocalManifest()
         }
     }
 
@@ -8120,11 +8822,44 @@ class DriveRepository @Inject constructor(
                     if (job.key in permanentlyCancelledJobKeys || incomingId in cancelledIncomingIds) {
                         signal.complete(Unit)
                     }
-                    when (val outcome = awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal, slot = job.slot)) {
+                    val resumeReconcileCtx = HomeReconcileContext(
+                        diagKey = incomingId,
+                        targetProvider = {
+                            val uid = if (fileId != 0) liveFileUploadUniqueIds[job.slot to fileId] ?: job.remoteUniqueId else job.remoteUniqueId
+                            HomeUploadReconcile.Target(
+                                chatId = job.chatId,
+                                slot = job.slot,
+                                virtualFolderId = IncomingUploadMatcher.normalizeVirtualFolder(job.virtualFolderId),
+                                fileName = job.fileName,
+                                expectedCaption = job.sentCaption,
+                                expectedByteSize = if (job.sentByteSize > 0L) job.sentByteSize else job.size,
+                                isEncrypted = job.encrypt,
+                                remoteUniqueId = uid,
+                                attemptStartedAtMs = if (job.sentAt > 0L) job.sentAt else job.createdAt,
+                                preSendMaxConfirmedMsgId = job.preSendMaxConfirmedMsgId
+                            )
+                        },
+                        onConfirming = {
+                            val confirmingText = context.getString(R.string.incoming_phase_confirming)
+                            transferRepository.updateTransferManual(rowKey, 0.99f, confirmingText)
+                            homeIncomingUploadStore.markConfirming(incomingId, statusDetail = confirmingText)
+                        }
+                    )
+                    when (val outcome = awaitSendOutcome(job.chatId, action.messageId, deferred, fileId, signal, slot = job.slot, reconcileContext = resumeReconcileCtx)) {
                         is SendOutcome.Sent -> {
                             transferRepository.updateTransferManual(rowKey, 1f, TransferRepository.Status.COMPLETED)
                             homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = outcome.message.id)
                             uploadJobStore.delete(job.key)
+                            runningUploadJobs.remove(job.key)
+                        }
+                        is SendOutcome.Uncertain -> {
+                            // T-UPLOAD-03: Never delete or blindly duplicate a resumed send whose confirmation is uncertain.
+                            transferRepository.removeTransfer(rowKey)
+                            homeIncomingUploadStore.markUnconfirmed(
+                                id = incomingId,
+                                statusDetail = context.getString(R.string.incoming_phase_unconfirmed_hint),
+                                verifiedAbsent = false
+                            )
                             runningUploadJobs.remove(job.key)
                         }
                         is SendOutcome.Cancelled -> {
@@ -8136,14 +8871,24 @@ class DriveRepository @Inject constructor(
                             runningUploadJobs.remove(job.key)
                         }
                         else -> {
-                            // Failed or stuck: remove that copy and send the file again (unless cancelled).
-                            deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
-                            transferRepository.removeTransfer(rowKey)
-                            if (job.key !in permanentlyCancelledJobKeys && incomingId !in cancelledIncomingIds) {
-                                startJobUpload(job, incomingId = incomingId)
-                            } else {
+                            // Re-check chat history before deleting/resending so a late confirmation is never duplicated.
+                            val recheck = findUploadCopies(job)
+                            val alreadySent = recheck?.filterIsInstance<SentCopy.Sent>()?.firstOrNull()
+                            if (alreadySent != null) {
+                                UploadLifecycleLogger.retryBlockedDuplicate(incomingId, "resume_recheck")
+                                transferRepository.updateTransferManual(rowKey, 1f, TransferRepository.Status.COMPLETED)
+                                homeIncomingUploadStore.markCompleted(incomingId, finalMessageId = alreadySent.messageId)
                                 uploadJobStore.delete(job.key)
                                 runningUploadJobs.remove(job.key)
+                            } else {
+                                deleteMessagesConfirmed(job.slot, job.chatId, listOf(action.messageId)).forEach { driveDao.deleteItemCompletely(it, job.chatId) }
+                                transferRepository.removeTransfer(rowKey)
+                                if (job.key !in permanentlyCancelledJobKeys && incomingId !in cancelledIncomingIds) {
+                                    startJobUpload(job, incomingId = incomingId)
+                                } else {
+                                    uploadJobStore.delete(job.key)
+                                    runningUploadJobs.remove(job.key)
+                                }
                             }
                         }
                     }
@@ -8163,30 +8908,37 @@ class DriveRepository @Inject constructor(
 
     /**
      * The messages of an interrupted upload that Telegram has (sent, still sending, failed), found
-     * by their caption and time in the chat. Null when Telegram did not answer.
+     * by their caption, remoteUniqueId, and time in the chat. Null when Telegram did not answer.
      */
     private suspend fun findUploadCopies(job: UploadJob): List<SentCopy>? {
         if (job.sentCaption == null) return emptyList() // never sent
         val since = UploadResumePlan.searchCutoffSec(job)
         val out = ArrayList<SentCopy>()
         var from = 0L
-        for (page in 0 until 5) {
+        var totalScanned = 0
+        for (page in 0 until HomeUploadReconcile.HISTORY_MAX_PAGES) {
             val res = withTimeoutOrNull(30_000L) { sendForAccount(job.slot, TdApi.GetChatHistory(job.chatId, from, 0, 100, false)) }
                 as? TdApi.Messages ?: return if (page == 0) null else out
             val msgs = res.messages.orEmpty().filterNotNull()
             if (msgs.isEmpty()) break
             for (m in msgs) {
-                val size = (m.content as? TdApi.MessageDocument)?.document?.document?.size
-                    ?: (m.content as? TdApi.MessageVideo)?.video?.video?.size
-                if (!UploadResumePlan.matchesCopy(job, m.date.toLong(), messageCaptionText(m).orEmpty(), size)) continue
+                totalScanned++
+                val tdFile = tdFileOf(m)
+                val size = tdFile?.let { HomeUploadReconcile.effectiveTelegramFileSize(it.size, it.expectedSize) }
+                val uid = tdFile?.remote?.uniqueId?.takeIf { it.isNotBlank() }
+                if (!UploadResumePlan.matchesCopy(job, m.id, m.date.toLong(), messageCaptionText(m).orEmpty(), size, uid)) continue
                 out += when (m.sendingState) {
                     null -> SentCopy.Sent(m.id)
                     is TdApi.MessageSendingStateFailed -> SentCopy.Failed(m.id)
                     else -> SentCopy.Pending(m.id)
                 }
             }
-            if (msgs.last().date < since) break
-            from = msgs.last().id
+            val oldest = msgs.last()
+            if (job.preSendMaxConfirmedMsgId > 0L && oldest.id <= job.preSendMaxConfirmedMsgId) break
+            if (oldest.date < since) break
+            if (totalScanned >= HomeUploadReconcile.HISTORY_TARGET_SCAN_COUNT && page >= 4) break
+            if (oldest.id == from) break
+            from = oldest.id
         }
         return out
     }

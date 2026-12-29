@@ -259,8 +259,10 @@ class HomeViewModel @Inject constructor(
             val state = when (inc.phase) {
                 HomeIncomingPhase.UPLOADING,
                 HomeIncomingPhase.PREPARING,
-                HomeIncomingPhase.LOCKING -> BatchItemState.ACTIVE_RUNNING
+                HomeIncomingPhase.LOCKING,
+                HomeIncomingPhase.CONFIRMING -> BatchItemState.ACTIVE_RUNNING
                 HomeIncomingPhase.WAITING -> BatchItemState.ACTIVE_WAITING
+                HomeIncomingPhase.UNCONFIRMED -> BatchItemState.UNCONFIRMED
                 HomeIncomingPhase.COMPLETED -> BatchItemState.COMPLETED
                 HomeIncomingPhase.FAILED -> BatchItemState.FAILED
                 HomeIncomingPhase.CANCELLED -> BatchItemState.CANCELLED
@@ -864,6 +866,14 @@ class HomeViewModel @Inject constructor(
 
     fun retryIncomingUpload(incomingId: String) {
         driveRepository.retryHomeIncomingUpload(incomingId)
+    }
+
+    fun checkIncomingUpload(incomingId: String) {
+        driveRepository.checkHomeIncomingUpload(incomingId)
+    }
+
+    fun uploadAgainIncomingUpload(incomingId: String) {
+        driveRepository.retryHomeIncomingUpload(incomingId, forceAfterVerifiedAbsent = true)
     }
 
     fun removeIncomingUpload(incomingId: String) {

@@ -3,6 +3,22 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.3-beta.1 (2026-12-29)
+
+**OWNER-ONLY BETA (`versionCode = 107`) — Upload Confirmation Reconciliation (Zero False-Fail / Duplicate Retries) + Home `TextStringSimpleNode` Crash Hardening (Not for Stable Auto-Update)**
+
+- **Upload False-Fail & Duplicate Prevention (Slice 1):**
+  - Unblocked `pendingMessageSends` immediately on `UpdateMessageSendSucceeded` inside `slotUpdates.collect` before the serial `sendResults` DB/manifest queue, eliminating multi-second confirmation stalls during concurrent uploads on slow mobile data.
+  - Replaced instant `404 Message send state uncertain` red failure with a neutral **Confirming with Telegram…** (`CONFIRMING`) phase and bounded connected reconciliation (`3s, 8s, 15s, 30s, 60s, 90s`) scanning Room + up to 15 pages / 60 messages of `TdApi.GetChatHistory` via `HomeUploadReconcile` (`remoteUniqueId` → exact caption+size → folder+name+size) guarded by a monotonic `preSendMaxConfirmedMsgId` floor so intentional manual re-picks never falsely match older copies.
+  - Stopped calling `TdApi.DeleteMessages(temporaryMessageId)` and preserved `pendingSendMetaMap` on uncertain confirmations; resolved late-arriving `UpdateMessageSendSucceeded` events cleanly even after transitioning to neutral **Unverified** (`UNCONFIRMED`) without ever showing red `"Upload failed"` or inflating `failedCount` in the Home transfer banner.
+  - Added neutral **Check again** action on `UNCONFIRMED` items that runs reconcile first, unlocking explicit **Upload again** ONLY when Telegram cleanly proves the file is absent; added hard reconcile gates before all retries, stall resends, and auto-resume `Action.Wait` resends, and fixed the async `UploadJobStore` overwrite race via `saveIfAbsent`/`upsert`.
+- **Privacy-Safe Reconcile Diagnostics (Slice 2):**
+  - Added structured, PII-free `UploadLifecycleLogger` breadcrumbs (`send_404_enter`, `reconcile_try`, `reconcile_hit`, `reconcile_miss`, `send_result_lag`, `retry_blocked_dup`) without modifying `core/diagnostics/`.
+- **Home `TextStringSimpleNode.draw` (`paragraph=null`) Crash Hardening (Slice 3 — Compose BOM Locked at `2025.02.00`):**
+  - Stopped 60–120fps `Text` recomposition driven by `animateFloatAsState` in `HomeIncomingListItem` and `HomeIncomingGridCard` (kept smooth progress animation strictly inside graphical `ProgressIndicator` draw lambdas; percentage text reads discrete `item.progress`).
+  - Removed the `AnimatedVisibility(fadeIn/fadeOut + slideInVertically/slideOutVertically)` `GraphicsLayer` wrapper around rapidly mutating `HomeTransferBanner` (`HomeTransferBatchCard`) and its redundant `.clip(...)` on `Surface`.
+- **Strict Scope & Freeze Lock:** Vault, `GalleryTelegram`, Copy/Move (`awaitSendOutcome` opt-in `reconcileContext = null`), flood gate (`TelegramSendGate`), delete/trash, Room v8 schema, manifest format, `[ENC]`, package `com.awd.teledrive`, Compose BOM `2025.02.00`, and stable-only updater remain untouched.
+
 ## 3.18.2 (2026-12-26)
 
 **STABLE RELEASE (`versionCode = 106`) — Vault-Parity Home Uploads, Instant Single-Transition Cancel All, and Real Upload Lifecycle Diagnostics**

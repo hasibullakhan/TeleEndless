@@ -34,7 +34,13 @@ data class UploadJob(
     /** Monotonic user selection sequence so resumed batches preserve exact selection order (T-UPLOAD-01). */
     val selectionOrder: Long = 0L,
     /** Optional content URI for queue-first uploads not yet copied into the job dir before app kill (T-UPLOAD-02). */
-    val sourceUri: String? = null
+    val sourceUri: String? = null,
+    /** Telegram remote.uniqueId (e.g. AgAD...) observed during upload for exact confirmation reconcile (T-UPLOAD-03). */
+    val remoteUniqueId: String? = null,
+    /** Highest confirmed message ID in target chat before SendMessage to prevent false-positive matches (T-UPLOAD-03). */
+    val preSendMaxConfirmedMsgId: Long = 0L,
+    /** Actual payload byte size sent to Telegram (encrypted size when [encrypt], 1L for [EMPTY0]) (T-UPLOAD-03). */
+    val sentByteSize: Long = 0L
 )
 
 class UploadJobStore(private val dir: File) {
@@ -57,6 +63,18 @@ class UploadJobStore(private val dir: File) {
         }
     }
 
+    /**
+     * Writes [job] ONLY if no journal currently exists for [job.key]. Prevents an async initial
+     * persist from overwriting `sourcePath` / `sentCaption` already written by the upload worker.
+     */
+    @Synchronized
+    fun saveIfAbsent(job: UploadJob): Boolean {
+        val target = File(jobDir(job.key), "job.json")
+        if (target.exists()) return false
+        save(job)
+        return true
+    }
+
     @Synchronized
     fun load(key: String): UploadJob? {
         val file = File(jobDir(key), "job.json")
@@ -68,6 +86,17 @@ class UploadJobStore(private val dir: File) {
     fun update(key: String, change: (UploadJob) -> UploadJob): UploadJob? {
         val job = load(key) ?: return null
         val changed = change(job)
+        save(changed)
+        return changed
+    }
+
+    /**
+     * Atomically updates an existing journal or creates it from [fallback] when not yet flushed.
+     */
+    @Synchronized
+    fun upsert(key: String, fallback: () -> UploadJob, change: (UploadJob) -> UploadJob): UploadJob {
+        val base = load(key) ?: fallback()
+        val changed = change(base)
         save(changed)
         return changed
     }
@@ -150,16 +179,43 @@ object UploadResumePlan {
         messageDateSec: Long,
         messageCaption: String,
         messageSize: Long?
+    ): Boolean = matchesCopy(
+        job = job,
+        messageId = 0L,
+        messageDateSec = messageDateSec,
+        messageCaption = messageCaption,
+        messageSize = messageSize,
+        messageUniqueId = null
+    )
+
+    /** Extended matcher also honoring [UploadJob.preSendMaxConfirmedMsgId] and [UploadJob.remoteUniqueId]. */
+    fun matchesCopy(
+        job: UploadJob,
+        messageId: Long,
+        messageDateSec: Long,
+        messageCaption: String,
+        messageSize: Long?,
+        messageUniqueId: String?
     ): Boolean {
         val expectedCaption = job.sentCaption ?: return false
-        if (messageDateSec < searchCutoffSec(job)) return false
-        if (messageCaption != expectedCaption) return false
-        val expectedTelegramSize = if (!job.encrypt && job.size == 0L && SplitCaption.isEmptyZeroCaption(expectedCaption)) {
-            1L
-        } else {
-            job.size
+        if (job.preSendMaxConfirmedMsgId > 0L && messageId > 0L && messageId <= job.preSendMaxConfirmedMsgId) {
+            return false
         }
-        if (!job.encrypt && messageSize != null && messageSize > 0L && messageSize != expectedTelegramSize) {
+        if (messageDateSec < searchCutoffSec(job)) return false
+        if (!job.remoteUniqueId.isNullOrBlank() &&
+            !messageUniqueId.isNullOrBlank() &&
+            messageUniqueId == job.remoteUniqueId &&
+            (messageCaption.isBlank() || messageCaption == expectedCaption)
+        ) {
+            return true
+        }
+        if (messageCaption != expectedCaption) return false
+        val expectedTelegramSize = when {
+            job.sentByteSize > 0L -> job.sentByteSize
+            !job.encrypt && job.size == 0L && SplitCaption.isEmptyZeroCaption(expectedCaption) -> 1L
+            else -> job.size
+        }
+        if (!job.encrypt && messageSize != null && messageSize > 0L && expectedTelegramSize > 0L && messageSize != expectedTelegramSize) {
             return false
         }
         return true

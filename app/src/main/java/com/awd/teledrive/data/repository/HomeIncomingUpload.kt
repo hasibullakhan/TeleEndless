@@ -36,6 +36,8 @@ enum class HomeIncomingPhase {
     PREPARING,
     LOCKING,
     UPLOADING,
+    CONFIRMING,
+    UNCONFIRMED,
     COMPLETED,
     FAILED,
     CANCELLED
@@ -95,20 +97,46 @@ data class HomeIncomingUpload(
     val stagedFromUri: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     /** Monotonic user selection sequence preserving exact picker selection order across staging, queue, and Transfers. */
-    val selectionOrder: Long = 0L
+    val selectionOrder: Long = 0L,
+    /** True ONLY after an explicit Telegram history reconcile proved the uncertain upload is absent (T-UPLOAD-03). */
+    val verifiedAbsent: Boolean = false,
+    /** Exact Telegram caption last sent for this upload (used to safely reconcile uncertain sends). */
+    val expectedCaption: String? = null,
+    /** Telegram `file.remote.uniqueId` (e.g. AgAD...) observed during upload for high-confidence reconcile. */
+    val remoteUniqueId: String? = null,
+    /** Exact payload byte size sent to Telegram (encrypted size when [encrypted], 1L for [EMPTY0]). */
+    val sentByteSize: Long = 0L,
+    /** Highest confirmed message ID in target chat before `SendMessage` (0 if unknown). */
+    val preSendMaxConfirmedMsgId: Long = 0L,
+    /** Wall-clock timestamp when the last send attempt started. */
+    val attemptStartedAtMs: Long = 0L
 ) {
     val isActive: Boolean
         get() = phase == HomeIncomingPhase.WAITING ||
             phase == HomeIncomingPhase.PREPARING ||
             phase == HomeIncomingPhase.LOCKING ||
-            phase == HomeIncomingPhase.UPLOADING
+            phase == HomeIncomingPhase.UPLOADING ||
+            phase == HomeIncomingPhase.CONFIRMING
+
+    val isConfirming: Boolean
+        get() = phase == HomeIncomingPhase.CONFIRMING
+
+    val isUnconfirmed: Boolean
+        get() = phase == HomeIncomingPhase.UNCONFIRMED
 
     val isTerminalFailureOrCancel: Boolean
         get() = phase == HomeIncomingPhase.FAILED || phase == HomeIncomingPhase.CANCELLED
 
+    val hasRetrySource: Boolean
+        get() = !retryUri.isNullOrBlank() || !retryFilePath.isNullOrBlank() || !splitGroupId.isNullOrBlank()
+
+    /** Explicit retry is ONLY allowed on proven failures/cancels — NEVER while CONFIRMING or unverified UNCONFIRMED. */
     val canRetry: Boolean
-        get() = isTerminalFailureOrCancel &&
-            (!retryUri.isNullOrBlank() || !retryFilePath.isNullOrBlank() || !splitGroupId.isNullOrBlank())
+        get() = isTerminalFailureOrCancel && hasRetrySource
+
+    /** Explicit "Upload again" on an uncertain item is ONLY unlocked after reconcile proved absence from Telegram. */
+    val canUploadAgainAfterVerifiedAbsent: Boolean
+        get() = phase == HomeIncomingPhase.UNCONFIRMED && verifiedAbsent && hasRetrySource
 
     fun isApkFile(): Boolean =
         mimeType.equals("application/vnd.android.package-archive", ignoreCase = true) ||
@@ -229,6 +257,8 @@ object IncomingUploadMatcher {
             HomeIncomingPhase.PREPARING,
             HomeIncomingPhase.LOCKING -> 0f
             HomeIncomingPhase.UPLOADING -> (clamped * 0.99f).coerceIn(0f, 0.99f)
+            HomeIncomingPhase.CONFIRMING,
+            HomeIncomingPhase.UNCONFIRMED -> 0.99f
             HomeIncomingPhase.COMPLETED -> 1f
             HomeIncomingPhase.FAILED, HomeIncomingPhase.CANCELLED -> clamped
         }
@@ -531,6 +561,101 @@ class HomeIncomingUploadStore @Inject constructor(
         }
     }
 
+    fun markConfirming(id: String, statusDetail: String? = null) {
+        update(id) { current ->
+            if (current.phase == HomeIncomingPhase.CANCELLED || current.phase == HomeIncomingPhase.COMPLETED) {
+                current
+            } else {
+                current.copy(
+                    phase = HomeIncomingPhase.CONFIRMING,
+                    progress = maxOf(current.progress, 0.99f),
+                    statusDetail = statusDetail?.takeIf { it.isNotBlank() },
+                    errorMessage = null,
+                    verifiedAbsent = false
+                )
+            }
+        }
+    }
+
+    fun markUnconfirmed(
+        id: String,
+        statusDetail: String? = null,
+        verifiedAbsent: Boolean = false,
+        retryFilePath: String? = null
+    ) {
+        update(id) { current ->
+            if (current.phase == HomeIncomingPhase.CANCELLED || current.phase == HomeIncomingPhase.COMPLETED) {
+                current
+            } else {
+                current.copy(
+                    phase = HomeIncomingPhase.UNCONFIRMED,
+                    progress = maxOf(current.progress, 0.99f),
+                    statusDetail = statusDetail?.takeIf { it.isNotBlank() },
+                    errorMessage = null,
+                    verifiedAbsent = verifiedAbsent,
+                    retryFilePath = retryFilePath ?: current.retryFilePath
+                )
+            }
+        }
+    }
+
+    fun bindReconcileMetadata(
+        id: String,
+        expectedCaption: String?,
+        sentByteSize: Long,
+        preSendMaxConfirmedMsgId: Long,
+        attemptStartedAtMs: Long,
+        remoteUniqueId: String? = null
+    ) {
+        update(id) { current ->
+            current.copy(
+                expectedCaption = expectedCaption?.takeIf { it.isNotBlank() } ?: current.expectedCaption,
+                sentByteSize = if (sentByteSize > 0L) sentByteSize else current.sentByteSize,
+                preSendMaxConfirmedMsgId = if (preSendMaxConfirmedMsgId > 0L) preSendMaxConfirmedMsgId else current.preSendMaxConfirmedMsgId,
+                attemptStartedAtMs = if (attemptStartedAtMs > 0L) attemptStartedAtMs else current.attemptStartedAtMs,
+                remoteUniqueId = remoteUniqueId?.takeIf { it.isNotBlank() } ?: current.remoteUniqueId
+            )
+        }
+    }
+
+    /**
+     * Reconciles any `CONFIRMING` or `UNCONFIRMED` incoming placeholder against a newly confirmed
+     * Telegram message (e.g., from a late `UpdateMessageSendSucceeded`), returning the matched
+     * incoming placeholder if one was resolved to [HomeIncomingPhase.COMPLETED].
+     */
+    fun resolveLateConfirmation(
+        slot: String,
+        candidate: HomeUploadReconcile.Candidate,
+        savedMessagesChatId: Long
+    ): HomeIncomingUpload? {
+        if (!candidate.isConfirmed || candidate.isFailed || candidate.messageId <= 0L) return null
+        val normSlot = IncomingUploadMatcher.normalizeSlot(slot)
+        val normCandChat = IncomingUploadMatcher.normalizeChatId(candidate.chatId, savedMessagesChatId)
+        val candidates = listOf(candidate)
+        val matched = _uploads.value.firstOrNull { item ->
+            (item.phase == HomeIncomingPhase.CONFIRMING || item.phase == HomeIncomingPhase.UNCONFIRMED) &&
+                IncomingUploadMatcher.normalizeSlot(item.slot) == normSlot &&
+                IncomingUploadMatcher.normalizeChatId(item.targetChatId, savedMessagesChatId) == normCandChat &&
+                HomeUploadReconcile.findBestMatch(
+                    target = HomeUploadReconcile.Target(
+                        chatId = candidate.chatId,
+                        slot = normSlot,
+                        virtualFolderId = item.targetVirtualFolderId,
+                        fileName = item.fileName,
+                        expectedCaption = item.expectedCaption,
+                        expectedByteSize = if (item.sentByteSize > 0L) item.sentByteSize else item.totalSize,
+                        isEncrypted = item.encrypted,
+                        remoteUniqueId = item.remoteUniqueId,
+                        attemptStartedAtMs = if (item.attemptStartedAtMs > 0L) item.attemptStartedAtMs else item.createdAt,
+                        preSendMaxConfirmedMsgId = item.preSendMaxConfirmedMsgId
+                    ),
+                    candidates = candidates
+                ) != null
+        } ?: return null
+        markCompleted(matched.id, finalMessageId = candidate.messageId)
+        return matched
+    }
+
     fun markFailed(id: String, errorMessage: String?, retryFilePath: String? = null) {
         update(id) { current ->
             if (current.phase == HomeIncomingPhase.CANCELLED || current.phase == HomeIncomingPhase.COMPLETED) {
@@ -540,6 +665,7 @@ class HomeIncomingUploadStore @Inject constructor(
                     phase = HomeIncomingPhase.FAILED,
                     statusDetail = null,
                     errorMessage = errorMessage?.takeIf { it.isNotBlank() },
+                    verifiedAbsent = false,
                     retryFilePath = retryFilePath ?: current.retryFilePath
                 )
             }
@@ -590,6 +716,7 @@ class HomeIncomingUploadStore @Inject constructor(
                 progress = 0f,
                 statusDetail = null,
                 errorMessage = null,
+                verifiedAbsent = false,
                 transferKey = null,
                 finalMessageId = null
             )

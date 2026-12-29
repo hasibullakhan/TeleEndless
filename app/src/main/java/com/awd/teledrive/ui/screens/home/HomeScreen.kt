@@ -524,6 +524,8 @@ fun HomeScreen(
         onUploadSources = viewModel::uploadSources,
         onCancelIncomingUpload = viewModel::cancelIncomingUpload,
         onRetryIncomingUpload = viewModel::retryIncomingUpload,
+        onCheckIncomingUpload = viewModel::checkIncomingUpload,
+        onUploadAgainIncomingUpload = viewModel::uploadAgainIncomingUpload,
         onRemoveIncomingUpload = viewModel::removeIncomingUpload,
         onDeleteItems = viewModel::deleteItems,
         onPermanentlyDeleteItems = viewModel::permanentlyDeleteItems,
@@ -623,6 +625,8 @@ fun HomeContent(
         },
     onCancelIncomingUpload: (String) -> Unit = {},
     onRetryIncomingUpload: (String) -> Unit = {},
+    onCheckIncomingUpload: (String) -> Unit = {},
+    onUploadAgainIncomingUpload: (String) -> Unit = onRetryIncomingUpload,
     onRemoveIncomingUpload: (String) -> Unit = {},
     onDeleteItems: (List<DriveItem>) -> Unit,
     onPermanentlyDeleteItems: (List<DriveItem>) -> Unit = {},
@@ -3058,6 +3062,8 @@ fun HomeContent(
                         onOpenItemMenu = { activeMenuDriveItem = it },
                         onCancelIncomingUpload = onCancelIncomingUpload,
                         onRetryIncomingUpload = onRetryIncomingUpload,
+                        onCheckIncomingUpload = onCheckIncomingUpload,
+                        onUploadAgainIncomingUpload = onUploadAgainIncomingUpload,
                         onRemoveIncomingUpload = onRemoveIncomingUpload
                     )
                 }
@@ -3094,6 +3100,8 @@ private fun HomeItemsBody(
     onOpenItemMenu: (DriveItem) -> Unit,
     onCancelIncomingUpload: (String) -> Unit,
     onRetryIncomingUpload: (String) -> Unit,
+    onCheckIncomingUpload: (String) -> Unit = {},
+    onUploadAgainIncomingUpload: (String) -> Unit = onRetryIncomingUpload,
     onRemoveIncomingUpload: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -3247,12 +3255,14 @@ private fun HomeItemsBody(
                                 onTapActive = {
                                     Toast.makeText(
                                         context,
-                                        R.string.incoming_upload_in_progress_toast,
+                                        if (upload.isConfirming) R.string.incoming_phase_confirming else R.string.incoming_upload_in_progress_toast,
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 },
                                 onCancel = { onCancelIncomingUpload(upload.id) },
                                 onRetry = { onRetryIncomingUpload(upload.id) },
+                                onCheck = { onCheckIncomingUpload(upload.id) },
+                                onUploadAgain = { onUploadAgainIncomingUpload(upload.id) },
                                 onRemove = {
                                     if (!upload.splitGroupId.isNullOrBlank()) {
                                         splitUploadToRemove = upload
@@ -3349,12 +3359,14 @@ private fun HomeItemsBody(
                                 onTapActive = {
                                     Toast.makeText(
                                         context,
-                                        R.string.incoming_upload_in_progress_toast,
+                                        if (upload.isConfirming) R.string.incoming_phase_confirming else R.string.incoming_upload_in_progress_toast,
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 },
                                 onCancel = { onCancelIncomingUpload(upload.id) },
                                 onRetry = { onRetryIncomingUpload(upload.id) },
+                                onCheck = { onCheckIncomingUpload(upload.id) },
+                                onUploadAgain = { onUploadAgainIncomingUpload(upload.id) },
                                 onRemove = {
                                     if (!upload.splitGroupId.isNullOrBlank()) {
                                         splitUploadToRemove = upload
@@ -3412,36 +3424,27 @@ private fun HomeTransferBanner(
         if (downloadSummary == null) confirmCancelDownloads = false
     }
 
-    AnimatedVisibility(
-        visible = uploadSummary != null,
-        enter = fadeIn() + slideInVertically(),
-        exit = fadeOut() + slideOutVertically()
-    ) {
-        uploadSummary?.let { summary ->
-            HomeTransferBatchCard(
-                summary = summary,
-                bannerTestTag = "home_upload_banner",
-                cancelTestTag = "home_upload_cancel_all_button",
-                onOpen = onNavigateToTransfers,
-                onRequestCancel = { confirmCancelUploads = true }
-            )
-        }
+    // Direct conditional rendering without AnimatedVisibility(fade + slide) GraphicsLayer
+    // avoids Compose BOM 2025.02.00 TextStringSimpleNode.draw(paragraph=null) crashes while
+    // upload/download banner strings mutate rapidly (T-UPLOAD-03 Slice 3).
+    uploadSummary?.let { summary ->
+        HomeTransferBatchCard(
+            summary = summary,
+            bannerTestTag = "home_upload_banner",
+            cancelTestTag = "home_upload_cancel_all_button",
+            onOpen = onNavigateToTransfers,
+            onRequestCancel = { confirmCancelUploads = true }
+        )
     }
 
-    AnimatedVisibility(
-        visible = downloadSummary != null,
-        enter = fadeIn() + slideInVertically(),
-        exit = fadeOut() + slideOutVertically()
-    ) {
-        downloadSummary?.let { summary ->
-            HomeTransferBatchCard(
-                summary = summary,
-                bannerTestTag = "home_download_banner",
-                cancelTestTag = "home_download_cancel_all_button",
-                onOpen = onNavigateToTransfers,
-                onRequestCancel = { confirmCancelDownloads = true }
-            )
-        }
+    downloadSummary?.let { summary ->
+        HomeTransferBatchCard(
+            summary = summary,
+            bannerTestTag = "home_download_banner",
+            cancelTestTag = "home_download_cancel_all_button",
+            onOpen = onNavigateToTransfers,
+            onRequestCancel = { confirmCancelDownloads = true }
+        )
     }
 
     if (confirmCancelUploads && uploadSummary != null) {
@@ -3558,6 +3561,7 @@ private fun HomeTransferBatchCard(
     }
     val issueParts = buildList {
         if (summary.failedCount > 0) add(stringResource(R.string.transfer_banner_status_failed, summary.failedCount))
+        if (summary.unconfirmedCount > 0) add(stringResource(R.string.transfer_banner_status_unconfirmed, summary.unconfirmedCount))
         if (summary.cancelledCount > 0) add(stringResource(R.string.transfer_banner_status_cancelled, summary.cancelledCount))
         if (summary.skippedCount > 0) add(stringResource(R.string.transfer_banner_status_skipped, summary.skippedCount))
     }
@@ -3591,7 +3595,6 @@ private fun HomeTransferBatchCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onOpen)
             .testTag(bannerTestTag)
     ) {

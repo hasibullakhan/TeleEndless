@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,8 +20,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
@@ -29,7 +32,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Android
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -40,6 +42,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -78,18 +82,24 @@ fun HomeIncomingGridCard(
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
+    onCheck: () -> Unit = {},
+    onUploadAgain: () -> Unit = onRetry,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val isFailed = item.phase == HomeIncomingPhase.FAILED
     val isCancelled = item.phase == HomeIncomingPhase.CANCELLED
+    val isUnconfirmed = item.phase == HomeIncomingPhase.UNCONFIRMED
     val isTerminal = item.isTerminalFailureOrCancel
+    val isDismissible = isTerminal || isUnconfirmed
+    // Keep animatedProgress strictly inside graphical ProgressIndicator draw lambdas so Text
+    // nodes do NOT recompose at 60–120fps (T-UPLOAD-03 Slice 3 Compose TextStringSimpleNode fix).
     val animatedProgress by animateFloatAsState(
         targetValue = item.progress.coerceIn(0f, 1f),
         animationSpec = tween(durationMillis = 220),
         label = "home_incoming_grid_progress"
     )
-    val pct = (animatedProgress * 100f).roundToInt().coerceIn(0, 100)
+    val pct = (item.progress.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
     val phaseLabel = incomingPhaseLabel(item)
     val thumbRequest = remember(item.localThumbPath) {
         item.localThumbPath?.let { path ->
@@ -106,6 +116,7 @@ fun HomeIncomingGridCard(
 
     val borderColor = when {
         isFailed -> MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+        isUnconfirmed -> MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
         isCancelled -> MaterialTheme.colorScheme.outlineVariant
         else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
     }
@@ -115,15 +126,19 @@ fun HomeIncomingGridCard(
             .fillMaxWidth()
             .testTag("incoming_upload_grid_${item.id}")
             .clickable {
-                if (isTerminal && item.canRetry) onRetry() else onTapActive()
+                when {
+                    isUnconfirmed -> if (!item.verifiedAbsent) onCheck()
+                    isTerminal && item.canRetry -> onRetry()
+                    else -> onTapActive()
+                }
             },
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, borderColor),
         colors = CardDefaults.outlinedCardColors(
-            containerColor = if (isFailed) {
-                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.14f)
-            } else {
-                MaterialTheme.colorScheme.surface
+            containerColor = when {
+                isFailed -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.14f)
+                isUnconfirmed -> MaterialTheme.colorScheme.surfaceContainerLow
+                else -> MaterialTheme.colorScheme.surface
             }
         )
     ) {
@@ -186,11 +201,11 @@ fun HomeIncomingGridCard(
 
                 // Top-end cancel / remove action (48dp touch target)
                 IconButton(
-                    onClick = { if (isTerminal) onRemove() else onCancel() },
+                    onClick = { if (isDismissible) onRemove() else onCancel() },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .size(48.dp)
-                        .testTag(if (isTerminal) "incoming_remove_${item.id}" else "incoming_cancel_${item.id}")
+                        .testTag(if (isDismissible) "incoming_remove_${item.id}" else "incoming_cancel_${item.id}")
                 ) {
                     Box(
                         modifier = Modifier
@@ -201,7 +216,7 @@ fun HomeIncomingGridCard(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = stringResource(
-                                if (isTerminal) R.string.incoming_remove else R.string.incoming_cancel
+                                if (isDismissible) R.string.incoming_remove else R.string.incoming_cancel
                             ),
                             tint = Color.White,
                             modifier = Modifier.size(15.dp)
@@ -209,8 +224,63 @@ fun HomeIncomingGridCard(
                     }
                 }
 
-                // Center progress ring or failure/retry badge
-                if (isTerminal) {
+                // Center progress ring, neutral unconfirmed action, or failure/retry badge
+                if (isUnconfirmed) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.CloudSync,
+                                    contentDescription = stringResource(R.string.incoming_phase_unconfirmed),
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        if (item.canUploadAgainAfterVerifiedAbsent) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("incoming_upload_again_${item.id}")
+                                    .clickable(onClick = onUploadAgain)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.incoming_upload_again),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("incoming_check_${item.id}")
+                                    .clickable(onClick = onCheck)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.incoming_check_again),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                } else if (isTerminal) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -234,6 +304,7 @@ fun HomeIncomingGridCard(
                                 shape = RoundedCornerShape(50),
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .testTag("incoming_retry_${item.id}")
                                     .clickable(onClick = onRetry)
                             ) {
@@ -275,7 +346,7 @@ fun HomeIncomingGridCard(
                     }
                 }
 
-                // Bottom phase pill inside preview area
+                // Bottom phase pill inside preview area (neutral for CONFIRMING/UNCONFIRMED, never red)
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = if (isFailed) {
@@ -288,7 +359,7 @@ fun HomeIncomingGridCard(
                         .padding(8.dp)
                 ) {
                     Text(
-                        text = phaseLabel,
+                        text = if (isUnconfirmed) stringResource(R.string.incoming_phase_unconfirmed) else phaseLabel,
                         color = Color.White,
                         style = MaterialTheme.typography.labelSmall,
                         maxLines = 1,
@@ -298,7 +369,7 @@ fun HomeIncomingGridCard(
                 }
             }
 
-            // Bottom title & size / error line matching DriveGridItem footer
+            // Bottom title & size / status line matching DriveGridItem footer
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -313,6 +384,7 @@ fun HomeIncomingGridCard(
                 )
                 Spacer(Modifier.height(2.dp))
                 val subtitle = when {
+                    isUnconfirmed -> item.statusDetail?.takeIf { it.isNotBlank() } ?: phaseLabel
                     isFailed && !item.errorMessage.isNullOrBlank() -> item.errorMessage
                     isCancelled -> stringResource(R.string.incoming_phase_cancelled)
                     item.totalSize > 0L -> formatIncomingSize(item.totalSize)
@@ -340,17 +412,23 @@ fun HomeIncomingListItem(
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
+    onCheck: () -> Unit = {},
+    onUploadAgain: () -> Unit = onRetry,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val isFailed = item.phase == HomeIncomingPhase.FAILED
+    val isUnconfirmed = item.phase == HomeIncomingPhase.UNCONFIRMED
     val isTerminal = item.isTerminalFailureOrCancel
+    val isDismissible = isTerminal || isUnconfirmed
+    // Keep animatedProgress strictly inside graphical ProgressIndicator draw lambdas so Text
+    // nodes do NOT recompose at 60–120fps (T-UPLOAD-03 Slice 3 Compose TextStringSimpleNode fix).
     val animatedProgress by animateFloatAsState(
         targetValue = item.progress.coerceIn(0f, 1f),
         animationSpec = tween(durationMillis = 220),
         label = "home_incoming_list_progress"
     )
-    val pct = (animatedProgress * 100f).roundToInt().coerceIn(0, 100)
+    val pct = (item.progress.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
     val phaseLabel = incomingPhaseLabel(item)
     val thumbRequest = remember(item.localThumbPath) {
         item.localThumbPath?.let { path ->
@@ -370,14 +448,18 @@ fun HomeIncomingListItem(
             .fillMaxWidth()
             .testTag("incoming_upload_list_${item.id}")
             .clickable {
-                if (isTerminal && item.canRetry) onRetry() else onTapActive()
+                when {
+                    isUnconfirmed -> if (!item.verifiedAbsent) onCheck()
+                    isTerminal && item.canRetry -> onRetry()
+                    else -> onTapActive()
+                }
             },
         leadingContent = {
             Surface(
-                color = if (isFailed) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                color = when {
+                    isFailed -> MaterialTheme.colorScheme.errorContainer
+                    isUnconfirmed -> MaterialTheme.colorScheme.surfaceContainerHighest
+                    else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                 },
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.size(48.dp)
@@ -391,7 +473,7 @@ fun HomeIncomingListItem(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
-                        if (isFailed || showPct) {
+                        if (isFailed || isUnconfirmed || showPct || item.isConfirming) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -402,17 +484,35 @@ fun HomeIncomingListItem(
                         Icon(
                             imageVector = incomingFileIcon(item),
                             contentDescription = null,
-                            tint = if (isFailed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.primary,
+                            tint = when {
+                                isFailed -> MaterialTheme.colorScheme.onErrorContainer
+                                isUnconfirmed -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.primary
+                            },
                             modifier = Modifier.size(22.dp)
                         )
                     }
-                    if (!isTerminal && showPct) {
+                    if (!isDismissible && showPct) {
                         CircularProgressIndicator(
                             progress = { animatedProgress },
                             modifier = Modifier.size(24.dp),
                             strokeWidth = 2.5.dp,
                             color = if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary,
                             trackColor = (if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary).copy(alpha = 0.25f)
+                        )
+                    } else if (item.isConfirming) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp,
+                            color = if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary,
+                            trackColor = (if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.primary).copy(alpha = 0.25f)
+                        )
+                    } else if (isUnconfirmed) {
+                        Icon(
+                            imageVector = Icons.Default.CloudSync,
+                            contentDescription = null,
+                            tint = if (thumbRequest != null) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
                         )
                     } else if (isFailed) {
                         Icon(
@@ -449,7 +549,7 @@ fun HomeIncomingListItem(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val detailLine = buildString {
                     append(phaseLabel)
-                    if (!isTerminal && showPct) {
+                    if (!isDismissible && showPct) {
                         append(" · ")
                         append(pct)
                         append("%")
@@ -457,7 +557,7 @@ fun HomeIncomingListItem(
                     if (isFailed && !item.errorMessage.isNullOrBlank()) {
                         append(" · ")
                         append(item.errorMessage)
-                    } else if (item.totalSize > 0L) {
+                    } else if (!isUnconfirmed && item.totalSize > 0L) {
                         append(" · ")
                         append(formatIncomingSize(item.totalSize))
                     }
@@ -469,7 +569,7 @@ fun HomeIncomingListItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!isTerminal) {
+                if (!isDismissible) {
                     if (!showPct) {
                         LinearProgressIndicator(
                             modifier = Modifier
@@ -491,7 +591,33 @@ fun HomeIncomingListItem(
         },
         trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (isTerminal && item.canRetry) {
+                if (isUnconfirmed) {
+                    if (item.canUploadAgainAfterVerifiedAbsent) {
+                        TextButton(
+                            onClick = onUploadAgain,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("incoming_upload_again_${item.id}")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.incoming_upload_again),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
+                            )
+                        }
+                    } else {
+                        TextButton(
+                            onClick = onCheck,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("incoming_check_${item.id}")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.incoming_check_again),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                } else if (isTerminal && item.canRetry) {
                     IconButton(
                         onClick = onRetry,
                         modifier = Modifier.testTag("incoming_retry_${item.id}")
@@ -504,13 +630,13 @@ fun HomeIncomingListItem(
                     }
                 }
                 IconButton(
-                    onClick = { if (isTerminal) onRemove() else onCancel() },
-                    modifier = Modifier.testTag(if (isTerminal) "incoming_remove_${item.id}" else "incoming_cancel_${item.id}")
+                    onClick = { if (isDismissible) onRemove() else onCancel() },
+                    modifier = Modifier.testTag(if (isDismissible) "incoming_remove_${item.id}" else "incoming_cancel_${item.id}")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = stringResource(
-                            if (isTerminal) R.string.incoming_remove else R.string.incoming_cancel
+                            if (isDismissible) R.string.incoming_remove else R.string.incoming_cancel
                         ),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -528,6 +654,8 @@ private fun incomingPhaseLabel(item: HomeIncomingUpload): String {
         HomeIncomingPhase.PREPARING -> detail ?: stringResource(R.string.incoming_phase_preparing)
         HomeIncomingPhase.LOCKING -> detail ?: stringResource(R.string.incoming_phase_locking)
         HomeIncomingPhase.UPLOADING -> detail ?: stringResource(R.string.incoming_phase_uploading)
+        HomeIncomingPhase.CONFIRMING -> detail ?: stringResource(R.string.incoming_phase_confirming)
+        HomeIncomingPhase.UNCONFIRMED -> detail ?: stringResource(R.string.incoming_phase_unconfirmed_hint)
         HomeIncomingPhase.COMPLETED -> stringResource(R.string.completed)
         HomeIncomingPhase.FAILED -> stringResource(R.string.incoming_phase_failed)
         HomeIncomingPhase.CANCELLED -> stringResource(R.string.incoming_phase_cancelled)

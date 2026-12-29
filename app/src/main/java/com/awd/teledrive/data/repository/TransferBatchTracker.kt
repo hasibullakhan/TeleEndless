@@ -26,6 +26,7 @@ enum class BatchItemState {
     ACTIVE_RUNNING,
     ACTIVE_WAITING,
     COMPLETED,
+    UNCONFIRMED,
     FAILED,
     CANCELLED,
     SKIPPED,
@@ -56,6 +57,7 @@ data class TransferBatchSummary(
     val failedCount: Int = 0,
     val cancelledCount: Int = 0,
     val skippedCount: Int = 0,
+    val unconfirmedCount: Int = 0,
     val confirmedBytes: Long = transferredBytes,
     val isIndeterminate: Boolean = false,
     val isTerminal: Boolean = false,
@@ -182,10 +184,19 @@ class TransferBatchSessionTracker(
             } else {
                 val elapsed = now - (terminalSinceMs ?: now)
                 if (elapsed < terminalDisplayMs) {
-                    return lastTerminalSummary
+                    val hasLateConfirmPromotion = (lastTerminalSummary?.unconfirmedCount ?: 0) > 0 &&
+                        sessionEntries.any { (k, entry) ->
+                            entry.state == BatchItemState.UNCONFIRMED &&
+                                byKey[k]?.state == BatchItemState.COMPLETED
+                        }
+                    if (!hasLateConfirmPromotion) {
+                        return lastTerminalSummary
+                    }
+                    // Fall through to promote UNCONFIRMED -> COMPLETED and refresh terminal summary.
+                } else {
+                    reset()
+                    return null
                 }
-                reset()
-                return null
             }
         }
 
@@ -245,6 +256,7 @@ class TransferBatchSessionTracker(
                         )
                     }
                 }
+                BatchItemState.UNCONFIRMED,
                 BatchItemState.FAILED,
                 BatchItemState.CANCELLED,
                 BatchItemState.SKIPPED,
@@ -271,6 +283,7 @@ class TransferBatchSessionTracker(
         val failedCount = entries.count { it.state == BatchItemState.FAILED }
         val cancelledCount = entries.count { it.state == BatchItemState.CANCELLED }
         val skippedCount = entries.count { it.state == BatchItemState.SKIPPED }
+        val unconfirmedCount = entries.count { it.state == BatchItemState.UNCONFIRMED }
         val runningCount = entries.count { it.state == BatchItemState.ACTIVE_RUNNING }
         val activeCount = entries.count { isActiveState(it.state) }
         val totalCount = entries.size
@@ -284,11 +297,12 @@ class TransferBatchSessionTracker(
             val cleanAllDone = completedCount == totalCount &&
                 failedCount == 0 &&
                 cancelledCount == 0 &&
-                skippedCount == 0
+                skippedCount == 0 &&
+                unconfirmedCount == 0
             val phase = when {
                 cleanAllDone -> OperationPhase.COMPLETED
-                cancelledCount > 0 && failedCount == 0 && completedCount == 0 -> OperationPhase.CANCELLED
-                completedCount > 0 -> OperationPhase.PARTIAL
+                cancelledCount > 0 && failedCount == 0 && completedCount == 0 && unconfirmedCount == 0 -> OperationPhase.CANCELLED
+                completedCount > 0 || unconfirmedCount > 0 -> OperationPhase.PARTIAL
                 cancelledCount > 0 -> OperationPhase.CANCELLED
                 else -> OperationPhase.FAILED
             }
@@ -315,6 +329,7 @@ class TransferBatchSessionTracker(
                 failedCount = failedCount,
                 cancelledCount = cancelledCount,
                 skippedCount = skippedCount,
+                unconfirmedCount = unconfirmedCount,
                 confirmedBytes = confirmedBytes,
                 isIndeterminate = false,
                 isTerminal = true,
@@ -345,6 +360,7 @@ class TransferBatchSessionTracker(
                 failedCount = failedCount,
                 cancelledCount = cancelledCount,
                 skippedCount = skippedCount,
+                unconfirmedCount = unconfirmedCount,
                 confirmedBytes = 0L,
                 isIndeterminate = true,
                 isTerminal = false,
@@ -378,6 +394,7 @@ class TransferBatchSessionTracker(
             failedCount = failedCount,
             cancelledCount = cancelledCount,
             skippedCount = skippedCount,
+            unconfirmedCount = unconfirmedCount,
             confirmedBytes = confirmedBytes,
             isIndeterminate = false,
             isTerminal = false,
@@ -433,6 +450,7 @@ class TransferBatchSessionTracker(
     private fun statePriority(state: BatchItemState): Int = when (state) {
         BatchItemState.COMPLETED -> 5
         BatchItemState.FAILED, BatchItemState.TERMINAL_OTHER -> 4
+        BatchItemState.UNCONFIRMED -> 4
         BatchItemState.CANCELLED -> 4
         BatchItemState.SKIPPED -> 4
         BatchItemState.ACTIVE_RUNNING -> 2
@@ -487,6 +505,7 @@ fun Flow<TransferBatchSummary?>.paceBatchSummary(
                 next.failedCount != prev.failedCount ||
                 next.cancelledCount != prev.cancelledCount ||
                 next.skippedCount != prev.skippedCount ||
+                next.unconfirmedCount != prev.unconfirmedCount ||
                 next.isTerminal != prev.isTerminal ||
                 next.isIndeterminate != prev.isIndeterminate ||
                 next.percentage != prev.percentage ||

@@ -72,6 +72,39 @@ object UploadLifecycleLogger {
     fun cleanupDone(key: String, count: Int = 1, latencyMs: Long = 0L) {
         emit("upload ev=cleanup_done key=${shortKey(key)} n=$count lat_ms=${latencyMs.coerceAtLeast(0L)}")
     }
+
+    fun send404Enter(key: String, sinceSendMs: Long, allBytesSent: Boolean, hasUniqueId: Boolean) {
+        emit(
+            "upload ev=send_404_enter key=${shortKey(key)} since_send_ms=${sinceSendMs.coerceAtLeast(0L)} " +
+                "all_bytes=${if (allBytesSent) 1 else 0} has_uid=${if (hasUniqueId) 1 else 0}"
+        )
+    }
+
+    fun reconcileAttempt(key: String, attempt: Int, connected: Boolean) {
+        emit("upload ev=reconcile_try key=${shortKey(key)} try=$attempt conn=${if (connected) 1 else 0}")
+    }
+
+    fun reconcileHit(key: String, source: String, matchKind: String, pages: Int, elapsedMs: Long) {
+        emit(
+            "upload ev=reconcile_hit key=${shortKey(key)} src=$source kind=$matchKind " +
+                "pages=${pages.coerceAtLeast(0)} ms=${elapsedMs.coerceAtLeast(0L)}"
+        )
+    }
+
+    fun reconcileMiss(key: String, reason: String, attempts: Int, elapsedMs: Long) {
+        emit(
+            "upload ev=reconcile_miss key=${shortKey(key)} reason=$reason " +
+                "tries=${attempts.coerceAtLeast(0)} ms=${elapsedMs.coerceAtLeast(0L)}"
+        )
+    }
+
+    fun sendResultLag(key: String, lagMs: Long, late: Boolean) {
+        emit("upload ev=send_result_lag key=${shortKey(key)} lag_ms=${lagMs.coerceAtLeast(0L)} late=${if (late) 1 else 0}")
+    }
+
+    fun retryBlockedDuplicate(key: String, source: String) {
+        emit("upload ev=retry_blocked_dup key=${shortKey(key)} src=$source")
+    }
 }
 
 /**
