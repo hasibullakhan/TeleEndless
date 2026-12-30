@@ -3,6 +3,20 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.3 (2026-12-30)
+
+**STABLE RELEASE (`versionCode = 108`) — False-Fail / Duplicate Upload Fix & Home Crash Fix (Owner Phone-Tested on `3.18.3-beta.1`)**
+
+- **Upload False-Fail & Duplicate Prevention:**
+  - Unblocked `pendingMessageSends` immediately on `UpdateMessageSendSucceeded` inside `slotUpdates.collect` before the serial DB/manifest queue, eliminating confirmation lag during concurrent uploads on slow mobile data.
+  - Replaced premature red `"Upload failed"` on temporary-ID `404` responses with a neutral **Confirming with Telegram…** phase and bounded connected reconciliation (`3s, 8s, 15s, 30s, 60s, 90s`) scanning Room + multi-page `GetChatHistory` via `HomeUploadReconcile` (`remoteUniqueId` → exact caption + size → folder + name + size), guarded by a monotonic `preSendMaxConfirmedMsgId` floor so intentional manual re-picks still upload normally.
+  - Stopped deleting temporary messages and preserved pending metadata on uncertain confirmations; late-arriving `UpdateMessageSendSucceeded` events resolve cleanly without creating duplicates or inflating `failedCount` in the Home transfer banner.
+  - Added neutral **Unverified** state with **Check again** (reconciles first), unlocking explicit **Upload again** only when Telegram proves the file is absent; added hard reconcile gates before retries, stall resends, and auto-resume resends, fixed the async `UploadJobStore` overwrite race via `saveIfAbsent`/`upsert`, and added privacy-safe reconcile diagnostics (`send_404_enter`, `reconcile_*`, `send_result_lag`, `retry_blocked_dup`).
+- **Home `TextStringSimpleNode.draw` (`paragraph=null`) Crash Fix:**
+  - Stopped 60–120fps animated `Text` recomposition in `HomeIncomingListItem` and `HomeIncomingGridCard` (kept smooth progress animation inside graphical progress indicator lambdas only; percentage text reads discrete progress).
+  - Removed the `AnimatedVisibility(fade + slide)` `GraphicsLayer` wrapper around rapidly mutating `HomeTransferBanner` (`HomeTransferBatchCard`) and its redundant `.clip(...)` on `Surface`, while keeping Compose BOM locked at `2025.02.00`.
+- **Verification & Scope Lock:** Owner phone-tested and verified on `3.18.3-beta.1`. Vault, `GalleryTelegram`, Copy/Move, flood gate (`TelegramSendGate`), Delete/Trash, Room v8 schema, manifest format, `[ENC]`, package `com.awd.teledrive`, and stable-only updater remain untouched.
+
 ## 3.18.3-beta.1 (2026-12-29)
 
 **OWNER-ONLY BETA (`versionCode = 107`) — Upload Confirmation Reconciliation (Zero False-Fail / Duplicate Retries) + Home `TextStringSimpleNode` Crash Hardening (Not for Stable Auto-Update)**
