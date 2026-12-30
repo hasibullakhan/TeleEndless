@@ -7,7 +7,7 @@
 - Android app that stores your files in your own Telegram account (Telegram cloud storage)
 - Gallery backup, encrypted vault, Drive-style file manager
 - Free and open source (MIT), no ads, no tracking, no TeleEndless server
-- Latest stable release: v3.17.4
+- Latest stable release: v3.18.3
 
 ## Pages
 
