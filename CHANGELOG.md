@@ -3,6 +3,22 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.4-beta.2 (2027-01-01)
+
+**OWNER-ONLY BETA (`versionCode = 110`) — Active-Only Cloud Usage Total, Default TeleEndless Logo for All New Normal Channels, and Instant Cached Storage Stats (Not for Stable Auto-Update)**
+
+- **Cloud Usage Total Restored + Clear Drive Trash Labeling:**
+  - Restored `CloudUsage.totalBytes` and `CloudUsage.totalCount` to the original active formula (`Drive + Gallery backup + Vault`), excluding **Drive Trash** from total Cloud Usage across Cloud Storage Analysis, Home drawer, Settings, and Profile.
+  - Kept the **Drive Trash** row below Vault with exact real logical sizes and counts (including multi-part split files and trashed folders, zero estimates), tappable to open Drive Trash, with subtitle updated to **`Deleted Drive files · Not included in total`** (`Trash-এ থাকা Drive ফাইল · মোট হিসাবে ধরা নয়`).
+- **Default TeleEndless Logo on All New Normal Telegram Channels:**
+  - Generalized logo rendering and photo assignment into `ChannelLogoHelper` (`512×512` TeleEndless logo on solid white JPEG, 1 bounded retry after `1.5s` on transient failure, never modifies existing channels or chats with an existing photo, never blocks creation or backup).
+  - Applied automatically to newly created **Drive channel folders** (`createFolder`), **picker channel folders** (`createFolderForPicker`), and **Gallery backup channels** (`ensureChannel`), while keeping **Secure Folder** (`createSecureFolder`) untouched without a logo.
+- **Instant Cloud Storage Stats (Zero `0 B / 0 items` Flash):**
+  - Added atomic per-slot disk caching (`CloudUsageCacheStore` under `noBackupFilesDir/cloud_usage_cache/<slot>.json`, zero Room schema changes) and a hot singleton `CloudUsageRepository.state` `StateFlow` seeded synchronously from disk on Frame 1 while live Room/Gallery/Vault stats refresh in the background with `coalesceAfterFirst { 150L }` (0 ms first emission).
+  - On a first uncached load (before any snapshot exists on disk), Cloud Storage Analysis, Home drawer, Settings, and Profile now show **`Calculating…`** (`হিসাব হচ্ছে…`) instead of falsely flashing `0 B / 0 items`, then immediately switch to exact live numbers.
+  - Cleared per-slot cache cleanly on account slot removal in `AuthRepository.clearSlotData()`.
+- **Strict Scope & Freeze Lock:** Vault, `createSecureFolder()`, Copy/Move, upload/cancel, delete mutation (`DeleteHelpers`), Room v8 schema/`DriveDao`/`DatabaseModule`, cloud manifest format, `[ENC]`, package `com.awd.teledrive`, Compose BOM `2025.02.00`, stable-only updater, and website/CI files remain untouched.
+
 ## 3.18.4-beta.1 (2027-01-01)
 
 **OWNER-ONLY BETA (`versionCode = 109`) — Cloud Storage Analysis "Drive Trash" Row + Default TeleEndless Logo for New Gallery Backup Channels (Not for Stable Auto-Update)**

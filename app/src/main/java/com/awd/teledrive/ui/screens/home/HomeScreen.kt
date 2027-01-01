@@ -245,6 +245,7 @@ fun HomeScreen(
     val items = folderContent?.items ?: emptyList()
     val allFolders by viewModel.allFolders.collectAsState()
     val totalStorageUsed by viewModel.totalStorageUsed.collectAsState()
+    val isStorageUsageLoaded by viewModel.isStorageUsageLoaded.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val sortOrder by viewModel.sortOrder.collectAsState()
@@ -491,6 +492,7 @@ fun HomeScreen(
         listLoadError = listLoadError,
         onRetryListLoad = viewModel::retryListLoad,
         totalStorageUsed = totalStorageUsed,
+        isStorageUsageLoaded = isStorageUsageLoaded,
         userProfile = userProfile,
         searchQuery = searchQuery,
         sortOrder = sortOrder,
@@ -585,6 +587,7 @@ fun HomeContent(
     listLoadError: String? = null,
     onRetryListLoad: () -> Unit = {},
     totalStorageUsed: Long,
+    isStorageUsageLoaded: Boolean = true,
     userProfile: TelegramUserProfile? = null,
     searchQuery: String,
     sortOrder: SortOrder,
@@ -2186,7 +2189,7 @@ fun HomeContent(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Text(
-                            text = "${formatSize(totalStorageUsed)} of Unlimited used",
+                            text = if (isStorageUsageLoaded) "${formatSize(totalStorageUsed)} of Unlimited used" else stringResource(R.string.cloud_usage_calculating),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

@@ -3397,7 +3397,7 @@ class DriveRepository @Inject constructor(
             foldersMetaFlow,
             _folderColorVersion
         ) { _, _, meta, _ -> meta }
-            .debounce(150L)
+            .coalesceAfterFirst { 150L }
             .map { meta ->
                 val allNonSplitAggs = driveDao.getAllNonSplitFolderAggregates()
                 val activeNonSplitAggs = driveDao.getActiveNonSplitFolderAggregates()
@@ -4767,12 +4767,48 @@ class DriveRepository @Inject constructor(
                         )
                     )
                 )
+                launchDefaultChannelLogoBestEffort(slot, chat)
             } else {
                 _optimisticFolders.update { list -> list.filterNot { it.tempKey == tempKey } }
                 kotlinx.coroutines.withContext(Dispatchers.Main) {
                     Toast.makeText(context, context.getString(R.string.folder_create_failed), Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+    }
+
+    /**
+     * Best-effort: sets the default 512x512 TeleEndless logo on a newly created Drive channel
+     * folder without ever blocking creation or modifying existing channels/photos.
+     */
+    private fun launchDefaultChannelLogoBestEffort(slot: String, chat: TdApi.Chat) {
+        if (chat.id == 0L || chat.photo != null) return
+        val cleanSlot = slot.ifBlank { "default" }
+        scope.launch(Dispatchers.IO) {
+            com.awd.teledrive.core.utils.ChannelLogoHelper.applyDefaultLogoForNewChannel(
+                isNewlyCreated = true,
+                chatId = chat.id,
+                hasExistingPhoto = chat.photo != null,
+                prepareFile = { com.awd.teledrive.core.utils.ChannelLogoHelper.prepareDefaultLogoJpeg(context) },
+                setPhoto = { chatId, file ->
+                    val req = TdApi.SetChatPhoto(
+                        chatId,
+                        TdApi.InputChatPhotoStatic(TdApi.InputFileLocal(file.absolutePath))
+                    )
+                    when (val res = withTimeoutOrNull(20_000L) { sendForAccount(cleanSlot, req) }) {
+                        is TdApi.Ok -> true
+                        is TdApi.Error -> {
+                            Log.w("DriveRepo", "Could not set Drive channel logo: ${res.code} ${res.message}")
+                            false
+                        }
+                        else -> {
+                            Log.w("DriveRepo", "Could not set Drive channel logo: no answer")
+                            false
+                        }
+                    }
+                },
+                onWarn = { msg -> Log.w("DriveRepo", msg) }
+            )
         }
     }
 
@@ -4839,8 +4875,10 @@ class DriveRepository @Inject constructor(
                 }
             }
         } else {
+            val slot = accountDatabaseManager.activeSlotId.value.ifBlank { "default" }
             telegramClient.send(TdApi.CreateNewSupergroupChat(trimmed, false, true, DRIVE_FOLDER_DESCRIPTION, null, 0, false)) { result ->
                 if (result is TdApi.Chat) {
+                    launchDefaultChannelLogoBestEffort(slot, result)
                     scope.launch {
                         driveDao.insertItems(
                             listOf(
@@ -14451,7 +14489,7 @@ class DriveRepository @Inject constructor(
             foldersMetaFlow,
             _folderColorVersion
         ) { _, meta, _ -> meta }
-            .debounce(150L)
+            .coalesceAfterFirst { 150L }
             .map { meta ->
                 val activeCatAggs = driveDao.getActiveNonSplitCloudCategoryAggregates().filter { row ->
                     isFileContainerInActiveDrive(

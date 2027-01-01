@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.drinkless.tdlib.TdApi
@@ -61,12 +63,25 @@ class SettingsViewModel @Inject constructor(
     val internalCacheSize: StateFlow<Long> = driveRepository.getInternalCacheSize()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
-    val cloudStats = driveRepository.getCloudFileTypeStats()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val cloudUsageState: StateFlow<com.awd.teledrive.data.repository.CloudUsageState> =
+        cloudUsageRepository.state
 
-    /** Drive + Gallery + Vault. */
+    val cloudStats = cloudUsageRepository.state
+        .map { it.driveTypeStats }
+        .distinctUntilChanged()
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            cloudUsageRepository.state.value.driveTypeStats
+        )
+
+    /** Active cloud usage: Drive + Gallery + Vault (Drive Trash is tracked separately in binBytes/binCount). */
     val cloudUsage = cloudUsageRepository.usage
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.awd.teledrive.data.repository.CloudUsage())
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            cloudUsageRepository.state.value.usage
+        )
 
     private val _cacheStatistics = MutableStateFlow(SettingsRepository.CacheStatistics())
     val cacheStatistics = _cacheStatistics.asStateFlow()

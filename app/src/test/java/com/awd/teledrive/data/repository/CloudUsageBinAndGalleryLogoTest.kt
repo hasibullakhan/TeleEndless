@@ -1,11 +1,14 @@
 package com.awd.teledrive.data.repository
 
+import com.awd.teledrive.core.utils.ChannelLogoHelper
 import com.awd.teledrive.data.local.DriveDao
 import com.awd.teledrive.gallery.GalleryChannelLogoHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -13,11 +16,14 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 
 /**
- * Unit tests for 3.18.4-beta.1:
+ * Unit tests for 3.18.4-beta.2:
  * - Feature 1: Drive Trash (Bin) exact byte/item accounting (non-split, multi-part split logical
- *   sizes, trashed folders, manifest-trashed containers, Drive <-> Trash total invariance, CloudUsage sum).
- * - Feature 2: Gallery backup channel default TeleEndless logo (new-channel-only guard, fail-safe
- *   swallowing so backup is never blocked, CancellationException propagation).
+ *   sizes, trashed folders, manifest-trashed containers, Drive <-> Trash invariance, and active-only
+ *   CloudUsage total excluding Drive Trash).
+ * - Feature 2: Default TeleEndless logo for newly created Drive/Gallery channels (new-channel-only
+ *   guard, existing-photo guard, bounded retry on transient failure, fail-safe swallowing, and
+ *   CancellationException propagation).
+ * - Feature 3: CloudUsageCacheStore atomic per-slot persistence, slot isolation, and corrupt-file recovery.
  */
 class CloudUsageBinAndGalleryLogoTest {
 
@@ -29,7 +35,7 @@ class CloudUsageBinAndGalleryLogoTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun cloudUsage_totalsIncludeBin_andStayConsistentWhenEmpty() {
+    fun cloudUsage_totalsExcludeBin_andPreserveOriginalActiveFormula() {
         val emptyBin = CloudUsage(
             driveBytes = 27_500_000_000L,
             driveCount = 7_128,
@@ -43,17 +49,20 @@ class CloudUsageBinAndGalleryLogoTest {
         assertEquals(37_984_400_000L, emptyBin.totalBytes)
         assertEquals(10_178, emptyBin.totalCount)
 
-        val withBin = emptyBin.copy(binBytes = 2_150_000_000L, binCount = 42)
+        // Adding Drive Trash must NOT inflate Cloud Usage total (stays Drive + Gallery + Vault)
+        val withBin = emptyBin.copy(binBytes = 24_800_000_000L, binCount = 6_555)
         assertEquals(
-            withBin.driveBytes + withBin.galleryBytes + withBin.vaultBytes + withBin.binBytes,
+            withBin.driveBytes + withBin.galleryBytes + withBin.vaultBytes,
             withBin.totalBytes
         )
         assertEquals(
-            withBin.driveCount + withBin.galleryCount + withBin.vaultCount + withBin.binCount,
+            withBin.driveCount + withBin.galleryCount + withBin.vaultCount,
             withBin.totalCount
         )
-        assertEquals(40_134_400_000L, withBin.totalBytes)
-        assertEquals(10_220, withBin.totalCount)
+        assertEquals(37_984_400_000L, withBin.totalBytes)
+        assertEquals(10_178, withBin.totalCount)
+        assertEquals(24_800_000_000L, withBin.binBytes)
+        assertEquals(6_555, withBin.binCount)
     }
 
     @Test
@@ -354,17 +363,22 @@ class CloudUsageBinAndGalleryLogoTest {
         assertFalse(resB)
         assertEquals(2, warnings.size)
 
-        // Case C: setPhoto throws
+        // Case C: setPhoto throws on both attempts (1 initial + 1 retry)
         val logoFile = tmp.newFile("logo_fail.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        var attempts = 0
         val resC = GalleryChannelLogoHelper.applyDefaultLogoForNewChannel(
             isNewlyCreated = true,
             chatId = -100111L,
             prepareFile = { logoFile },
-            setPhoto = { _, _ -> throw RuntimeException("TDLib error") },
+            setPhoto = { _, _ ->
+                attempts++
+                throw RuntimeException("TDLib error")
+            },
             onWarn = { warnings += it }
         )
         assertFalse(resC)
-        assertEquals(3, warnings.size)
+        assertEquals(ChannelLogoHelper.DEFAULT_MAX_ATTEMPTS, attempts)
+        assertEquals(2 + ChannelLogoHelper.DEFAULT_MAX_ATTEMPTS, warnings.size)
     }
 
     @Test(expected = CancellationException::class)
@@ -398,6 +412,133 @@ class CloudUsageBinAndGalleryLogoTest {
         )
         assertFalse(applied)
         assertFalse(called)
+    }
+
+    @Test
+    fun channelLogo_existingPhoto_neverCallsPrepareOrSetPhoto() = runBlocking {
+        var prepareCalled = false
+        var setPhotoCalled = false
+        val applied = ChannelLogoHelper.applyDefaultLogoForNewChannel(
+            isNewlyCreated = true,
+            chatId = -100555L,
+            hasExistingPhoto = true,
+            retryDelayMs = 0L,
+            prepareFile = {
+                prepareCalled = true
+                tmp.newFile("unused.jpg").apply { writeBytes(byteArrayOf(1, 2)) }
+            },
+            setPhoto = { _, _ ->
+                setPhotoCalled = true
+                true
+            },
+            onWarn = {}
+        )
+        assertFalse(applied)
+        assertFalse(prepareCalled)
+        assertFalse(setPhotoCalled)
+    }
+
+    @Test
+    fun channelLogo_transientFailure_retriesOnceAndSucceeds() = runBlocking {
+        val logoFile = tmp.newFile("logo_retry.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val warnings = mutableListOf<String>()
+        var attempts = 0
+
+        val applied = ChannelLogoHelper.applyDefaultLogoForNewChannel(
+            isNewlyCreated = true,
+            chatId = -100777L,
+            hasExistingPhoto = false,
+            maxAttempts = 2,
+            retryDelayMs = 0L,
+            prepareFile = { logoFile },
+            setPhoto = { _, _ ->
+                attempts++
+                if (attempts == 1) false else true
+            },
+            onWarn = { warnings += it }
+        )
+
+        assertTrue(applied)
+        assertEquals(2, attempts)
+        assertTrue(warnings.isEmpty())
+    }
+
+    @Test(expected = CancellationException::class)
+    fun channelLogo_cancellationDuringSetPhoto_isRethrown() {
+        runBlocking {
+            val logoFile = tmp.newFile("logo_cancel.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            ChannelLogoHelper.applyDefaultLogoForNewChannel(
+                isNewlyCreated = true,
+                chatId = -100888L,
+                retryDelayMs = 0L,
+                prepareFile = { logoFile },
+                setPhoto = { _, _ -> throw CancellationException("cancelled") },
+                onWarn = {}
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Feature 3: CloudUsageCacheStore (Instant per-slot disk cache)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun cloudUsageCache_saveAndLoad_roundTripsUsageAndDriveTypeStats() {
+        val cacheDir = tmp.newFolder("cloud_usage_cache_rt")
+        val store = CloudUsageCacheStore(cacheDir)
+        val usage = CloudUsage(
+            driveBytes = 27_500_000_000L,
+            driveCount = 7_128,
+            galleryBytes = 10_000_000_000L,
+            galleryCount = 2_556,
+            vaultBytes = 484_400_000L,
+            vaultCount = 497,
+            binBytes = 24_800_000_000L,
+            binCount = 6_555
+        )
+        val typeStats = listOf(
+            DriveDao.FileTypeStat(category = "Images", totalSize = 4_800_000_000L, count = 5_777),
+            DriveDao.FileTypeStat(category = "Videos", totalSize = 19_700_000_000L, count = 535)
+        )
+
+        store.save("acc_1", CloudUsageCacheSnapshot.fromLive(usage, typeStats, nowMs = 1_700_000_000_000L))
+        val loaded = store.load("acc_1")
+        assertNotNull(loaded)
+        assertEquals(usage, loaded!!.toCloudUsage())
+        assertEquals(typeStats, loaded.toFileTypeStats())
+        assertEquals(37_984_400_000L, loaded.toCloudUsage().totalBytes)
+        assertEquals(10_181, loaded.toCloudUsage().totalCount)
+    }
+
+    @Test
+    fun cloudUsageCache_isolatesPerSlot_andDeletesCleanly() {
+        val cacheDir = tmp.newFolder("cloud_usage_cache_slots")
+        val store = CloudUsageCacheStore(cacheDir)
+        val usageA = CloudUsage(driveBytes = 1_000L, driveCount = 2, binBytes = 500L, binCount = 1)
+        val usageB = CloudUsage(driveBytes = 9_000L, driveCount = 9, galleryBytes = 3_000L, galleryCount = 4)
+
+        store.save("slot_a", CloudUsageCacheSnapshot.fromLive(usageA, emptyList(), nowMs = 100L))
+        store.save("slot_b", CloudUsageCacheSnapshot.fromLive(usageB, emptyList(), nowMs = 200L))
+
+        assertEquals(usageA, store.load("slot_a")?.toCloudUsage())
+        assertEquals(usageB, store.load("slot_b")?.toCloudUsage())
+        assertNull(store.load("slot_missing"))
+
+        store.deleteForSlot("slot_a")
+        assertNull(store.load("slot_a"))
+        assertEquals(usageB, store.load("slot_b")?.toCloudUsage())
+    }
+
+    @Test
+    fun cloudUsageCache_corruptJson_returnsNullAndCleansUpFile() {
+        val cacheDir = tmp.newFolder("cloud_usage_cache_corrupt")
+        val corruptFile = File(cacheDir, "slot_bad.json").apply {
+            writeText("{not valid json!!!")
+        }
+        val store = CloudUsageCacheStore(cacheDir)
+
+        assertNull(store.load("slot_bad"))
+        assertFalse(corruptFile.exists())
     }
 
     private fun splitRow(

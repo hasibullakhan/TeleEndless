@@ -93,6 +93,7 @@ fun ProfileScreen(
     val savedAccounts by viewModel.savedAccounts.collectAsState()
     val activeSlotId by viewModel.activeSlotId.collectAsState()
     val totalStorageUsed by homeViewModel.totalStorageUsed.collectAsState()
+    val isStorageUsageLoaded by homeViewModel.isStorageUsageLoaded.collectAsState()
     val context = LocalContext.current
 
     var showLogoutConfirm by remember { mutableStateOf(false) }
@@ -434,7 +435,11 @@ fun ProfileScreen(
                     val usernameStr = userProfile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
                         ?: stringResource(R.string.not_set)
                     val userIdStr = userProfile?.id?.takeIf { it != 0L }?.toString() ?: "-"
-                    val cloudStr = formatProfileSize(totalStorageUsed)
+                    val cloudStr = if (isStorageUsageLoaded) {
+                        formatProfileSize(totalStorageUsed)
+                    } else {
+                        stringResource(R.string.cloud_usage_calculating)
+                    }
                     val bioStr = userProfile?.bio?.takeIf { it.isNotBlank() } ?: stringResource(R.string.no_bio)
 
                     Row(

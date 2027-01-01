@@ -639,6 +639,9 @@ class AuthRepository @Inject constructor(
         try {
             MoveCopyJobStore(File(context.noBackupFilesDir, "move_copy_jobs")).deleteForSlot(clean)
         } catch (_: Exception) {}
+        try {
+            CloudUsageCacheStore(File(context.noBackupFilesDir, "cloud_usage_cache")).deleteForSlot(clean)
+        } catch (_: Exception) {}
         try { File(context.noBackupFilesDir, "drive_key_tmp").deleteRecursively() } catch (_: Exception) {}
         try { File(context.filesDir, "offline_files/$clean").deleteRecursively() } catch (_: Exception) {}
         if (_savedAccounts.value.none { it.slotId != clean }) {

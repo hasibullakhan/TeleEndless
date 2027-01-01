@@ -58,8 +58,10 @@ fun CloudAnalysisScreen(
     onOpenBin: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
-    val cloudStats by viewModel.cloudStats.collectAsState()
-    val cloudUsage by viewModel.cloudUsage.collectAsState()
+    val usageState by viewModel.cloudUsageState.collectAsState()
+    val cloudUsage = usageState.usage
+    val cloudStats = usageState.driveTypeStats
+    val isLoaded = usageState.isLoaded
 
     Scaffold(
         topBar = {
@@ -80,9 +82,10 @@ fun CloudAnalysisScreen(
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
         ) {
-            // The whole account: Drive + Gallery backups + Vault + Drive Trash.
+            // Active account usage: Drive + Gallery backups + Vault (Drive Trash is shown separately).
             val totalSize = cloudUsage.totalBytes
             val totalCount = cloudUsage.totalCount
+            val calculatingLabel = stringResource(R.string.cloud_usage_calculating)
 
             Column(
                 modifier = Modifier
@@ -96,12 +99,12 @@ fun CloudAnalysisScreen(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = formatSize(totalSize),
-                    style = MaterialTheme.typography.displayMedium,
+                    text = if (isLoaded) formatSize(totalSize) else calculatingLabel,
+                    style = if (isLoaded) MaterialTheme.typography.displayMedium else MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = stringResource(R.string.items_count, totalCount),
+                    text = if (isLoaded) stringResource(R.string.items_count, totalCount) else "",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -147,7 +150,8 @@ fun CloudAnalysisScreen(
                 count = cloudUsage.driveCount,
                 size = cloudUsage.driveBytes,
                 color = Color(0xFF2196F3),
-                description = stringResource(R.string.cloud_part_drive_desc)
+                description = stringResource(R.string.cloud_part_drive_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Default.PhotoLibrary,
@@ -155,7 +159,8 @@ fun CloudAnalysisScreen(
                 count = cloudUsage.galleryCount,
                 size = cloudUsage.galleryBytes,
                 color = Color(0xFF4CAF50),
-                description = stringResource(R.string.cloud_part_gallery_desc)
+                description = stringResource(R.string.cloud_part_gallery_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Default.Lock,
@@ -163,7 +168,8 @@ fun CloudAnalysisScreen(
                 count = cloudUsage.vaultCount,
                 size = cloudUsage.vaultBytes,
                 color = Color(0xFF9C27B0),
-                description = stringResource(R.string.cloud_part_vault_desc)
+                description = stringResource(R.string.cloud_part_vault_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Outlined.Delete,
@@ -172,6 +178,7 @@ fun CloudAnalysisScreen(
                 size = cloudUsage.binBytes,
                 color = Color(0xFFE53935),
                 description = stringResource(R.string.cloud_part_drive_trash_desc),
+                isLoading = !isLoaded,
                 onClick = onOpenBin,
                 modifier = Modifier.testTag("cloud_analysis_drive_trash_row")
             )
@@ -221,7 +228,8 @@ fun CloudAnalysisScreen(
                 count = photoStat?.count ?: 0,
                 size = photoStat?.totalSize ?: 0L,
                 color = Color(0xFF4CAF50),
-                description = stringResource(R.string.cloud_category_images_desc)
+                description = stringResource(R.string.cloud_category_images_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Default.VideoFile,
@@ -229,7 +237,8 @@ fun CloudAnalysisScreen(
                 count = videoStat?.count ?: 0,
                 size = videoStat?.totalSize ?: 0L,
                 color = Color(0xFFE91E63),
-                description = stringResource(R.string.cloud_category_videos_desc)
+                description = stringResource(R.string.cloud_category_videos_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Default.AudioFile,
@@ -237,7 +246,8 @@ fun CloudAnalysisScreen(
                 count = audioStat?.count ?: 0,
                 size = audioStat?.totalSize ?: 0L,
                 color = Color(0xFFFF9800),
-                description = stringResource(R.string.cloud_category_audio_desc)
+                description = stringResource(R.string.cloud_category_audio_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Default.Description,
@@ -245,7 +255,8 @@ fun CloudAnalysisScreen(
                 count = docStat?.count ?: 0,
                 size = docStat?.totalSize ?: 0L,
                 color = Color(0xFF2196F3),
-                description = stringResource(R.string.cloud_category_documents_desc)
+                description = stringResource(R.string.cloud_category_documents_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Default.Android,
@@ -253,7 +264,8 @@ fun CloudAnalysisScreen(
                 count = apkStat?.count ?: 0,
                 size = apkStat?.totalSize ?: 0L,
                 color = Color(0xFF3DDC84),
-                description = stringResource(R.string.cloud_category_apks_desc)
+                description = stringResource(R.string.cloud_category_apks_desc),
+                isLoading = !isLoaded
             )
             AnalysisItem(
                 icon = Icons.Default.FolderZip,
@@ -261,7 +273,8 @@ fun CloudAnalysisScreen(
                 count = otherCount,
                 size = otherSize,
                 color = Color(0xFF9C27B0),
-                description = stringResource(R.string.cloud_category_others_desc)
+                description = stringResource(R.string.cloud_category_others_desc),
+                isLoading = !isLoaded
             )
             
             Spacer(modifier = Modifier.height(32.dp))
@@ -277,16 +290,22 @@ fun AnalysisItem(
     size: Long,
     color: Color,
     description: String,
+    isLoading: Boolean = false,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val calculatingLabel = stringResource(R.string.cloud_usage_calculating)
     ListItem(
         modifier = if (onClick != null) modifier.clickable(onClick = onClick) else modifier,
         headlineContent = { Text(label) },
         supportingContent = { 
             Column {
                 Text(description, style = MaterialTheme.typography.bodySmall)
-                Text(stringResource(R.string.items_count, count), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                Text(
+                    text = if (isLoading) calculatingLabel else stringResource(R.string.items_count, count),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline
+                )
             }
         },
         leadingContent = { 
@@ -302,9 +321,9 @@ fun AnalysisItem(
         trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = formatSize(size),
+                    text = if (isLoading) calculatingLabel else formatSize(size),
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = if (isLoading) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
                 )
                 if (onClick != null) {
                     Spacer(modifier = Modifier.width(4.dp))

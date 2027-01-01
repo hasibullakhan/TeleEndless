@@ -166,16 +166,24 @@ class HomeViewModel @Inject constructor(
     }
     fun confirmDeleteMovedSourceChannel(channelChatId: Long) = driveRepository.confirmDeleteMovedSourceChannel(channelChatId)
 
-    /** The whole account's cloud usage: Drive + Gallery + Vault. */
-    val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.usage.map { it.totalBytes }
-        .retryWhen { error, attempt ->
-            if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
-            com.awd.teledrive.core.CrashLog.record("home_storage_flow failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
-            if (attempt >= com.awd.teledrive.data.repository.VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
-            kotlinx.coroutines.delay(com.awd.teledrive.data.repository.VerificationPolicy.flowRetryBackoffMs(attempt))
-            true
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+    /** Active cloud usage: Drive + Gallery + Vault (seeded immediately from per-slot cache). */
+    val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.state
+        .map { it.usage.totalBytes }
+        .distinctUntilChanged()
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            cloudUsageRepository.state.value.usage.totalBytes
+        )
+
+    val isStorageUsageLoaded: StateFlow<Boolean> = cloudUsageRepository.state
+        .map { it.isLoaded }
+        .distinctUntilChanged()
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            cloudUsageRepository.state.value.isLoaded
+        )
 
     val allFolders: StateFlow<List<DriveItem.Folder>> = driveRepository.getAllAvailableFolders()
         .retryWhen { error, attempt ->

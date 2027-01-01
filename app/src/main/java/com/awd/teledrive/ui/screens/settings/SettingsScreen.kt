@@ -143,6 +143,7 @@ data class SettingsUiState(
     val isAppLockEnabled: Boolean,
     val appLockDelayMs: Long = 60_000L,
     val totalStorageUsed: Long,
+    val isStorageUsageLoaded: Boolean = true,
     val internalCacheSize: Long,
     val cacheSizeLimit: Long,
     val currentLanguage: String,
@@ -187,6 +188,7 @@ fun SettingsScreen(
     val isAppLockEnabled by securityViewModel.isAppLockEnabled.collectAsState()
     val appLockDelayMs by securityViewModel.lockDelayMs.collectAsState()
     val totalStorageUsed by homeViewModel.totalStorageUsed.collectAsState()
+    val isStorageUsageLoaded by homeViewModel.isStorageUsageLoaded.collectAsState()
     val internalCacheSize by viewModel.internalCacheSize.collectAsState()
     val cacheSizeLimit by viewModel.cacheSizeLimit.collectAsState()
     val currentLanguage by viewModel.currentLanguage.collectAsState()
@@ -255,6 +257,7 @@ fun SettingsScreen(
         isAppLockEnabled = isAppLockEnabled,
         appLockDelayMs = appLockDelayMs,
         totalStorageUsed = totalStorageUsed,
+        isStorageUsageLoaded = isStorageUsageLoaded,
         internalCacheSize = internalCacheSize,
         cacheSizeLimit = cacheSizeLimit,
         currentLanguage = currentLanguage,
@@ -947,7 +950,11 @@ fun SettingsContent(
                 SettingsClickableRow(
                     icon = Icons.Default.Cloud,
                     title = stringResource(R.string.cloud_usage),
-                    subtitle = stringResource(R.string.cloud_usage_subtitle, formatSize(uiState.totalStorageUsed)),
+                    subtitle = if (uiState.isStorageUsageLoaded) {
+                        stringResource(R.string.cloud_usage_subtitle, formatSize(uiState.totalStorageUsed))
+                    } else {
+                        stringResource(R.string.cloud_usage_calculating)
+                    },
                     accent = SettingsAccent.Blue,
                     onClick = onNavigateToCloudAnalysis
                 )
