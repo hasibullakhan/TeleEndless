@@ -20,15 +20,18 @@ data class CloudUsage(
     val galleryBytes: Long = 0L,
     val galleryCount: Int = 0,
     val vaultBytes: Long = 0L,
-    val vaultCount: Int = 0
+    val vaultCount: Int = 0,
+    val binBytes: Long = 0L,
+    val binCount: Int = 0
 ) {
-    val totalBytes: Long get() = driveBytes + galleryBytes + vaultBytes
-    val totalCount: Int get() = driveCount + galleryCount + vaultCount
+    val totalBytes: Long get() = driveBytes + galleryBytes + vaultBytes + binBytes
+    val totalCount: Int get() = driveCount + galleryCount + vaultCount + binCount
 }
 
 /**
- * Cloud usage of the whole account: Drive files, Gallery backups (every place they are kept) and
- * Vault files. Gallery and Vault have their own storage, so they are added here, not in the Drive.
+ * Cloud usage of the whole account: Drive files, Gallery backups (every place they are kept),
+ * Vault files, and Drive Trash (Bin). Gallery and Vault have their own storage, so they are added
+ * here, not in Drive.
  */
 @Singleton
 class CloudUsageRepository @Inject constructor(
@@ -49,14 +52,21 @@ class CloudUsageRepository @Inject constructor(
         vaultStore.usage(slot)
     }
 
-    val usage: Flow<CloudUsage> = combine(driveRepository.getCloudFileTypeStats(), gallery, vault) { drive, g, v ->
+    val usage: Flow<CloudUsage> = combine(
+        driveRepository.getCloudFileTypeStats(),
+        gallery,
+        vault,
+        driveRepository.getDriveBinStats()
+    ) { drive, g, v, bin ->
         CloudUsage(
             driveBytes = drive.sumOf { it.totalSize },
             driveCount = drive.sumOf { it.count },
             galleryBytes = g.first,
             galleryCount = g.second,
             vaultBytes = v.first,
-            vaultCount = v.second
+            vaultCount = v.second,
+            binBytes = bin.totalSize,
+            binCount = bin.count
         )
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
 }

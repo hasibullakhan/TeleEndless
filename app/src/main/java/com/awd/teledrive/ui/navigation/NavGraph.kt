@@ -361,7 +361,18 @@ fun NavGraph(navController: NavHostController) {
                 CacheDetailsScreen(onBack = { navController.popBackStack() })
             }
             composable(Screen.CloudAnalysis.route) {
-                CloudAnalysisScreen(onBack = { navController.popBackStack() })
+                CloudAnalysisScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenBin = {
+                        com.awd.teledrive.MainActivity.openHomeSection(
+                            com.awd.teledrive.ui.screens.home.HomeSection.TRASH
+                        )
+                        navController.navigate(Screen.Home.route) {
+                            popUpTo(Screen.Home.route)
+                            launchSingleTop = true
+                        }
+                    }
+                )
             }
             composable(Screen.Feedback.route) {
                 com.awd.teledrive.ui.screens.feedback.FeedbackScreen(onBack = { navController.popBackStack() })

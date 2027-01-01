@@ -265,6 +265,7 @@ fun HomeScreen(
     val isGridView by viewModel.isGridView.collectAsState()
     val connectivityStatus by viewModel.connectivityStatus.collectAsState()
     val pendingShortcut by com.awd.teledrive.MainActivity.pendingShortcutFolder.collectAsState()
+    val pendingHomeSection by com.awd.teledrive.MainActivity.pendingHomeSection.collectAsState()
     val pendingSharedUris by com.awd.teledrive.MainActivity.pendingSharedUris.collectAsState()
     val pendingSharedFiles by com.awd.teledrive.MainActivity.pendingSharedFiles.collectAsState()
     val isStagingSharedFiles by com.awd.teledrive.MainActivity.isStagingSharedFiles.collectAsState()
@@ -274,6 +275,13 @@ fun HomeScreen(
             viewModel.setSection(HomeSection.HOME)
             viewModel.navigateToFolder(target.chatId, target.virtualId, target.folderName)
             com.awd.teledrive.MainActivity.clearPendingShortcutFolder()
+        }
+    }
+
+    LaunchedEffect(pendingHomeSection) {
+        pendingHomeSection?.let { section ->
+            viewModel.setSection(section)
+            com.awd.teledrive.MainActivity.clearPendingHomeSection()
         }
     }
 

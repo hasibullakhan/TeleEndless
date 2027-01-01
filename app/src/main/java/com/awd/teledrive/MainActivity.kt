@@ -108,6 +108,17 @@ class MainActivity : AppCompatActivity() {
 
         val pendingShortcutFolder = _pendingShortcutFolder.asStateFlow()
 
+        private val _pendingHomeSection = MutableStateFlow<com.awd.teledrive.ui.screens.home.HomeSection?>(null)
+        val pendingHomeSection = _pendingHomeSection.asStateFlow()
+
+        fun openHomeSection(section: com.awd.teledrive.ui.screens.home.HomeSection) {
+            _pendingHomeSection.value = section
+        }
+
+        fun clearPendingHomeSection() {
+            _pendingHomeSection.value = null
+        }
+
         private val _pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())
         val pendingSharedUris = _pendingSharedUris.asStateFlow()
 

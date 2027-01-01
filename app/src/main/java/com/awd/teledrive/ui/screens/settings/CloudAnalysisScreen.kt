@@ -1,6 +1,7 @@
 package com.awd.teledrive.ui.screens.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Cloud
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -42,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -51,6 +55,7 @@ import com.awd.teledrive.R
 @Composable
 fun CloudAnalysisScreen(
     onBack: () -> Unit,
+    onOpenBin: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val cloudStats by viewModel.cloudStats.collectAsState()
@@ -75,7 +80,7 @@ fun CloudAnalysisScreen(
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
         ) {
-            // The whole account: Drive + Gallery backups + Vault.
+            // The whole account: Drive + Gallery backups + Vault + Drive Trash.
             val totalSize = cloudUsage.totalBytes
             val totalCount = cloudUsage.totalCount
 
@@ -159,6 +164,16 @@ fun CloudAnalysisScreen(
                 size = cloudUsage.vaultBytes,
                 color = Color(0xFF9C27B0),
                 description = stringResource(R.string.cloud_part_vault_desc)
+            )
+            AnalysisItem(
+                icon = Icons.Outlined.Delete,
+                label = stringResource(R.string.cloud_part_drive_trash),
+                count = cloudUsage.binCount,
+                size = cloudUsage.binBytes,
+                color = Color(0xFFE53935),
+                description = stringResource(R.string.cloud_part_drive_trash_desc),
+                onClick = onOpenBin,
+                modifier = Modifier.testTag("cloud_analysis_drive_trash_row")
             )
 
             HorizontalDivider()
@@ -261,9 +276,12 @@ fun AnalysisItem(
     count: Int,
     size: Long,
     color: Color,
-    description: String
+    description: String,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
 ) {
     ListItem(
+        modifier = if (onClick != null) modifier.clickable(onClick = onClick) else modifier,
         headlineContent = { Text(label) },
         supportingContent = { 
             Column {
@@ -282,11 +300,22 @@ fun AnalysisItem(
             }
         },
         trailingContent = {
-            Text(
-                text = formatSize(size),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = formatSize(size),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (onClick != null) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     )
 }

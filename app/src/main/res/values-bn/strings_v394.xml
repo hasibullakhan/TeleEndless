@@ -42,6 +42,8 @@
     <string name="cloud_part_gallery_desc">ফোন থেকে ব্যাকআপ হওয়া ছবি আর ভিডিও</string>
     <string name="cloud_part_vault">Vault</string>
     <string name="cloud_part_vault_desc">এনক্রিপ্টেড ফাইল। Vault খুললে প্রতিবার আপডেট হয়।</string>
+    <string name="cloud_part_drive_trash">Drive Trash</string>
+    <string name="cloud_part_drive_trash_desc">Trash-এ থাকা ডিলিট করা Drive ফাইল</string>
     <string name="cloud_drive_types_title">Drive-এর ফাইল, ধরন অনুযায়ী</string>
 
     <!-- Camera upload -->

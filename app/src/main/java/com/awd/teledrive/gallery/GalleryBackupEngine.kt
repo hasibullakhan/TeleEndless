@@ -443,6 +443,13 @@ class GalleryBackupEngine @Inject constructor(
             return null
         }
         settingsStore.update(s) { it.copy(galleryChatId = id) }
+        GalleryChannelLogoHelper.applyDefaultLogoForNewChannel(
+            isNewlyCreated = true,
+            chatId = id,
+            prepareFile = { GalleryChannelLogoHelper.prepareDefaultLogoJpeg(context) },
+            setPhoto = { chatId, file -> telegram.setChannelPhoto(s, chatId, file) },
+            onWarn = { msg -> Log.w(TAG, msg) }
+        )
         return id
     }
 

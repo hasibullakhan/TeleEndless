@@ -42,6 +42,8 @@
     <string name="cloud_part_gallery_desc">Photos and videos backed up from your phone</string>
     <string name="cloud_part_vault">Vault</string>
     <string name="cloud_part_vault_desc">Encrypted files. Updated each time you open the Vault.</string>
+    <string name="cloud_part_drive_trash">Drive Trash</string>
+    <string name="cloud_part_drive_trash_desc">Deleted Drive files in Trash</string>
     <string name="cloud_drive_types_title">Drive files by type</string>
 
     <!-- Camera upload -->

@@ -286,6 +286,36 @@ class GalleryTelegram @Inject constructor(
         }
     }
 
+    /**
+     * Best-effort: sets the profile photo on a newly created Gallery channel.
+     * Never throws; returns true only when TDLib responds with [TdApi.Ok].
+     */
+    suspend fun setChannelPhoto(slot: String, chatId: Long, photoFile: File): Boolean {
+        if (chatId == 0L || !photoFile.exists() || photoFile.length() <= 0L) return false
+        return try {
+            val req = TdApi.SetChatPhoto(
+                chatId,
+                TdApi.InputChatPhotoStatic(TdApi.InputFileLocal(photoFile.absolutePath))
+            )
+            when (val result = send(slot, req, 20_000L)) {
+                is TdApi.Ok -> true
+                is TdApi.Error -> {
+                    Log.w(TAG, "Could not set Gallery channel photo: ${result.code} ${result.message}")
+                    false
+                }
+                else -> {
+                    Log.w(TAG, "Could not set Gallery channel photo: no answer")
+                    false
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w(TAG, "Could not set Gallery channel photo: ${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+    }
+
     // ---- cloud index --------------------------------------------------------------------------
 
     data class HistoryPage(val messages: List<TdApi.Message>, val complete: Boolean)

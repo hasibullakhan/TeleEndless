@@ -1784,6 +1784,76 @@ class DriveRepository @Inject constructor(
         return true
     }
 
+    private fun classifyFileContainer(
+        parentChatId: Long,
+        virtualParentId: String?,
+        allFoldersById: Map<Long, DriveItemEntity>,
+        allVirtualFoldersById: Map<String, DriveItemEntity>
+    ): DriveFileContainerState {
+        if (savedMessagesChatId != 0L && parentChatId == 0L) return DriveFileContainerState.EXCLUDED
+        var containerTrashed = false
+        if (currentManifest.trashedFolderIds.containsKey(parentChatId.toString())) {
+            containerTrashed = true
+        }
+        if (savedMessagesChatId != 0L && parentChatId != 0L && parentChatId != savedMessagesChatId) {
+            val parentChannel = allFoldersById[parentChatId]
+            if (parentChannel == null) return DriveFileContainerState.EXCLUDED
+            if (parentChannel.isTrashed) containerTrashed = true
+        } else if (parentChatId != 0L) {
+            val parentChannel = allFoldersById[parentChatId]
+            if (parentChannel != null && parentChannel.isTrashed) containerTrashed = true
+        }
+        val vPid = virtualParentId
+        if (!vPid.isNullOrEmpty() && vPid != "0" && vPid != parentChatId.toString()) {
+            if (isVirtualFolderOrAncestorTrashed(vPid) != null) {
+                containerTrashed = true
+            }
+            var curParent: String = vPid
+            var visited: MutableSet<String>? = null
+            var depth = 0
+            while (curParent.isNotEmpty() && curParent != "0" && depth < 1000) {
+                if (depth > 0) {
+                    val set = visited ?: HashSet<String>(4).also { set ->
+                        set.add(vPid)
+                        visited = set
+                    }
+                    if (!set.add(curParent)) break
+                }
+                if (curParent.startsWith("vf_")) {
+                    if (currentManifest.deletedFolderIds.containsKey(curParent)) {
+                        return DriveFileContainerState.EXCLUDED
+                    }
+                    if (currentManifest.trashedFolderIds.containsKey(curParent)) {
+                        containerTrashed = true
+                    }
+                    val parentDb = allVirtualFoldersById[curParent]
+                    if (parentDb != null && parentDb.isTrashed) {
+                        containerTrashed = true
+                    }
+                    val parentManifest = currentManifest.virtualFolders[curParent]
+                    if (parentManifest == null && parentDb == null) {
+                        return DriveFileContainerState.EXCLUDED
+                    }
+                    curParent = parentManifest?.parentId ?: parentDb?.virtualParentId ?: "0"
+                } else {
+                    val chatId = curParent.toLongOrNull()
+                    if (chatId != null && chatId != 0L && chatId != savedMessagesChatId) {
+                        if (currentManifest.trashedFolderIds.containsKey(chatId.toString())) {
+                            containerTrashed = true
+                        }
+                        val chFolder = allFoldersById[chatId]
+                        if (chFolder != null && chFolder.isTrashed) {
+                            containerTrashed = true
+                        }
+                    }
+                    break
+                }
+                depth++
+            }
+        }
+        return if (containerTrashed) DriveFileContainerState.TRASHED_CONTAINER else DriveFileContainerState.ACTIVE
+    }
+
     /** Queues download & merge of a manifest file discovered late during full Saved Messages history scan. */
     private fun mergeDiscoveredManifestFileAsync(msg: TdApi.Message) {
         if (msg.sendingState != null) return
@@ -3312,6 +3382,53 @@ class DriveRepository @Inject constructor(
             .retryWhen { error, attempt ->
                 if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
                 CrashLog.record("all_files mapping failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
+                if (attempt >= VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
+                kotlinx.coroutines.delay(VerificationPolicy.flowRetryBackoffMs(attempt))
+                true
+            }
+            .flowOn(Dispatchers.Default)
+    }
+
+    @OptIn(FlowPreview::class)
+    fun getDriveBinStats(): Flow<DriveBinStats> {
+        return combine(
+            driveDao.observeTrashedItemsRevision().distinctUntilChanged(),
+            driveDao.observeActiveFilesRevision().distinctUntilChanged(),
+            foldersMetaFlow,
+            _folderColorVersion
+        ) { _, _, meta, _ -> meta }
+            .debounce(150L)
+            .map { meta ->
+                val allNonSplitAggs = driveDao.getAllNonSplitFolderAggregates()
+                val activeNonSplitAggs = driveDao.getActiveNonSplitFolderAggregates()
+                val allSplitRows = loadSplitPartsPaged(includeTrashed = true)
+                val splits = AggregateFolderStatsIndex.buildSplitIndexFromRows(allSplitRows)
+                DriveBinStatsComputer.compute(
+                    allNonSplitAggs = allNonSplitAggs,
+                    activeNonSplitAggs = activeNonSplitAggs,
+                    allSplitRows = allSplitRows,
+                    savedMessagesChatId = savedMessagesChatId,
+                    containerClassifier = { parentChatId, virtualParentId ->
+                        classifyFileContainer(
+                            parentChatId = parentChatId,
+                            virtualParentId = virtualParentId,
+                            allFoldersById = meta.allFoldersById,
+                            allVirtualFoldersById = meta.allVirtualFoldersById
+                        )
+                    },
+                    isSplitManifestTrashed = { row ->
+                        currentManifest.trashedFileIds.containsKey("${row.parentChatId}_${row.id}") ||
+                            (row.parentChatId == savedMessagesChatId && currentManifest.trashedFileIds.containsKey("0_${row.id}"))
+                    },
+                    splitSizeResolver = { head ->
+                        resolveSplitLogicalSize(head.parentChatId, head.splitGroupId, head.totalParts, head.size, splits)
+                    }
+                )
+            }
+            .distinctUntilChanged()
+            .retryWhen { error, attempt ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                CrashLog.record("drive_bin_stats failed ${error.javaClass.simpleName} attempt=${attempt + 1}")
                 if (attempt >= VerificationPolicy.FLOW_MAX_RETRIES) return@retryWhen false
                 kotlinx.coroutines.delay(VerificationPolicy.flowRetryBackoffMs(attempt))
                 true

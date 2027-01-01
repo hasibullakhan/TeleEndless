@@ -3,6 +3,20 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.4-beta.1 (2027-01-01)
+
+**OWNER-ONLY BETA (`versionCode = 109`) — Cloud Storage Analysis "Drive Trash" Row + Default TeleEndless Logo for New Gallery Backup Channels (Not for Stable Auto-Update)**
+
+- **Cloud Storage Analysis — Drive Trash Row:**
+  - Added a dedicated **Drive Trash** row (`Deleted Drive files in Trash`) directly below **Vault** in **Cloud Storage Analysis**, showing exact deleted Drive file count and logical storage size (always visible even at `0 items` / `0 B`).
+  - Added `DriveBinStatsComputer` and `DriveRepository.getDriveBinStats()` with zero Room schema or DAO changes: resolves full logical sizes for multi-part split files (`> 2 GB`) across all parts (never Part 0 alone), includes files inside trashed virtual/channel folders and manifest-trashed containers, and prevents double-counting so moving items between Drive and Trash keeps total cloud usage invariant.
+  - Added Drive Trash into `CloudUsage` totals (`Drive + Gallery backup + Vault + Drive Trash`) so the "Where it is" rows sum cleanly to total Cloud Usage across Home, Settings, Profile, and Cloud Storage Analysis.
+  - Tapping **Drive Trash** navigates straight to Drive Trash via `MainActivity.pendingHomeSection`.
+- **Telegram Gallery Backup Channel — Default TeleEndless Logo:**
+  - When a brand-new Gallery backup channel is created (`GalleryBackupEngine.ensureChannel()` → `createGalleryChannel()`), TeleEndless now sets the `512×512` TeleEndless logo (rendered on a solid white background JPEG via `GalleryChannelLogoHelper`) as the channel profile photo via `GalleryTelegram.setChannelPhoto()`.
+  - Existing Gallery channels are never modified, and any photo-setting error is logged and swallowed so Gallery backup can never be blocked.
+- **Strict Scope & Freeze Lock:** Vault, Copy/Move, upload/cancel, delete mutation (`DeleteHelpers`), Room v8 schema/`DriveDao`/`DatabaseModule`, cloud manifest format, `[ENC]`, package `com.awd.teledrive`, Compose BOM `2025.02.00`, stable-only updater, and website/CI files remain untouched.
+
 ## 3.18.3 (2026-12-30)
 
 **STABLE RELEASE (`versionCode = 108`) — False-Fail / Duplicate Upload Fix & Home Crash Fix (Owner Phone-Tested on `3.18.3-beta.1`)**
