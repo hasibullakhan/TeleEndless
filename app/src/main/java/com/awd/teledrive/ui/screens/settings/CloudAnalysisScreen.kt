@@ -82,7 +82,7 @@ fun CloudAnalysisScreen(
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
         ) {
-            // Active account usage: Drive + Gallery backups + Vault (Drive Trash is shown separately).
+            // Total account usage: Drive + Gallery backups + Vault + Drive Trash.
             val totalSize = cloudUsage.totalBytes
             val totalCount = cloudUsage.totalCount
             val calculatingLabel = stringResource(R.string.cloud_usage_calculating)

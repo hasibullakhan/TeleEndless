@@ -38,9 +38,9 @@ data class CloudUsage(
     val binBytes: Long = 0L,
     val binCount: Int = 0
 ) {
-    /** Active cloud usage only (Drive + Gallery backup + Vault). Drive Trash is shown separately. */
-    val totalBytes: Long get() = driveBytes + galleryBytes + vaultBytes
-    val totalCount: Int get() = driveCount + galleryCount + vaultCount
+    /** Total cloud usage across Drive, Gallery backup, Vault, and Drive Trash. */
+    val totalBytes: Long get() = driveBytes + galleryBytes + vaultBytes + binBytes
+    val totalCount: Int get() = driveCount + galleryCount + vaultCount + binCount
 }
 
 /**
@@ -56,8 +56,8 @@ data class CloudUsageState(
 )
 
 /**
- * Cloud usage of the whole account: Drive files, Gallery backups (every place they are kept),
- * Vault files, and Drive Trash (shown separately, not counted in totalBytes/totalCount).
+ * Cloud usage of the whole account: Drive files, Gallery backups (trash already included),
+ * Vault files (trash already included), and Drive Trash (included in totalBytes/totalCount).
  *
  * Keeps a hot singleton [state] seeded synchronously from the active slot's persisted snapshot on
  * disk ([CloudUsageCacheStore]) and updated live whenever Drive, Gallery, Vault, or Trash changes.

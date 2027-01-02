@@ -16,14 +16,16 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 
 /**
- * Unit tests for 3.18.4-beta.2:
- * - Feature 1: Drive Trash (Bin) exact byte/item accounting (non-split, multi-part split logical
- *   sizes, trashed folders, manifest-trashed containers, Drive <-> Trash invariance, and active-only
- *   CloudUsage total excluding Drive Trash).
+ * Unit tests for 3.18.4-beta.3:
+ * - Feature 1: CloudUsage total = Drive + Gallery backup + Vault + Drive Trash, Drive Trash exact
+ *   byte/item accounting (non-split, multi-part split logical sizes once, trashed folders,
+ *   manifest-trashed containers), live upload/delete/restore/permanent-delete deltas, and exact
+ *   6-category sum parity with the Drive row.
  * - Feature 2: Default TeleEndless logo for newly created Drive/Gallery channels (new-channel-only
  *   guard, existing-photo guard, bounded retry on transient failure, fail-safe swallowing, and
  *   CancellationException propagation).
- * - Feature 3: CloudUsageCacheStore atomic per-slot persistence, slot isolation, and corrupt-file recovery.
+ * - Feature 3: CloudUsageCacheStore atomic per-slot persistence (v2), beta.2 v1 cache invalidation
+ *   + cleanup on upgrade, slot isolation, and corrupt-file recovery.
  */
 class CloudUsageBinAndGalleryLogoTest {
 
@@ -35,32 +37,32 @@ class CloudUsageBinAndGalleryLogoTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun cloudUsage_totalsExcludeBin_andPreserveOriginalActiveFormula() {
+    fun cloudUsage_totalsIncludeDriveTrash_andMatchOwnerFiguresExact() {
         val emptyBin = CloudUsage(
             driveBytes = 27_500_000_000L,
-            driveCount = 7_128,
-            galleryBytes = 10_000_000_000L,
-            galleryCount = 2_553,
+            driveCount = 7_137,
+            galleryBytes = 10_500_000_000L,
+            galleryCount = 2_565,
             vaultBytes = 484_400_000L,
             vaultCount = 497
         )
         assertEquals(0L, emptyBin.binBytes)
         assertEquals(0, emptyBin.binCount)
-        assertEquals(37_984_400_000L, emptyBin.totalBytes)
-        assertEquals(10_178, emptyBin.totalCount)
+        assertEquals(38_484_400_000L, emptyBin.totalBytes)
+        assertEquals(10_199, emptyBin.totalCount)
 
-        // Adding Drive Trash must NOT inflate Cloud Usage total (stays Drive + Gallery + Vault)
+        // Including Drive Trash: all 4 rows sum identically to top Cloud Usage total
         val withBin = emptyBin.copy(binBytes = 24_800_000_000L, binCount = 6_555)
         assertEquals(
-            withBin.driveBytes + withBin.galleryBytes + withBin.vaultBytes,
+            withBin.driveBytes + withBin.galleryBytes + withBin.vaultBytes + withBin.binBytes,
             withBin.totalBytes
         )
         assertEquals(
-            withBin.driveCount + withBin.galleryCount + withBin.vaultCount,
+            withBin.driveCount + withBin.galleryCount + withBin.vaultCount + withBin.binCount,
             withBin.totalCount
         )
-        assertEquals(37_984_400_000L, withBin.totalBytes)
-        assertEquals(10_178, withBin.totalCount)
+        assertEquals(63_284_400_000L, withBin.totalBytes) // 63.3 GB
+        assertEquals(16_754, withBin.totalCount)
         assertEquals(24_800_000_000L, withBin.binBytes)
         assertEquals(6_555, withBin.binCount)
     }
@@ -258,6 +260,105 @@ class CloudUsageBinAndGalleryLogoTest {
         assertEquals(splitLogical, bin3.totalSize)
         assertEquals(expectedTotalCount, drive3.first + bin3.count)
         assertEquals(expectedTotalBytes, drive3.second + bin3.totalSize)
+
+        // Step 4: Permanently delete the trashed split file -> Trash & Total drop by exact logical size & -1 item
+        val allAggsAfterPermDelete = listOf(
+            DriveDao.FolderFileAggregateRow(chatId, "0", 5, regularSize),
+            DriveDao.FolderFileAggregateRow(chatId, "vf_docs", 6, folderFilesSize)
+        )
+        val binAfterPermDelete = DriveBinStatsComputer.compute(
+            allNonSplitAggs = allAggsAfterPermDelete,
+            activeNonSplitAggs = allAggsAfterPermDelete,
+            allSplitRows = emptyList(),
+            savedMessagesChatId = chatId,
+            containerClassifier = { _, _ -> DriveFileContainerState.ACTIVE },
+            isSplitManifestTrashed = { false },
+            splitSizeResolver = { it.size }
+        )
+        assertEquals(0, binAfterPermDelete.count)
+        assertEquals(0L, binAfterPermDelete.totalSize)
+
+        // Verify live CloudUsage total deltas across upload, trash, restore, permanent delete, Gallery & Vault
+        val galleryBaseBytes = 10_500_000_000L
+        val galleryBaseCount = 2_565
+        val vaultBaseBytes = 484_400_000L
+        val vaultBaseCount = 497
+
+        val usageInitial = CloudUsage(
+            driveBytes = drive1.second, driveCount = drive1.first,
+            galleryBytes = galleryBaseBytes, galleryCount = galleryBaseCount,
+            vaultBytes = vaultBaseBytes, vaultCount = vaultBaseCount,
+            binBytes = bin1.totalSize, binCount = bin1.count
+        )
+        val usageAfterTrash = usageInitial.copy(
+            driveBytes = drive2.second, driveCount = drive2.first,
+            binBytes = bin2.totalSize, binCount = bin2.count
+        )
+        val usageAfterRestore = usageInitial.copy(
+            driveBytes = drive3.second, driveCount = drive3.first,
+            binBytes = bin3.totalSize, binCount = bin3.count
+        )
+        val usageAfterPermDelete = usageAfterRestore.copy(
+            binBytes = binAfterPermDelete.totalSize, binCount = binAfterPermDelete.count
+        )
+
+        // Soft trash & restore keep total Cloud Usage invariant (files still occupy Telegram cloud)
+        assertEquals(usageInitial.totalBytes, usageAfterTrash.totalBytes)
+        assertEquals(usageInitial.totalCount, usageAfterTrash.totalCount)
+        assertEquals(usageInitial.totalBytes, usageAfterRestore.totalBytes)
+        assertEquals(usageInitial.totalCount, usageAfterRestore.totalCount)
+
+        // Permanent delete of trashed 4.3 GB split file drops total by exact 4.3 GB & -1 item
+        assertEquals(usageInitial.totalBytes - splitLogical, usageAfterPermDelete.totalBytes)
+        assertEquals(usageInitial.totalCount - 1, usageAfterPermDelete.totalCount)
+
+        // Gallery backup add (+25 MB, +1) and Vault permanent delete (-10 MB, -1) move exact rows & total
+        val usageAfterGalleryAndVault = usageAfterPermDelete.copy(
+            galleryBytes = usageAfterPermDelete.galleryBytes + 25_000_000L,
+            galleryCount = usageAfterPermDelete.galleryCount + 1,
+            vaultBytes = usageAfterPermDelete.vaultBytes - 10_000_000L,
+            vaultCount = usageAfterPermDelete.vaultCount - 1
+        )
+        assertEquals(usageAfterPermDelete.totalBytes + 15_000_000L, usageAfterGalleryAndVault.totalBytes)
+        assertEquals(usageAfterPermDelete.totalCount, usageAfterGalleryAndVault.totalCount)
+    }
+
+    @Test
+    fun driveCategories_sumExactlyToDriveRow_includingSplitFileOnceAtLogicalSize() {
+        val nonSplitCatAggs = listOf(
+            DriveDao.CloudCategoryAggregateRow(100L, "0", "Images", 5_786, 4_800_000_000L),
+            DriveDao.CloudCategoryAggregateRow(100L, "0", "Videos", 534, 15_400_000_000L),
+            DriveDao.CloudCategoryAggregateRow(100L, "0", "Documents", 816, 3_000_000_000L),
+            DriveDao.CloudCategoryAggregateRow(100L, "0", "Audio", 0, 0L),
+            DriveDao.CloudCategoryAggregateRow(100L, "0", "APKs", 0, 0L),
+            DriveDao.CloudCategoryAggregateRow(100L, "0", "Others", 0, 0L)
+        )
+        val splitVideoRows = listOf(
+            splitRow(50L, 100L, "0", "grp_4k", 0, 3, 1_900_000_000L, isTrashed = false),
+            splitRow(51L, 100L, "0", "grp_4k", 1, 3, 1_900_000_000L, isTrashed = false),
+            splitRow(52L, 100L, "0", "grp_4k", 2, 3, 500_000_000L, isTrashed = false)
+        )
+        val splitIndex = AggregateFolderStatsIndex.buildSplitIndexFromRows(splitVideoRows)
+        val stats = CloudCategoryStatsComputer.compute(
+            nonSplitCategoryAggs = nonSplitCatAggs,
+            activeSplitHeadRows = splitVideoRows,
+            splitSizeResolver = { head ->
+                splitIndex.info(head.parentChatId, head.splitGroupId, head.totalParts, head.size, null, null).size
+            },
+            categoryClassifier = { mime, _ -> if (mime.startsWith("video/")) "Videos" else "Others" }
+        )
+
+        assertEquals(6, stats.size)
+        val driveBytes = stats.sumOf { it.totalSize }
+        val driveCount = stats.sumOf { it.count }
+        val videos = stats.first { it.category == "Videos" }
+
+        // Split 4.3 GB video counted once inside Videos (534 + 1 = 535, 15.4 + 4.3 = 19.7 GB)
+        assertEquals(535, videos.count)
+        assertEquals(19_700_000_000L, videos.totalSize)
+        // Sum of all 6 categories equals Drive row exactly
+        assertEquals(7_137, driveCount)
+        assertEquals(27_500_000_000L, driveBytes)
     }
 
     @Test
@@ -504,10 +605,59 @@ class CloudUsageBinAndGalleryLogoTest {
         store.save("acc_1", CloudUsageCacheSnapshot.fromLive(usage, typeStats, nowMs = 1_700_000_000_000L))
         val loaded = store.load("acc_1")
         assertNotNull(loaded)
-        assertEquals(usage, loaded!!.toCloudUsage())
+        assertEquals(CloudUsageCacheSnapshot.CURRENT_VERSION, loaded!!.version)
+        assertEquals(usage, loaded.toCloudUsage())
         assertEquals(typeStats, loaded.toFileTypeStats())
-        assertEquals(37_984_400_000L, loaded.toCloudUsage().totalBytes)
-        assertEquals(10_181, loaded.toCloudUsage().totalCount)
+        assertEquals(62_784_400_000L, loaded.toCloudUsage().totalBytes)
+        assertEquals(16_736, loaded.toCloudUsage().totalCount)
+    }
+
+    @Test
+    fun cloudUsageCache_invalidatesLegacyBeta2V1Snapshot_andDeletesStaleFile() {
+        val cacheDir = tmp.newFolder("cloud_usage_cache_v1_upgrade")
+        val legacyFile = File(cacheDir, "default.json").apply {
+            // Exact beta.2 v1 schema snapshot on disk before upgrading to beta.3
+            writeText(
+                """
+                {
+                  "version": 1,
+                  "updatedAtMs": 1700000000000,
+                  "driveBytes": 27500000000,
+                  "driveCount": 7137,
+                  "galleryBytes": 10500000000,
+                  "galleryCount": 2565,
+                  "vaultBytes": 484400000,
+                  "vaultCount": 497,
+                  "binBytes": 24800000000,
+                  "binCount": 6555,
+                  "driveTypeStats": []
+                }
+                """.trimIndent()
+            )
+        }
+        val store = CloudUsageCacheStore(cacheDir)
+
+        // First load after beta.3 update MUST invalidate v1 cache and delete stale file
+        assertNull(store.load("default"))
+        assertFalse(legacyFile.exists())
+
+        // Subsequent live save persists v2 with total including Drive Trash (63.3 GB / 16754 items)
+        val freshUsage = CloudUsage(
+            driveBytes = 27_500_000_000L,
+            driveCount = 7_137,
+            galleryBytes = 10_500_000_000L,
+            galleryCount = 2_565,
+            vaultBytes = 484_400_000L,
+            vaultCount = 497,
+            binBytes = 24_800_000_000L,
+            binCount = 6_555
+        )
+        store.save("default", CloudUsageCacheSnapshot.fromLive(freshUsage, emptyList(), nowMs = 1_700_000_005_000L))
+        val reloaded = store.load("default")
+        assertNotNull(reloaded)
+        assertEquals(2, reloaded!!.version)
+        assertEquals(63_284_400_000L, reloaded.toCloudUsage().totalBytes)
+        assertEquals(16_754, reloaded.toCloudUsage().totalCount)
     }
 
     @Test

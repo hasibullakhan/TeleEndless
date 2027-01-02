@@ -3,6 +3,18 @@
 What changed in each TeleEndless (formerly TeleNest) version. Newest first. The release page on GitHub shows the same text for each version.
 Versions ending in `-beta` were test releases; their changes are included in the next normal version.
 
+## 3.18.4-beta.3 (2027-01-02)
+
+**OWNER-ONLY BETA (`versionCode = 111`) — Cloud Usage Total Includes Drive Trash Across All Screens + v1→v2 Cache Invalidation (Not for Stable Auto-Update)**
+
+- **Cloud Usage Total Includes Drive Trash Everywhere:**
+  - Updated `CloudUsage.totalBytes` and `CloudUsage.totalCount` to sum `Drive + Gallery backup + Vault + Drive Trash` across **Cloud Storage Analysis**, **Home drawer**, **Settings**, and **Profile** so every row in "Where it is" sums cleanly to the top total with zero overlap and zero gap (Gallery trash remains counted inside **Gallery backup** only; Vault trash remains counted inside **Vault** only).
+  - Updated the **Drive Trash** row subtitle to **`Deleted Drive files · Included in total`** (`Trash-এ থাকা Drive ফাইল · মোট হিসাবে ধরা আছে`).
+- **Clean `beta.2` Cache Invalidation (`v1 → v2`) & Live Exactness:**
+  - Bumped `CloudUsageCacheSnapshot.CURRENT_VERSION` from `1` to `2` and deleted mismatched `v1` files on load in `CloudUsageCacheStore`, so upgrading from `3.18.4-beta.2` never displays a stale active-only total or a false `0 B` flash — it shows a brief `Calculating…` state until the live exact total arrives and saves the fresh `v2` snapshot.
+  - Verified live reactivity across Drive uploads, split-file completions (counted once at full logical size), Drive trash/restore/permanent delete, folder trash/restore, Gallery backup add/trash/restore/permanent delete, and Vault mutations, with Drive category rows summing identically to the Drive row.
+- **Strict Scope & Freeze Lock:** Channel logo behavior, upload/download engines, trash/restore semantics, Secure Folder, Room v8 schema/`DriveDao`/`DatabaseModule`, `DeleteHelpers`, Vault, Gallery, stable-only updater, and all website/CI files remain untouched.
+
 ## 3.18.4-beta.2 (2027-01-01)
 
 **OWNER-ONLY BETA (`versionCode = 110`) — Active-Only Cloud Usage Total, Default TeleEndless Logo for All New Normal Channels, and Instant Cached Storage Stats (Not for Stable Auto-Update)**

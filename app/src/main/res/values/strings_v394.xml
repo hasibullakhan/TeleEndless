@@ -43,7 +43,7 @@
     <string name="cloud_part_vault">Vault</string>
     <string name="cloud_part_vault_desc">Encrypted files. Updated each time you open the Vault.</string>
     <string name="cloud_part_drive_trash">Drive Trash</string>
-    <string name="cloud_part_drive_trash_desc">Deleted Drive files · Not included in total</string>
+    <string name="cloud_part_drive_trash_desc">Deleted Drive files · Included in total</string>
     <string name="cloud_usage_calculating">Calculating…</string>
     <string name="cloud_drive_types_title">Drive files by type</string>
 

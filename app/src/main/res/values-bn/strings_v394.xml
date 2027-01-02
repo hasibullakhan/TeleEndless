@@ -43,7 +43,7 @@
     <string name="cloud_part_vault">Vault</string>
     <string name="cloud_part_vault_desc">এনক্রিপ্টেড ফাইল। Vault খুললে প্রতিবার আপডেট হয়।</string>
     <string name="cloud_part_drive_trash">Drive Trash</string>
-    <string name="cloud_part_drive_trash_desc">Trash-এ থাকা Drive ফাইল · মোট হিসাবে ধরা নয়</string>
+    <string name="cloud_part_drive_trash_desc">Trash-এ থাকা Drive ফাইল · মোট হিসাবে ধরা আছে</string>
     <string name="cloud_usage_calculating">হিসাব হচ্ছে…</string>
     <string name="cloud_drive_types_title">Drive-এর ফাইল, ধরন অনুযায়ী</string>
 

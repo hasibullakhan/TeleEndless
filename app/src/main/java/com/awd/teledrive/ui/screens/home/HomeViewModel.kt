@@ -166,7 +166,7 @@ class HomeViewModel @Inject constructor(
     }
     fun confirmDeleteMovedSourceChannel(channelChatId: Long) = driveRepository.confirmDeleteMovedSourceChannel(channelChatId)
 
-    /** Active cloud usage: Drive + Gallery + Vault (seeded immediately from per-slot cache). */
+    /** Total cloud usage: Drive + Gallery backup + Vault + Drive Trash (seeded from per-slot cache). */
     val totalStorageUsed: StateFlow<Long> = cloudUsageRepository.state
         .map { it.usage.totalBytes }
         .distinctUntilChanged()

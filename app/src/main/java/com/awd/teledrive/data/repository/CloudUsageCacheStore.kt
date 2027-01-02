@@ -47,7 +47,8 @@ data class CloudUsageCacheSnapshot(
     }
 
     companion object {
-        const val CURRENT_VERSION: Int = 1
+        /** v2 (3.18.4-beta.3): invalidates beta.2 v1 caches so post-upgrade total includes Drive Trash live. */
+        const val CURRENT_VERSION: Int = 2
 
         fun fromLive(
             usage: CloudUsage,
@@ -103,7 +104,10 @@ class CloudUsageCacheStore(
             val raw = file.readText()
             if (raw.isBlank()) return null
             val snap = json.decodeFromString<CloudUsageCacheSnapshot>(raw)
-            if (snap.version != CloudUsageCacheSnapshot.CURRENT_VERSION) return null
+            if (snap.version != CloudUsageCacheSnapshot.CURRENT_VERSION) {
+                runCatching { file.delete() }
+                return null
+            }
             snap
         } catch (_: Exception) {
             runCatching { file.delete() }

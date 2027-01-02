@@ -75,7 +75,7 @@ class SettingsViewModel @Inject constructor(
             cloudUsageRepository.state.value.driveTypeStats
         )
 
-    /** Active cloud usage: Drive + Gallery + Vault (Drive Trash is tracked separately in binBytes/binCount). */
+    /** Total cloud usage: Drive + Gallery backup + Vault + Drive Trash. */
     val cloudUsage = cloudUsageRepository.usage
         .stateIn(
             viewModelScope,
